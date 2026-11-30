@@ -31,15 +31,19 @@ nonisolated struct RoadGraph: Sendable {
     let to: [UInt32]
     let len: [UInt16]              // half-metres
     let cls: [UInt8]
+    let flags: [EdgeFlags]
     private let cells: [Int64: [Int32]]
     /// Distinct neighbours per node, either direction (one-way streets count once).
     let degree: [UInt8]
 
     var nodeCount: Int { lat.count }
-    static let cellDeg = 0.002     // ~220 m buckets for nearest-node lookups
+    static let cellDeg = 0.002
+    /// Pushing a bike: about 5 km/h against ~18 riding.
+    static let walkFactor: Float = 4     // ~220 m buckets for nearest-node lookups
 
     init?(data: Data) {
-        guard data.count >= 12, data.prefix(4) == Data("RDG1".utf8) else { return nil }
+        if data.prefix(4) == Data("RDG1".utf8) { assertionFailure("roads.bin is RDG1: rebuild it with scripts/map/roads.py") }
+        guard data.count >= 12, data.prefix(4) == Data("RDG2".utf8) else { return nil }
         var off = 4
         func read<T>(_ count: Int) -> [T]? {
             let bytes = count * MemoryLayout<T>.stride
@@ -55,8 +59,10 @@ nonisolated struct RoadGraph: Sendable {
         guard let header: [UInt32] = read(2) else { return nil }
         let n = Int(header[0]), m = Int(header[1])
         guard let lat: [Int32] = read(n), let lon: [Int32] = read(n), let first: [UInt32] = read(n + 1),
-              let to: [UInt32] = read(m), let len: [UInt16] = read(m), let cls: [UInt8] = read(m) else { return nil }
+              let to: [UInt32] = read(m), let len: [UInt16] = read(m), let cls: [UInt8] = read(m),
+              let flags: [UInt8] = read(m) else { return nil }
         self.lat = lat; self.lon = lon; self.first = first; self.to = to; self.len = len; self.cls = cls
+        self.flags = flags.map(EdgeFlags.init(rawValue:))
         var cells: [Int64: [Int32]] = [:]
         for i in 0..<n { cells[Self.cell(Double(lat[i]) / 1e6, Double(lon[i]) / 1e6), default: []].append(Int32(i)) }
         self.cells = cells
@@ -71,6 +77,30 @@ nonisolated struct RoadGraph: Sendable {
             }
         }
         self.degree = degree
+    }
+
+    /// Flags of the edge u -> v, if there is one either way.
+    func edgeFlags(_ u: Int, _ v: Int) -> EdgeFlags? {
+        func find(_ a: Int, _ b: Int) -> EdgeFlags? {
+            (Int(first[a])..<Int(first[a + 1])).first { to[$0] == UInt32(b) }.map { flags[$0] }
+        }
+        return find(u, v) ?? find(v, u)
+    }
+
+    /// The stretches of `line` this bike walks (consecutive road-node vertices joined by a walked
+    /// edge), runs under `join` metres apart merged and runs shorter than `minimum` dropped.
+    func walkedRuns(_ line: [Coord], bike: BikeType, join: Double = 50, minimum: Double = 15) -> [[Coord]] {
+        guard bike == .pab, line.count >= 2 else { return [] }
+        let nodes = line.map(node(at:))
+        var runs: [[Coord]] = []
+        for i in 1..<line.count {
+            guard let u = nodes[i - 1], let v = nodes[i], let f = edgeFlags(u, v), bike.walks(f) else { continue }
+            if let last = runs.last?.last, last == line[i - 1] { runs[runs.count - 1].append(line[i]) }
+            else if let last = runs.last?.last, Geo.distance(last.cl, line[i - 1].cl) < join {
+                runs[runs.count - 1] += [line[i - 1], line[i]]
+            } else { runs.append([line[i - 1], line[i]]) }
+        }
+        return runs.filter { (Geo.cumulative($0.coordinates).last ?? 0) >= minimum }
     }
 
     /// Class of the edge u -> v (see roads.py), if there is one either way.
@@ -103,13 +133,16 @@ nonisolated struct RoadGraph: Sendable {
         return candidates(near: c, radius: 1).first { lat[Int($0)] == la && lon[Int($0)] == lo }.map(Int.init)
     }
 
-    /// The nearest node within `radius` metres, if any.
-    func nearest(_ c: Coord, radius: Double = 500) -> Int? {
+    /// The nearest node within `radius` metres that this bike can leave by, if any.
+    func nearest(_ c: Coord, radius: Double = 500, bike: BikeType = .regular) -> Int? {
         candidates(near: c, radius: radius)
+            .filter { i in bike == .regular || (Int(first[Int(i)])..<Int(first[Int(i) + 1])).contains { allows(bike, $0) } }
             .map { (Int($0), Geo.distance(c.cl, coord(Int($0)).cl)) }
             .filter { $0.1 <= radius }
             .min { $0.1 < $1.1 }?.0
     }
+
+    private func allows(_ bike: BikeType, _ e: Int) -> Bool { bike.allowed(flags[e], cls: cls[e]) }
 
     /// Extra cost on entering a node inside a closure / walk-only zone (metres).
     private func penalties(closed: [NoGoCircle], walk: [NoGoCircle]) -> [Int32: Float] {
@@ -127,15 +160,16 @@ nonisolated struct RoadGraph: Sendable {
 
     /// A* from the node nearest `a` to the node nearest `b`; the line runs from
     /// `a` itself to `b` itself. nil when either end is off the network or the
-    /// two aren't connected.
+    /// two aren't connected on ways `bike` may legally use.
     /// `scenic` nodes (with `scenicStrength` 0…1) make edges between two of them cheaper,
     /// as `PCNGraph.scenic` does; the heuristic is scaled to match.
     func route(_ a: Coord, _ b: Coord, profile: Profile, closed: [NoGoCircle] = [], walk: [NoGoCircle] = [],
-               scenic: Set<Int32> = [], scenicStrength: Double = 0) -> [Coord]? {
-        guard let s = nearest(a), let t = nearest(b) else { return nil }
+               scenic: Set<Int32> = [], scenicStrength: Double = 0, bike: BikeType = .regular) -> [Coord]? {
+        guard let s = nearest(a, bike: bike), let t = nearest(b, bike: bike) else { return nil }
         if s == t { return [a, coord(s), b] }
         let pretty = scenic.isEmpty ? Float(1) : Float(1 - PCNGraph.maxScenicDiscount * min(max(scenicStrength, 0), 1))
-        let factors = profile.factors, minFactor = (factors.min() ?? 1) * pretty
+        // PABs mostly ride on roads: paths cost a little more than any road below trunk.
+        let factors = bike.prefersRoads ? [1.25, 1.3, 1.0, 1.0, 1.0, 1.05, 1.2] : profile.factors, minFactor = (factors.min() ?? 1) * pretty
         let extra = penalties(closed: closed, walk: walk)
         let tl = Float(lat[t]) / 1e6, to0 = Float(lon[t]) / 1e6
         let kx = Float(cos(Double(tl) * .pi / 180) * PCNGraph.metresPerDegree), ky = Float(PCNGraph.metresPerDegree)
@@ -152,9 +186,10 @@ nonisolated struct RoadGraph: Sendable {
             let u = Int(u32)
             if u == t { break }
             if f - h(u) > g[u] + 0.01 { continue }   // stale entry
-            for e in Int(first[u])..<Int(first[u + 1]) {
+            for e in Int(first[u])..<Int(first[u + 1]) where bike == .regular || allows(bike, e) {
                 let v = Int(to[e])
                 var w = Float(len[e]) / 2 * factors[Int(cls[e])]
+                if bike.walks(flags[e]) { w *= Self.walkFactor }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
                 w += extra[Int32(v)] ?? 0
                 if g[u] + w < g[v] {
@@ -197,6 +232,33 @@ nonisolated struct RoadGraph: Sendable {
             }
             return top
         }
+    }
+}
+
+extension RoadGraph {
+    /// A hand-built triangle: A–B is a footpath, A–C–B a road. A bicycle takes the footpath,
+    /// a PAB goes round by road; with the road shut, the PAB walks the footpath.
+    static func selfCheckBikes() {
+        let pts: [(Int32, Int32)] = [(1_300_000, 103_800_000), (1_300_000, 103_801_000), (1_300_500, 103_800_500)]
+        // (from, to, half-metres, cls, flags), sorted by from
+        let edges: [(UInt32, UInt32, UInt16, UInt8, UInt8)] = [
+            (0, 1, 222, 1, EdgeFlags.footway.rawValue), (0, 2, 157, 2, 0),
+            (1, 0, 222, 1, EdgeFlags.footway.rawValue), (1, 2, 157, 2, 0),
+            (2, 0, 157, 2, 0), (2, 1, 157, 2, 0)]
+        var d = Data("RDG2".utf8)
+        func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
+        put([UInt32(3), UInt32(edges.count)])
+        put(pts.map(\.0)); put(pts.map(\.1)); put([UInt32(0), 2, 4, 6])
+        put(edges.map(\.1)); put(edges.map(\.2)); put(edges.map(\.3)); put(edges.map(\.4))
+        guard let g = RoadGraph(data: d) else { return assertionFailure("toy RDG2 graph did not load") }
+        let a = g.coord(0), b = g.coord(1), c = g.coord(2)
+        assert(g.route(a, b, profile: .fast) == [a, a, b, b], "a bicycle takes the footpath")
+        assert(g.route(a, b, profile: .fast, bike: .pab)?.contains(c) == true, "a PAB goes round the footpath by road")
+        let shut = NoGoCircle(coord: c, radiusMeters: 5)
+        guard let pushed = g.route(a, b, profile: .fast, closed: [shut], bike: .pab) else { return assertionFailure("a PAB can push along a footpath") }
+        assert(!pushed.contains(c) && g.walkedRuns(pushed, bike: .pab).count == 1, "the footpath is one walked stretch")
+        assert(g.walkedRuns(pushed, bike: .regular).isEmpty, "a bicycle rides footpaths")
+        assert(g.flags[0] == .footway && g.flags[1].isEmpty, "flags read back per edge")
     }
 }
 

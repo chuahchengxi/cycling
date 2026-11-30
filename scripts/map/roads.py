@@ -4,11 +4,14 @@ compact directed graph. Build time only; see extract.py for the input.
     python -I scripts/map/roads.py layers.pickle
 
 Output cyclingskibidi/roads.bin, little-endian (must match RoadGraph.swift):
-    "RDG1", n:u32, m:u32,
+    "RDG2", n:u32, m:u32,
     lat:i32[n] lon:i32[n] (degrees * 1e6), first:u32[n+1] (CSR row starts),
-    to:u32[m], len:u16[m] (half-metres), cls:u8[m]
+    to:u32[m], len:u16[m] (half-metres), cls:u8[m], flags:u8[m]
 Classes: 0 cycleway, 1 path/footway, 2 minor road, 3 tertiary, 4 secondary,
 5 primary, 6 trunk. Expressways and steps are left out: no cycling there.
+Flags (EdgeFlags in the app): 1 footpath, 2 barrier, 4 narrow (< 1.2 m), 8 lit, 16 unlit.
+
+    python -I scripts/map/roads.py --check      # flag self-checks, no data needed
 """
 import math, os, pickle, struct, sys   # pickle: our own extract.py output, never downloaded
 from collections import defaultdict
@@ -54,18 +57,47 @@ def rideable(tags):
     if tags.get("access") in ("private", "no") and tags.get("bicycle") not in ("yes", "designated"): return False
     return True
 
+FOOTWAY, BARRIER, NARROW, LIT, UNLIT = 1, 2, 4, 8, 16
+
+def way_flags(tags):
+    """Flags that hold for the whole way (barriers are per node, added per edge)."""
+    f = 0
+    # A footpath, unless it is signed for bicycles too (a shared path).
+    # A crossing is a way over a road, not a footpath.
+    if tags.get("highway") in ("footway", "pedestrian") and tags.get("bicycle") != "designated" \
+            and tags.get("footway") != "crossing": f |= FOOTWAY
+    try:
+        if float(tags.get("width", "").replace("m", "").strip()) < 1.2: f |= NARROW
+    except ValueError:
+        pass
+    lit = tags.get("lit")
+    if lit == "no": f |= UNLIT
+    elif lit: f |= LIT
+    return f
+
+def check():
+    assert way_flags({"highway": "footway"}) == FOOTWAY
+    assert way_flags({"highway": "footway", "bicycle": "designated"}) == 0, "a shared path is not a footpath"
+    assert way_flags({"highway": "footway", "footway": "crossing"}) == 0, "a road crossing is not a footpath"
+    assert way_flags({"highway": "cycleway", "width": "1.0 m", "lit": "yes"}) == NARROW | LIT
+    assert way_flags({"highway": "path", "width": "2", "lit": "no"}) == UNLIT
+    assert way_flags({"highway": "residential", "width": "wide"}) == 0, "an unreadable width is ignored"
+    print("roads.py checks pass")
+
 def main():
+    if sys.argv[1] == "--check": return check()
     L = pickle.load(open(sys.argv[1], "rb"))
+    barriers = L["barriers"]
     ways = []
     for tags, pts, refs in L["roads"]:
         if not rideable(tags): continue
         c = CLASS[tags["highway"]]
         ow = tags.get("oneway", "no")
         if c < 2 or tags.get("oneway:bicycle") == "no": ow = "no"
-        ways.append((c, ow, pts, refs))
+        ways.append((c, ow, pts, refs, way_flags(tags)))
 
     uses = defaultdict(int)
-    for _, _, _, refs in ways:
+    for _, _, _, refs, _ in ways:
         for i, r in enumerate(refs):
             uses[r] += 2 if i in (0, len(refs) - 1) else 1
 
@@ -75,8 +107,8 @@ def main():
             index[ref] = len(coords); coords.append(p)
         return index[ref]
 
-    edges = []   # (a, b, half-metres, cls)
-    for c, ow, pts, refs in ways:
+    edges = []   # (a, b, half-metres, cls, flags)
+    for c, ow, pts, refs, wf in ways:
         cut = [0] + [i for i in range(1, len(refs) - 1) if uses[refs[i]] > 1] + [len(refs) - 1]
         for s, e in zip(cut, cut[1:]):
             keep = [s + k for k in rdp(pts[s:e + 1], SIMPLIFY_M)]
@@ -84,13 +116,14 @@ def main():
                 a, b = node(refs[i], pts[i]), node(refs[j], pts[j])
                 if a == b: continue
                 d = min(65535, round(sum(metres(pts[t], pts[t + 1]) for t in range(i, j)) * 2))
-                if ow in ("yes", "true", "1"): edges.append((a, b, d, c))
-                elif ow == "-1": edges.append((b, a, d, c))
-                else: edges += [(a, b, d, c), (b, a, d, c)]
+                f = wf | (BARRIER if any(r in barriers for r in refs[i:j + 1]) else 0)
+                if ow in ("yes", "true", "1"): edges.append((a, b, d, c, f))
+                elif ow == "-1": edges.append((b, a, d, c, f))
+                else: edges += [(a, b, d, c, f), (b, a, d, c, f)]
 
     # Keep components big enough to route on (undirected connectivity).
     adj = defaultdict(list)
-    for a, b, _, _ in edges: adj[a].append(b); adj[b].append(a)
+    for a, b, *_ in edges: adj[a].append(b); adj[b].append(a)
     comp, sizes = {}, []
     for s in range(len(coords)):
         if s in comp or s not in adj: continue
@@ -105,20 +138,23 @@ def main():
     remap, kept = {}, []
     for i, ok in enumerate(alive):
         if ok: remap[i] = len(kept); kept.append(coords[i])
-    edges = sorted((remap[a], remap[b], d, c) for a, b, d, c in edges if alive[a] and alive[b])
+    edges = sorted((remap[a], remap[b], d, c, f) for a, b, d, c, f in edges if alive[a] and alive[b])
 
     n, m = len(kept), len(edges)
     first = [0] * (n + 1)
-    for a, _, _, _ in edges: first[a + 1] += 1
+    for a, *_ in edges: first[a + 1] += 1
     for i in range(n): first[i + 1] += first[i]
     with open(OUT, "wb") as f:
-        f.write(b"RDG1" + struct.pack("<II", n, m))
+        f.write(b"RDG2" + struct.pack("<II", n, m))
         f.write(struct.pack(f"<{n}i", *[round(p[1] * 1e6) for p in kept]))
         f.write(struct.pack(f"<{n}i", *[round(p[0] * 1e6) for p in kept]))
         f.write(struct.pack(f"<{n + 1}I", *first))
         f.write(struct.pack(f"<{m}I", *[e[1] for e in edges]))
         f.write(struct.pack(f"<{m}H", *[e[2] for e in edges]))
         f.write(struct.pack(f"<{m}B", *[e[3] for e in edges]))
+        f.write(struct.pack(f"<{m}B", *[e[4] for e in edges]))
+    for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT)):
+        print(f"  {name}: {sum(1 for e in edges if e[4] & bit)} edges")
     print(f"{n} nodes, {m} directed edges, {len(sizes)} components (largest {max(sizes)}), {os.path.getsize(OUT)} bytes")
 
 if __name__ == "__main__":

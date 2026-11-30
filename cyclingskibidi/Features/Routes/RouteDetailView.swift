@@ -44,6 +44,7 @@ struct RouteDetailView: View {
     @State private var confirmClosedStart = false
     /// The last re-plan still crossed a closure (no way round).
     @State private var replanFailed = false
+    @State private var bikeNote: String?
     @State private var kitByModel = false
     @State private var restLevel: RiderLevel?
     /// Saving a quick route: it gets a name and joins Routes.
@@ -102,6 +103,8 @@ struct RouteDetailView: View {
         .onAppear {
             frameRoute()
             checkClosures()
+            // Planned for another bike (or before bike types, as a bicycle): re-plan for today's.
+            if route.bike != profile.bike, route.waypoints.count >= 2 { replan(forBike: true) }
         }
         .task {
             // Kit's picks are found afresh on every open: what's open and what's
@@ -117,7 +120,7 @@ struct RouteDetailView: View {
             if startPending { startPending = false; trip.begin(route) }
             if backPending { backPending = false; dismiss() }
         }) {
-            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
+            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
                       currentDetent: $detent, onStart: {
                 // Saved routes are rechecked at ride start too: a closure may have begun since opening.
                 checkClosures()
@@ -212,17 +215,26 @@ struct RouteDetailView: View {
     }
 
     private func checkClosures() {
-        closureHits = Closures.hits(route.polyline, in: Closures.bundled() + Closures.marked, on: Closures.now)
+        closureHits = Closures.hits(route.polyline, in: Closures.bundled() + Closures.marked + route.walkClosures, on: Closures.now)
     }
 
     /// Re-plan the saved route through its waypoints; routing now bends round active closures.
-    private func replan(thenStart: Bool = false) {
+    private func replan(thenStart: Bool = false, forBike: Bool = false) {
         guard !replanning else { return }
         replanning = true
+        let bike = profile.bike
         Task {
             defer { replanning = false }
-            if let plan = try? await Routing.plan(through: route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic), plan.polyline.count > 1 {
+            let plan: RoutePlan?
+            do {
+                plan = try await Routing.plan(through: route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike)
+            } catch {
+                plan = nil
+                bikeNote = error.localizedDescription   // no legal way for this bike: say so, keep the old line
+            }
+            if let plan, plan.polyline.count > 1 {
                 route.apply(plan)   // new line, turns and climb chart together
+                if forBike { bikeNote = "Re-planned for your \(bike.phrase)." }
                 // Sights follow the new line: found afresh for Leisure, offline.
                 await pick()
                 checkClosures()

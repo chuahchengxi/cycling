@@ -37,6 +37,11 @@ struct InterestsSheet: View {
                         }
                     }
                 }
+                section("What do you ride?", "Sets your pace and the paths you may use") {
+                    ForEach(BikeType.allCases, id: \.self) { b in
+                        chip(b.label, b.kitIcon, on: profile.bike == b) { profile.bike = b }
+                    }
+                }
                 VStack(alignment: .leading, spacing: 8) {
                     Text("How long can you ride between stops?").font(.headline)
                     Text("Sets the gaps between rest stops").font(.footnote).foregroundStyle(KitColor.muted)

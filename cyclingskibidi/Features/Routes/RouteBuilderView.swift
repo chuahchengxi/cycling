@@ -544,12 +544,12 @@ struct RouteBuilderView: View {
             do {
                 let s = scenic
                 plannedScenic = s
-                let fresh = try await Routing.plan(through: currentWaypoints, mode: currentMode, context: profile.today, scenic: s)
+                let fresh = try await Routing.plan(through: currentWaypoints, mode: currentMode, context: profile.today, scenic: s, bike: profile.bike)
                 guard gen == generation else { return }
                 // The extra-distance label needs the direct length once per pin set.
                 if currentMode == .leisure, direct?.waypoints != currentWaypoints {
                     // A failed comparison plan only loses the label, never the route.
-                    let d = s == 0 ? fresh : try? await Routing.plan(through: currentWaypoints, mode: .leisure, context: profile.today)
+                    let d = s == 0 ? fresh : try? await Routing.plan(through: currentWaypoints, mode: .leisure, context: profile.today, bike: profile.bike)
                     guard gen == generation else { return }
                     if let d { direct = (currentWaypoints, d.distance) }
                 }
