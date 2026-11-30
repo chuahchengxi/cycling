@@ -45,6 +45,8 @@ struct RouteDetailView: View {
     /// The last re-plan still crossed a closure (no way round).
     @State private var replanFailed = false
     @State private var bikeNote: String?
+    /// What the Lit route re-plan did; set once it has run.
+    @State private var litNote: String?
     @State private var kitByModel = false
     @State private var restLevel: RiderLevel?
     /// Saving a quick route: it gets a name and joins Routes.
@@ -54,6 +56,12 @@ struct RouteDetailView: View {
     @State private var showEnds = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ends: (start: String, finish: String)?
+
+    /// Kit's after-dark line for riding this now (Review: rides starting after dark get no sunset maths).
+    private var night: String? {
+        route.polyline.first.flatMap { SheetView.nightLine(start: .now, seconds: route.currentExpectedSeconds, at: $0) }
+    }
+    private var lowDetent: PresentationDetent { night == nil ? SheetView.collapsedDetent : SheetView.nightDetent }
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
 
@@ -121,6 +129,7 @@ struct RouteDetailView: View {
             if backPending { backPending = false; dismiss() }
         }) {
             SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
+                      night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
                       currentDetent: $detent, onStart: {
                 // Saved routes are rechecked at ride start too: a closure may have begun since opening.
                 checkClosures()
@@ -144,7 +153,8 @@ struct RouteDetailView: View {
             } message: { Text("It moves from Quick routes to your Routes.") }
             // From the brief: only the topmost sheet can present another.
             .sheet(item: $detailSight) { SightSheet(sight: $0) }
-            .presentationDetents([SheetView.collapsedDetent, .large], selection: $detent)
+            .presentationDetents([lowDetent, .large], selection: $detent)
+            .onChange(of: lowDetent, initial: true) { if detent != .large { detent = lowDetent } }
             .presentationBackgroundInteraction(.enabled)
             .presentationDragIndicator(.visible)
             .interactiveDismissDisabled()
@@ -219,7 +229,7 @@ struct RouteDetailView: View {
     }
 
     /// Re-plan the saved route through its waypoints; routing now bends round active closures.
-    private func replan(thenStart: Bool = false, forBike: Bool = false) {
+    private func replan(thenStart: Bool = false, forBike: Bool = false, lit: Bool = false) {
         guard !replanning else { return }
         replanning = true
         let bike = profile.bike
@@ -227,7 +237,7 @@ struct RouteDetailView: View {
             defer { replanning = false }
             let plan: RoutePlan?
             do {
-                plan = try await Routing.plan(through: route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike)
+                plan = try await Routing.plan(through: route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike, lit: lit)
             } catch {
                 plan = nil
                 bikeNote = error.localizedDescription   // no legal way for this bike: say so, keep the old line
@@ -235,6 +245,7 @@ struct RouteDetailView: View {
             if let plan, plan.polyline.count > 1 {
                 route.apply(plan)   // new line, turns and climb chart together
                 if forBike { bikeNote = "Re-planned for your \(bike.phrase)." }
+                if lit { litNote = plan.lit ? "I've moved it onto lit ways." : "A lit way would be over 30 % longer, so I kept this one." }
                 // Sights follow the new line: found afresh for Leisure, offline.
                 await pick()
                 checkClosures()

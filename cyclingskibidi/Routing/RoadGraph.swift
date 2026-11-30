@@ -152,6 +152,13 @@ nonisolated struct RoadGraph: Sendable {
         }
     }
 
+    /// Lit routing: an `unlit` way costs 3x, an untagged path 1.3x. Only ~10 % of ways carry `lit`, so
+    /// untagged streets (cls >= 2) count as lit: Singapore's public roads are street-lit.
+    /// ponytail: tag coverage is thin; a bundled streetlight layer would beat guessing by class.
+    static func darkFactor(_ f: EdgeFlags, cls: UInt8) -> Float {
+        f.contains(.unlit) ? 3 : f.contains(.lit) || cls >= 2 ? 1 : 1.3
+    }
+
     private func allows(_ bike: BikeType, _ e: Int) -> Bool { bike.allowed(flags[e], cls: cls[e]) }
 
     /// Extra cost on entering a node inside a closure / walk-only zone (metres).
@@ -174,7 +181,7 @@ nonisolated struct RoadGraph: Sendable {
     /// `scenic` nodes (with `scenicStrength` 0…1) make edges between two of them cheaper,
     /// as `PCNGraph.scenic` does; the heuristic is scaled to match.
     func route(_ a: Coord, _ b: Coord, profile: Profile, closed: [NoGoCircle] = [], walk: [NoGoCircle] = [],
-               scenic: Set<Int32> = [], scenicStrength: Double = 0, bike: BikeType = .regular) -> [Coord]? {
+               scenic: Set<Int32> = [], scenicStrength: Double = 0, bike: BikeType = .regular, lit: Bool = false) -> [Coord]? {
         guard let s = nearest(a, bike: bike), let t = nearest(b, bike: bike) else { return nil }
         if s == t { return [a, coord(s), b] }
         let pretty = scenic.isEmpty ? Float(1) : Float(1 - PCNGraph.maxScenicDiscount * min(max(scenicStrength, 0), 1))
@@ -200,6 +207,7 @@ nonisolated struct RoadGraph: Sendable {
                 let v = Int(to[e])
                 var w = Float(len[e]) / 2 * factors[Int(cls[e])]
                 if bike.walks(flags[e]) { w *= Self.walkFactor }
+                if lit { w *= Self.darkFactor(flags[e], cls: cls[e]) }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
                 w += extra[Int32(v)] ?? 0
                 // A path on or off a crossing node: half each way, so going straight over pays it all
@@ -272,6 +280,28 @@ extension RoadGraph {
         assert(!pushed.contains(c) && g.walkedRuns(pushed, bike: .pab).count == 1, "the footpath is one walked stretch")
         assert(g.walkedRuns(pushed, bike: .regular).isEmpty, "a bicycle rides footpaths")
         assert(g.flags[0] == .footway && g.flags[1].isEmpty, "flags read back per edge")
+    }
+
+    /// A–B is an unlit path; A–C–B a lit one ~12 % longer. Lit routing takes the detour.
+    static func selfCheckLit() {
+        let pts: [(Int32, Int32)] = [(1_300_000, 103_800_000), (1_300_000, 103_801_000), (1_300_250, 103_800_500)]
+        let c = pts.map { Coord(lat: Double($0.0) / 1e6, lon: Double($0.1) / 1e6) }
+        let ways: [(Int, Int, EdgeFlags)] = [(0, 1, .unlit), (0, 2, .lit), (2, 1, .lit)]
+        let edges = ways.flatMap { [($0.0, $0.1, $0.2), ($0.1, $0.0, $0.2)] }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+        var first = [UInt32](repeating: 0, count: pts.count + 1)
+        for e in edges { first[e.0 + 1] += 1 }
+        for i in 0..<pts.count { first[i + 1] += first[i] }
+        var d = Data("RDG2".utf8)
+        func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
+        put([UInt32(pts.count), UInt32(edges.count)])
+        put(pts.map(\.0)); put(pts.map(\.1)); put(first)
+        put(edges.map { UInt32($0.1) })
+        put(edges.map { UInt16((Geo.distance(c[$0.0].cl, c[$0.1].cl) * 2).rounded()) })
+        put(edges.map { _ in UInt8(1) }); put(edges.map(\.2.rawValue))
+        guard let g = RoadGraph(data: d) else { return assertionFailure("toy lit graph did not load") }
+        assert(g.route(c[0], c[1], profile: .fast)?.contains(c[2]) == false, "by day, the unlit shortcut")
+        assert(g.route(c[0], c[1], profile: .fast, lit: true)?.contains(c[2]) == true, "lit routing takes the lit detour")
+        assert(darkFactor([], cls: 3) == 1 && darkFactor([], cls: 1) > 1, "untagged streets count as lit, untagged paths don't")
     }
 
     /// Sidewalks south (A, A2) and north (B, B2) of a primary road (X–Y). A–X–B crosses at X with
