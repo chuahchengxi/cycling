@@ -78,10 +78,13 @@ struct SheetView: View {
                         turnList
                     }
                     .padding(20)
-                    .padding(.bottom, 90)
+                    .padding(.bottom, 120)
                 }
                 .safeAreaInset(edge: .bottom) {
-                    startButton.padding([.horizontal, .bottom], 20)
+                    startButton
+                        .padding([.horizontal, .bottom], 20)
+                        .frame(maxWidth: .infinity)
+                        .background(KitColor.paper)   // nothing from the scroll content shows through the footer
                 }
             }
         }
@@ -101,21 +104,40 @@ struct SheetView: View {
 
     // MARK: Pieces
 
+    /// The three figures on one line when they fit; stacked under the mode at large text.
     private var summary: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 16) {
-            Text(Fmt.km(route.distanceMeters))
-            summaryDivider
-            Text(Fmt.duration(route.currentExpectedSeconds))
-            summaryDivider
-            Text(route.difficulty.rawValue)
-            Spacer(minLength: 0)
-            ModeTag(mode: route.mode).fixedSize()   // the ride mode is the emphasis; one line
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                summaryFigures
+                Spacer(minLength: 8)
+                ModeTag(mode: route.mode)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                summaryFigures
+                ModeTag(mode: route.mode)
+            }
         }
         .font(.title2.bold())
-        .lineLimit(1)
-        .minimumScaleFactor(0.75)   // shrink to fit rather than wrap ("Leisure"/"Moderate")
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, collapsed ? 20 : 0)
+    }
+
+    private var summaryFigures: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                Text(Fmt.km(route.distanceMeters))
+                summaryDivider
+                Text(Fmt.duration(route.currentExpectedSeconds))
+                summaryDivider
+                Text(route.difficulty.rawValue)
+            }
+            .lineLimit(1).minimumScaleFactor(0.7)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Fmt.km(route.distanceMeters))
+                Text(Fmt.duration(route.currentExpectedSeconds))
+                Text(route.difficulty.rawValue)
+            }
+        }
     }
 
     @ViewBuilder
@@ -187,12 +209,20 @@ struct SheetView: View {
     }
 
     private var climb: some View {
-        HStack(spacing: 28) {
-            Label("Uphill \(Int(route.ascentMeters)) m", systemImage: "arrow.up.right")
-            Label("Downhill \(Int(route.descentMeters)) m", systemImage: "arrow.down.right")
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 28) { uphill; downhill }
+            VStack(alignment: .leading, spacing: 6) { uphill; downhill }
         }
         .font(.headline)
         .foregroundStyle(.secondary)
+    }
+
+    private var uphill: some View {
+        Label("Uphill \(Int(route.ascentMeters)) m", systemImage: "arrow.up.right").lineLimit(2)
+    }
+
+    private var downhill: some View {
+        Label("Downhill \(Int(route.descentMeters)) m", systemImage: "arrow.down.right").lineLimit(2)
     }
 
     /// Kit/chart · elevation (Figma v3 · 03): board fill, 2 pt ink border, sage bars, ochre steepest climb.
@@ -418,18 +448,10 @@ struct SheetView: View {
         }
     }
 
-    /// Kit/button primary (Figma v3 · 03): the one sage button on the brief.
+    /// The one Kit primary button on the brief: same square sage button as every other screen.
     private var startButton: some View {
-        let disabled = route.polyline.count < 2 || replanning
-        // HIG: the sheet's one primary action, native and prominent; green like Maps' Go.
-        return Button(action: onStart) {
-            Label("Start ride", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity, minHeight: 34)
-        }
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.capsule)
-        .controlSize(.large)
-        .tint(.green)
-        .disabled(disabled)
+        KitButton(title: "Start ride", icon: "kit-icon-play", style: .primary, action: onStart)
+            .disabled(route.polyline.count < 2 || replanning)
     }
 }
 

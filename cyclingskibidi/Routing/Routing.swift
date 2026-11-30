@@ -50,8 +50,11 @@ enum Routing {
     /// triple every estimate, hence a speed-based estimate of our own.
     /// ponytail: one speed per mode for every rider. Learn it per rider from
     /// their own finished rides once there are enough of them.
-    static func duration(distance: Double, ascent: Double, mode: RideMode, bike: BikeType = .regular) -> Double {
-        (distance + ascent * 10) / (speedKmh(mode, bike) * 1000 / 3600)
+    static func duration(distance: Double, ascent: Double, mode: RideMode, bike: BikeType = .regular, walk: Double = 0) -> Double {
+        let pace = speedKmh(mode, bike) * 1000 / 3600
+        // A PAB pushes along footpaths at walking pace; costing those metres as cycling
+        // made the ETA (and "left"/"arrival") optimistically short.
+        return max(0, distance - walk) / pace + walk / (5 * 1000 / 3600) + ascent * 10 / pace
     }
 
     /// The mode's planning speed for this bike, capped at its legal top speed.
@@ -163,7 +166,8 @@ enum Routing {
         let pcn = mode == .fast ? nil : await PCNDataset.graph()
         plan.steps = PCNRouting.steps(from: poly, pcn: pcn, roads: roads)
         plan.elevations = Elevation.profile(along: cl)
-        plan.expected = duration(distance: plan.distance, ascent: plan.ascent, mode: mode, bike: bike)
+        let walkMeters = plan.walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
+        plan.expected = duration(distance: plan.distance, ascent: plan.ascent, mode: mode, bike: bike, walk: walkMeters)
         plan.polyline = zip(cl, plan.elevations.isEmpty ? [] : resample(plan.elevations, to: cl.count))
             .map { Coord($0.0, alt: $0.1) }
         if plan.polyline.isEmpty { plan.polyline = poly }
@@ -261,10 +265,10 @@ extension Route {
         elevationData = Blob.encode(plan.elevations)
         ascentMeters = plan.ascent
         descentMeters = plan.descent
-        expectedSeconds = Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: bike)
+        bikeRaw = plan.bike.rawValue
+        expectedSeconds = plan.expected   // already costed with the plan's bike and walk metres
         difficulty = .rated(distanceMeters: distanceMeters, ascentMeters: ascentMeters)
         noBikeData = plan.noBikeCrossings.isEmpty ? nil : Blob.encode(plan.noBikeCrossings)
-        bikeRaw = plan.bike.rawValue
         walkData = plan.walkSegments.isEmpty ? nil : Blob.encode(plan.walkSegments)
         restStopData = nil   // found afresh for the new line by the route brief
     }
@@ -274,7 +278,8 @@ extension Route {
     /// so a route saved under an old speed table never shows a stale ETA.
     /// `expectedSeconds` itself stays around for compatibility/new saves.
     var currentExpectedSeconds: Double {
-        Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: bike)
+        let walk = walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
+        return Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: bike, walk: walk)
     }
 }
 
@@ -303,6 +308,13 @@ extension Routing {
                "moderate should plan 1 km flat at exactly 18 km/h")
         assert(duration(distance: 1000, ascent: 0, mode: .leisure) == 288,
                "leisure should plan 1 km flat at exactly 12.5 km/h, the midpoint of 10-15 km/h")
+        assert(duration(distance: 1000, ascent: 0, mode: .moderate, walk: 300) > 300,
+               "300 m of pushing must cost walking time, not cycling time")
+        var kidsPlan = RoutePlan(); kidsPlan.distance = 1000; kidsPlan.bike = .kids
+        kidsPlan.expected = duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids)
+        let kidsRoute = Route(name: "Kids bike"); kidsRoute.mode = .leisure; kidsRoute.apply(kidsPlan)
+        assert(kidsRoute.bike == .kids && kidsRoute.expectedSeconds == kidsPlan.expected,
+               "apply must store the ETA of the plan's bike")
 
         // A route saved under an old speed table must not show its stale stored
         // estimate: the mode's current speed always wins for display/filtering.

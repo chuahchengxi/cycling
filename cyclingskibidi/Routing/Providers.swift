@@ -22,6 +22,28 @@ enum Providers {
 
     static var healthAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
 
+    static func selfCheck() {
+        let p = [TrackPoint(lat: 0, lon: 0, alt: 0, t: 0, speed: 5),
+                 TrackPoint(lat: 0, lon: 0, alt: 0, t: 10, speed: 5),
+                 TrackPoint(lat: 0, lon: 0, alt: 0, t: 70, speed: 5),   // a 60 s GPS gap
+                 TrackPoint(lat: 0, lon: 0, alt: 0, t: 80, speed: 5),
+                 TrackPoint(lat: 0, lon: 0, alt: 0, t: 90, speed: 0)]
+        assert(movingTime(from: p) == 30, "moving time drops the GPS gap but keeps the interval up to the stop")
+    }
+
+    /// Sampled time actually moving (speed > 0.5 m/s, GPS gaps cut off) — the same
+    /// rule the live recorder uses. Workout.duration includes stops at lights.
+    static func movingTime(from points: [TrackPoint]) -> Double {
+        guard points.count > 1 else { return 0 }
+        var total = 0.0
+        for i in 1..<points.count {
+            let dt = points[i].t - points[i - 1].t
+            guard dt > 0, dt < 30, max(points[i].speed, points[i - 1].speed) > 0.5 else { continue }
+            total += dt
+        }
+        return total
+    }
+
     static func requestAuthorization() async throws {
         guard healthAvailable else { return }
         let types: Set = [
@@ -38,11 +60,23 @@ enum Providers {
         guard healthAvailable else { return 0 }
         try await requestAuthorization()
 
-        let descriptor = HKSampleQueryDescriptor(
-            predicates: [HKSamplePredicate.workout(HKQuery.predicateForWorkouts(with: .cycling))],
-            sortDescriptors: [SortDescriptor(\HKWorkout.startDate, order: .reverse)],
-            limit: limit)
-        let workouts: [HKWorkout] = try await descriptor.result(for: store)
+        // Page through the whole history: a single 100-workout batch left every
+        // older ride out of "All" forever, because each sync re-skipped that batch.
+        var workouts: [HKWorkout] = []
+        var end: Date?
+        while true {
+            let cycling = HKQuery.predicateForWorkouts(with: .cycling)
+            let when = end.map { HKQuery.predicateForSamples(withStart: nil, end: $0, options: [.strictEndDate]) }
+            let predicate = when.map { NSCompoundPredicate(andPredicateWithSubpredicates: [$0, cycling]) } ?? cycling
+            let descriptor = HKSampleQueryDescriptor(
+                predicates: [HKSamplePredicate.workout(predicate)],
+                sortDescriptors: [SortDescriptor(\HKWorkout.startDate, order: .reverse)],
+                limit: limit)
+            let batch: [HKWorkout] = try await descriptor.result(for: store)
+            workouts.append(contentsOf: batch)
+            guard batch.count == limit, let oldest = batch.last?.startDate, oldest < (end ?? .distantFuture) else { break }
+            end = oldest.addingTimeInterval(-1)
+        }
 
         let existing = Set((try? context.fetch(FetchDescriptor<Ride>()))?.map(\.externalID) ?? [])
         var imported = 0
@@ -64,17 +98,20 @@ enum Providers {
             let locations = try await locations(for: workout)
             if !locations.isEmpty {
                 let t0 = locations[0].timestamp
-                ride.trackData = Blob.encode(locations.map {
+                let track = locations.map {
                     TrackPoint(lat: $0.coordinate.latitude, lon: $0.coordinate.longitude,
                                alt: $0.altitude, t: $0.timestamp.timeIntervalSince(t0),
                                speed: max(0, $0.speed))
-                })
+                }
+                ride.trackData = Blob.encode(track)
+                let moving = Self.movingTime(from: track)
+                if moving > 0 { ride.movingSeconds = moving }   // otherwise keep the workout duration
                 ride.maxSpeed = locations.map { max(0, $0.speed) }.max() ?? 0
                 if ride.distanceMeters == 0 {
                     ride.distanceMeters = zip(locations, locations.dropFirst())
                         .reduce(0) { $0 + $1.1.distance(from: $1.0) }
                 }
-                let climb = Geo.climb(locations.map(\.altitude))
+                let climb = Geo.climb(Geo.smooth(locations.map(\.altitude)), threshold: 4)
                 ride.ascentMeters = climb.up
                 ride.descentMeters = climb.down
             }
@@ -241,9 +278,9 @@ final class GPXParser: NSObject, XMLParserDelegate {
             let dt = filled[i].t - filled[i - 1].t
             filled[i].speed = dt > 0 ? d / dt : 0
         }
-        let climb = Geo.climb(filled.map(\.alt))
+        let climb = Geo.climb(Geo.smooth(filled.map(\.alt)), threshold: 4)
         ride.distanceMeters = distance
-        ride.movingSeconds = filled.last?.t ?? 0
+        ride.movingSeconds = Providers.movingTime(from: filled)
         ride.ascentMeters = climb.up
         ride.descentMeters = climb.down
         ride.maxSpeed = filled.map(\.speed).max() ?? 0

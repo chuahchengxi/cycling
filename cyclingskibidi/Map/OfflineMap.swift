@@ -291,7 +291,8 @@ struct OfflineMap: UIViewRepresentable {
                 v.markerTintColor = tint
                 v.titleVisibility = .hidden
                 v.displayPriority = .required
-                v.zPriority = .max   // start / finish flags stay above a place's card pointing nearby
+                // Only route flags outrank a place's card; rest-stop markers must not cover its address.
+                v.zPriority = (a.pin.id == "start" || a.pin.id == "finish" || a.pin.onTop) ? .max : .defaultUnselected
                 return v
             case .view(let content):
                 let v = MKAnnotationView(annotation: a, reuseIdentifier: nil)

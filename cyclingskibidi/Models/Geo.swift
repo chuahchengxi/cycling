@@ -314,6 +314,17 @@ enum Geo {
         return (up, down)
     }
 
+    /// Moving average before `climb`: raw GPS altitude wanders by metres even while
+    /// standing still, so a 3 m gate on unfiltered fixes invents a flat ride's climb.
+    static func smooth(_ altitudes: [Double], window: Int = 5) -> [Double] {
+        guard window > 1, altitudes.count > window else { return altitudes }
+        let half = window / 2
+        return altitudes.indices.map { i in
+            let lo = max(0, i - half), hi = min(altitudes.count - 1, i + half)
+            return (lo...hi).reduce(0) { $0 + altitudes[$1] } / Double(hi - lo + 1)
+        }
+    }
+
     /// Evenly spaced sample of a line, for elevation lookups and graphs.
     nonisolated static func sample(_ poly: [CLLocationCoordinate2D], count: Int) -> [CLLocationCoordinate2D] {
         guard poly.count > count, count > 1 else { return poly }
@@ -332,6 +343,8 @@ extension Geo {
         let d = distance(.init(latitude: 1.30, longitude: 103.80),
                          .init(latitude: 1.31, longitude: 103.80))
         assert(abs(d - 1111.9) < 2, "haversine off: \(d)")
+        let flat = (0..<40).map { $0 % 2 == 0 ? 9.5 : 13.5 }   // a flat ride with ±4 m GPS jitter
+        assert(climb(flat).up > 20 && climb(smooth(flat)).up < 1, "smoothing must remove invented climb")
 
         // A due-east line, and a fix 20 m north of its midpoint.
         let a = CLLocationCoordinate2D(latitude: 1.30, longitude: 103.80)

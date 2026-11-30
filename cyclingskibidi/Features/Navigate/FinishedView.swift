@@ -57,12 +57,13 @@ struct FinishedView: View {
     /// Native card, as in the Figma frame: the stats are the rider's, not Kit's voice.
     private func stat(_ caption: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(caption).font(.footnote).foregroundStyle(.secondary)
-            Text(value).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.7)
+            Text(caption).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+            Text(value).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.5)
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22))
+        .background(KitColor.board, in: .rect)
+        .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
         .accessibilityElement(children: .combine)
     }
 

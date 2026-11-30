@@ -63,6 +63,7 @@ struct KitAlarmView: View {
 
     @AppStorage(AlertScheme.storageKey) private var scheme: AlertScheme = .kit
     @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .caption) private var labelIcon: CGFloat = 16
     private var light: Bool { colorScheme == .light }
     private var fill: UInt32 { alarm.tone == .obstacle ? scheme.fills.obstacle : scheme.fills.noAccess }
     private var text: Color { Color(hex: AlertScheme.text(on: fill)) }
@@ -98,7 +99,7 @@ struct KitAlarmView: View {
                         actions.padding(.horizontal, 24)
                     }
                     .padding(.top, 14)
-                    .padding(.bottom, 28)
+                    .padding(.bottom, 80)   // the third button must scroll clear of the bottom tape
                     .frame(minHeight: geo.size.height)
                 }
                 .scrollBounceBehavior(.basedOnSize)
@@ -121,19 +122,25 @@ struct KitAlarmView: View {
     private var message: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                Image(label.icon).renderingMode(.template).resizable().frame(width: 16, height: 16).accessibilityHidden(true)
-                Text(label.text).font(.caption.bold()).tracking(0.96)
+                Image(label.icon).renderingMode(.template).resizable()
+                    .frame(width: labelIcon, height: labelIcon).accessibilityHidden(true)
+                Text(label.text).font(.caption.bold()).tracking(0.96).lineLimit(2).minimumScaleFactor(0.8)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .foregroundStyle(KitColor.ink)
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(light ? Color(hex: fill) : KitColor.paper)
             .overlay(Rectangle().stroke(KitColor.ink, lineWidth: 2))
 
-            Text(alarm.tone == .noAccess ? "STOP IN \(metres) m" : "\(metres) m")
-                .font(.system(size: alarm.tone == .noAccess ? 72 : 104, weight: .black, design: .monospaced))
-                .minimumScaleFactor(0.4).lineLimit(1)
-                .contentTransition(.numericText())
-                .accessibilityLabel(alarm.tone == .noAccess ? "Stop in \(metres) metres" : "\(metres) metres ahead")
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if alarm.tone == .noAccess { Text("STOP IN").font(.caption.bold()) }
+                Text("\(metres)")
+                    .font(.system(size: alarm.tone == .noAccess ? 72 : 104, weight: .black, design: .monospaced))
+                    .minimumScaleFactor(0.4).lineLimit(1).contentTransition(.numericText())
+                Text("m").font(.title2.bold())
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(alarm.tone == .noAccess ? "Stop in \(metres) metres" : "\(metres) metres ahead")
             Text(alarm.title).font(.title.bold())
             Text(alarm.detail).font(.body)
         }

@@ -121,6 +121,7 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.inline)
+                    .labelsHidden()   // the section header is the only title
                 } header: {
                     Text("Alarm colours")
                 } footer: {

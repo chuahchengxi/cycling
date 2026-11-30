@@ -47,6 +47,7 @@ struct QuickRideView: View {
                 if query.isEmpty { start.transition(appear) } else { found.transition(appear) }
             }
             .padding(20)
+            .padding(.bottom, 60)   // keep the last row clear of the glass tab bar
             .animation(.snappy, value: query.isEmpty)
         }
         .kitScreen()

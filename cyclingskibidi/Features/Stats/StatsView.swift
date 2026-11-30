@@ -27,7 +27,7 @@ struct StatsView: View {
         var id: String { rawValue }
 
         var start: Date {
-            let cal = Calendar.current
+            let cal = Closures.sg   // ride dates are Singapore instants; the phone's timezone must not shift the window
             switch self {
             case .week:  return cal.date(byAdding: .day, value: -7, to: .now) ?? .distantPast
             case .month: return cal.date(byAdding: .month, value: -1, to: .now) ?? .distantPast
@@ -78,6 +78,7 @@ struct StatsView: View {
                 Button { window = option } label: {
                     Text(option.rawValue)
                         .font(.footnote.weight(.semibold))
+                        .lineLimit(1).minimumScaleFactor(0.6)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(window == option ? KitColor.paper : KitColor.ink)
                         .background(window == option ? KitColor.ink : KitColor.paper)
@@ -118,13 +119,11 @@ struct StatsView: View {
     @ViewBuilder
     private func statTile(caption: String, value: String, unit: String = "") -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(caption).font(.footnote).foregroundStyle(KitColor.muted)
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(value).font(.kitNumber(.title)).lineLimit(1).minimumScaleFactor(0.6)
-                if !unit.isEmpty {
-                    Text(unit).font(.footnote).foregroundStyle(KitColor.muted)
-                }
-            }
+            Text(caption).font(.caption2).lineLimit(2).foregroundStyle(KitColor.muted)
+            (Text(value).font(.kitNumber(.title))
+                + Text(unit.isEmpty ? "" : " \(unit)").font(.footnote).foregroundStyle(KitColor.muted))
+                .lineLimit(2).minimumScaleFactor(0.6)
+                .accessibilityLabel("\(caption): \(value) \(unit)")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .kitCard(KitColor.board, padding: 12)
@@ -280,7 +279,7 @@ struct RideRow: View {
                 Text(ride.routeName.isEmpty ? "Ride" : ride.routeName)
                     .font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text("\(ride.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(ride.source.rawValue)")
-                    .font(.footnote).foregroundStyle(KitColor.muted).lineLimit(1)
+                    .font(.footnote).foregroundStyle(KitColor.muted).lineLimit(2)
             }
             Spacer(minLength: 4)
             VStack(alignment: .trailing, spacing: 2) {

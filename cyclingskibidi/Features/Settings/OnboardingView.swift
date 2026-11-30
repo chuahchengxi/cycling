@@ -13,6 +13,7 @@ struct OnboardingView: View {
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @State private var page = 0
     @State private var sensitivity: FallSensitivity = .normal
+    @ScaledMetric(relativeTo: .body) private var pageFooterSpace: CGFloat = 120
 
     private let lastPage = 2
 
@@ -85,7 +86,7 @@ struct OnboardingView: View {
                 extra()
             }
             .padding(24)
-            .padding(.bottom, 40)   // clear the page dots
+            .padding(.bottom, pageFooterSpace)   // clear the page dots at every text size
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

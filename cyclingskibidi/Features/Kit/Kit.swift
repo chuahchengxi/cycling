@@ -25,7 +25,9 @@ nonisolated enum Kit {
     static func score(_ s: Sight, profile: RiderProfile, facts: [String: PlaceFacts]) -> Double {
         let f = s.osmID.flatMap { facts[$0] }
         let tags = Set(f?.note?.persona ?? [])
+        let contextTags = Set(profile.today.map(\.rawValue))   // kids / quiet / visiting
         let interest: Double = profile.likes.contains { !$0.personaTags.isDisjoint(with: tags) } ? 3
+            : !contextTags.isDisjoint(with: tags) ? 2.5   // "how I'm riding today" now counts
             : profile.likes.contains { $0.categories.contains(s.category) } ? 2 : 0
         let notable: Double = f?.note != nil ? 1.5 : f?.wiki == true ? 1 : 0
         return interest + notable + weight(s.category, profile)
@@ -101,7 +103,8 @@ nonisolated enum Kit {
 
     /// Circles to steer round for "How I'm riding today": Keep it quiet avoids crowds
     /// (weekend crowds on Sat/Sun, evening crowds 17:00–22:00); With kids avoids crowds
-    /// and dismount stretches. Visiting Singapore doesn't bend the route (plan 5).
+    /// and dismount stretches. Visiting Singapore doesn't bend the route, but all three
+    /// contexts now boost matching persona tags in `score`.
     static func avoidCircles(for context: Set<RideContext>, at start: Date,
                              facts: [String: PlaceFacts] = Discovery.facts, places: [Sight] = Discovery.places) -> [NoGoCircle] {
         guard context.contains(.quiet) || context.contains(.kids) else { return [] }
@@ -112,6 +115,9 @@ nonisolated enum Kit {
         if evening { avoid.insert("crowded_evening") }
         if context.contains(.kids) { avoid.insert("dismount") }
         return places.compactMap { p in
+            let tags = Set(p.osmID.flatMap({ facts[$0]?.note?.persona }) ?? [])
+            // Don't steer away from a place the rider came for ("With kids" → the 26 slides).
+            guard tags.isDisjoint(with: Set(context.map(\.rawValue))) else { return nil }
             guard let reasons = p.osmID.flatMap({ facts[$0]?.note?.reasons }), !avoid.isDisjoint(with: reasons) else { return nil }
             return NoGoCircle(coord: Coord(lat: p.lat, lon: p.lon), radiusMeters: 150)
         }
@@ -170,6 +176,11 @@ extension Kit {
         assert(score(hawker, profile: food, facts: ["h": facts(note: foodNote)])
                > score(hawker, profile: RiderProfile(likes: [.food]), facts: ["h": facts(note: PlaceNote())]),
                "persona tag beats category-only")
+        var kidNote = PlaceNote(); kidNote.persona = ["kids"]
+        let kidPark = p("kid", 103.815)
+        assert(score(kidPark, profile: RiderProfile(today: [.kids]), facts: ["kid": facts(note: kidNote)])
+               > score(kidPark, profile: RiderProfile(), facts: ["kid": facts(note: kidNote)]),
+               "how I'm riding today lifts a matching persona tag")
         let none = RiderProfile()
         assert(score(park, profile: none, facts: ["k": facts(note: PlaceNote())]) > score(park, profile: none, facts: ["k": facts(wiki: true)])
                && score(park, profile: none, facts: ["k": facts(wiki: true)]) > score(park, profile: none, facts: plain), "note > wiki > nothing")
@@ -185,6 +196,12 @@ extension Kit {
         let quick = quickPicks(candidates(cafes + [museum], profile: none, facts: f2), polyline: line, cumulative: cum, count: 3, facts: f2)
         assert(quick.count == 3 && quick.contains { $0.name == "m" }, "no interests: \(quick.map(\.name))")
         assert(quick.map(\.offsetAlong) == quick.map(\.offsetAlong).sorted(), "quick picks in route order")
+        // A kid-tagged place is not steered around on a weekend "With kids" ride.
+        var crowdNote = PlaceNote(); crowdNote.persona = ["kids"]; crowdNote.reasons = ["crowded_weekend"]
+        let kidSpot = p("crowded", 103.84)
+        let sunday = Closures.sg.date(from: DateComponents(year: 2026, month: 11, day: 29, hour: 10))!
+        assert(avoidCircles(for: [.kids], at: sunday, facts: ["crowded": facts(note: crowdNote)], places: [kidSpot]).isEmpty,
+               "a place the rider came for is not steered around")
         assert(quick.allSatisfy { $0.note?.isEmpty == false }, "every quick pick has a note")
 
         // Candidates: at most 40, best first, 5 fields starting with the OSM ID.

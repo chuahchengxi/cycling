@@ -721,6 +721,8 @@ struct ObstacleReportView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .subheadline) private var kindIcon: CGFloat = 16
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var kind: ObstacleKind = .pothole
     @State private var note = ""
     @State private var keep: Keep = .week
@@ -744,7 +746,10 @@ struct ObstacleReportView: View {
     }
 
     private var columns: [GridItem] {
-        [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+        // At accessibility sizes a full-width row reads as words, not split characters.
+        dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible(), spacing: 12)]
+            : [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
     }
 
     var body: some View {
@@ -808,9 +813,10 @@ struct ObstacleReportView: View {
         return Button { kind = k } label: {
             HStack(spacing: 10) {
                 Image(icon).renderingMode(.template).resizable()
-                    .frame(width: 16, height: 16)
+                    .frame(width: kindIcon, height: kindIcon)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(k.rawValue).font(.subheadline.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true).minimumScaleFactor(0.8)
                     if k == .closed {
                         Text("Reroutes you").font(.caption2).foregroundStyle(KitColor.muted)
                     }

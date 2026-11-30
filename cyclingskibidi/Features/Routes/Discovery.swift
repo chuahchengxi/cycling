@@ -224,7 +224,11 @@ nonisolated enum Discovery {
         return places
             .compactMap { p -> (Sight, Bool, Double)? in
                 guard !leisureOnly || leisureCategories.contains(p.category) else { return nil }
-                let hay = fold(p.name + " " + icon(for: p.category).label + " " + keywords(p.category))
+                let f = facts[p.osmID ?? ""]
+                let note = f?.note
+                let researched = [note?.note ?? "", (note?.dishes ?? []).joined(separator: " "),
+                                  (note?.stalls ?? []).map(\.name).joined(separator: " "), note?.best_time ?? ""].joined(separator: " ")
+                let hay = fold(p.name + " " + icon(for: p.category).label + " " + keywords(p.category) + " " + researched)
                 guard folded.allSatisfy(hay.contains) else { return nil }
                 // Whole words rank first, so "park" isn't buried under "Bike parking".
                 let hayWords = Set(hay.split { !$0.isLetter && !$0.isNumber }.map { w in
@@ -247,14 +251,15 @@ nonisolated enum Discovery {
     /// Extra words a category answers to, beyond its label.
     private static func keywords(_ category: String) -> String {
         switch category {
-        case "worship": return "temple church mosque"
-        case "hawker":  return "food court"
+        case "worship": return "temple church mosque masjid hindu chapel synagogue monastery"
+        case "hawker":  return "food court bib gourmand michelin"
         case "cafe":    return "coffee"
-        case "station": return "mrt lrt"
-        case "toilets": return "toilet restroom loo"
-        case "drinkingWater": return "water tap fountain"
+        case "station": return "mrt lrt train bus interchange"
+        case "toilets": return "toilet restroom loo washroom wc bathroom public"
+        case "drinkingWater": return "water tap fountain refill bottle"
         case "shelter": return "shade rain"
         case "repair": return "pump"
+        case "bikeParking": return "rack parking"
         case "bikeRental": return "hire rent"
         case "heritage": return "historic monument"
         default:        return ""
@@ -354,6 +359,10 @@ nonisolated enum Discovery {
         assert(facts.values.contains { $0.note?.dishes?.isEmpty == false }, "overlay missing or not joined")
         assert(facts.values.allSatisfy { $0.note == nil || $0.note?.sources?.isEmpty == false }, "every note must carry its sources")
         assert(!search("toilets", near: line[0]).isEmpty, "amenities must be searchable")
+        assert(!search("public toilet", near: line[0]).isEmpty, "public toilet alias")
+        assert(!search("bike rack", near: line[0]).isEmpty, "bike rack alias")
+        assert(!search("water refill", near: line[0]).isEmpty, "water refill alias")
+        assert(!search("bib gourmand", near: line[0]).isEmpty, "researched note text is searchable")
         // A note's sourced hours beat OSM's: Masjid Sultan is closed Fridays; Gardens by the Bay's OSM
         // 09:00-21:00 (the conservatories) must not hide the gardens at 06:00. 2026-11-27 is a Friday.
         let fri15 = Closures.sg.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 15))!
@@ -585,8 +594,16 @@ struct SightSheet: View {
         if let n = sight.note, !n.isEmpty, n != icon.label { return n }
         var parts = ["A \(icon.label.lowercased())"]
         if let area = facts?.area, area >= 10_000 { parts[0] += String(format: " of about %.0f ha", area / 10_000) }
+        if let stalls = facts?.note?.stalls, !stalls.isEmpty {
+            parts.append("Stalls include \(stalls.prefix(3).map(\.name).joined(separator: ", "))")
+        }
+        if let dishes = facts?.note?.dishes, !dishes.isEmpty {
+            parts.append("Known for \(dishes.prefix(2).joined(separator: " and "))")
+        }
+        if let best = facts?.note?.best_time, !best.isEmpty { parts.append("Best time: \(best)") }
         if sight.offsetAlong > 0 { parts.append("\(Fmt.km(sight.offsetAlong)) along your route") }
-        return parts.joined(separator: ", ") + ". I don't have notes on it yet."
+        let hasResearched = parts.count > 1 || (facts?.note?.stalls?.isEmpty == false) || (facts?.note?.dishes?.isEmpty == false)
+        return parts.joined(separator: ", ") + "." + (hasResearched ? "" : " I don't have notes on it yet.")
     }
 
     /// Everything else we know, one line each: stalls, dishes, best time, hours, route position, address.

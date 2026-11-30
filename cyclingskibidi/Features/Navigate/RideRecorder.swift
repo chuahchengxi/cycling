@@ -309,7 +309,7 @@ final class RideRecorder {
         ride.distanceMeters = distance
         ride.movingSeconds = movingSeconds
         ride.maxSpeed = maxSpeed
-        let climb = Geo.climb(track.map(\.alt))
+        let climb = Geo.climb(Geo.smooth(track.map(\.alt)), threshold: 4)
         ride.ascentMeters = climb.up
         ride.descentMeters = climb.down
         ride.trackData = Blob.encode(track)
@@ -416,12 +416,11 @@ final class RideRecorder {
         lastFixAt = now
 
         let raw = max(0, loc.speed)
+        guard phase == .running else { return }   // a paused phone in a car must not set maxSpeed
         speed = raw
         maxSpeed = max(maxSpeed, raw)
         // Exponential average, so the ETA does not lurch at every traffic light.
         rollingSpeed = rollingSpeed == 0 ? raw : rollingSpeed * 0.8 + raw * 0.2
-
-        guard phase == .running else { return }
 
         if let prev = lastRecorded {
             let step = loc.distance(from: prev)
