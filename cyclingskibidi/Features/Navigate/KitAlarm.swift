@@ -4,7 +4,8 @@
 //
 //  One full-screen alarm for everything the rider must not ride into: a marked
 //  hazard (ochre), a closure the route still touches, a walk-your-bike stretch and
-//  a no-bike entrance (terracotta). Plus the two banners plan 2b added: walk your
+//  a no-bike entrance and a bundled dismount point (terracotta). A bundled busy
+//  crossing only warns (Hazards.swift), so its screen never shows. Plus the two banners plan 2b added: walk your
 //  bike (Figma v3 · 16) and a refused reroute (v3 · 14).
 //
 
@@ -12,7 +13,7 @@ import SwiftUI
 import AudioToolbox
 
 nonisolated struct KitAlarm: Equatable, Sendable {
-    enum Kind: Equatable, Sendable { case hazard(ObstacleKind), closure, walk, noBikes(expressway: Bool) }
+    enum Kind: Equatable, Sendable { case hazard(ObstacleKind), closure, walk, noBikes(expressway: Bool), dismount, crossing }
     enum Tone: Sendable { case obstacle, noAccess }
 
     let key: String
@@ -24,13 +25,18 @@ nonisolated struct KitAlarm: Equatable, Sendable {
     /// The no-go radius to route round ("Find a way round" on a walk stretch).
     var radius: Double = 0
 
-    var tone: Tone { if case .hazard = kind { return .obstacle } else { return .noAccess } }
+    var tone: Tone {
+        switch kind {
+        case .hazard, .crossing: .obstacle
+        default: .noAccess
+        }
+    }
 
     /// Kit's two buttons; every kind also has "It's not there".
     var buttons: (primary: String, secondary: String) {
         switch kind {
-        case .hazard, .closure: return ("Take the detour", "I see it, carry on")
-        case .walk: return ("I'll walk my bike", "Find a way round")
+        case .hazard, .closure, .crossing: return ("Take the detour", "I see it, carry on")
+        case .walk, .dismount: return ("I'll walk my bike", "Find a way round")
         case .noBikes: return ("Take the way round", "Show me on the map")
         }
     }
@@ -68,12 +74,14 @@ struct KitAlarmView: View {
         case .noBikes: ("kit-icon-expressway", "KIT · NO BIKES")
         case .closure: ("kit-icon-closed", "KIT · PATH CLOSED")
         case .walk: ("kit-icon-closed", "KIT · NO CYCLING")
+        case .dismount: ("kit-icon-closed", "KIT · DISMOUNT")
+        case .crossing: ("kit-icon-hazard", "KIT · BUSY CROSSING")
         }
     }
     private var icons: (primary: String, secondary: String) {
         switch alarm.kind {
-        case .hazard, .closure: ("kit-icon-chevron", "kit-icon-check")
-        case .walk, .noBikes: ("kit-icon-flag", "kit-icon-chevron")
+        case .hazard, .closure, .crossing: ("kit-icon-chevron", "kit-icon-check")
+        case .walk, .noBikes, .dismount: ("kit-icon-flag", "kit-icon-chevron")
         }
     }
 

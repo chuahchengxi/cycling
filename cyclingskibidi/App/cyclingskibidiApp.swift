@@ -53,6 +53,7 @@ struct cyclingskibidiApp: App {
         PCNGraph.selfCheckAStar()
         Elevation.selfCheck()
         Closures.selfCheck()
+        Hazards.selfCheck()
         Task { await PCNDataset.selfCheck() }
         Task { await PCNRouting.selfCheck() }
         Task { await RoadNetwork.selfCheck() }

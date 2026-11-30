@@ -32,6 +32,10 @@ struct SheetView: View {
     /// No-bike crossings and walk stretches, worked out once per line off the main actor.
     @State private var noBike: (crossings: [(line: NoBikeLine?, along: Double, legLength: Double)], walk: [(name: String, along: Double, length: Double)]) = ([], [])
 
+    /// Bundled dismount points and busy crossings on the line (Hazards.swift), looked up live.
+    @State private var hazards: [(hazard: Hazard, along: Double, at: Coord)] = []
+    @State private var showHazards = false
+
     /// Just the summary line and Start: no empty space above the button.
     static let collapsedDetent = PresentationDetent.height(160)
     private var collapsed: Bool { currentDetent == Self.collapsedDetent }
@@ -53,6 +57,7 @@ struct SheetView: View {
                         climb
                         elevationGraph
                         if !noBike.crossings.isEmpty || !noBike.walk.isEmpty { noBikeList }
+                        if let line = Hazards.briefLine(hazards.map(\.hazard)) { hazardList(line) }
                         if closures.active.contains(where: { $0.kind == .closure }) || !closures.expired.isEmpty { closureList }
                         if !obstacles.isEmpty { obstacleList }
                         if !route.sights.isEmpty {
@@ -75,10 +80,11 @@ struct SheetView: View {
             let (polyline, found) = (route.polyline, route.noBikeCrossings)
             let walk = closures.active.filter { $0.kind == .noCycling }
             let circles = walk.flatMap(\.noGoCircles), names = walk.flatMap { c in c.noGoCircles.map { _ in c.name } }
-            noBike = await Task.detached {
+            (noBike, hazards) = await Task.detached {
                 let line = polyline.map(\.cl), cum = Geo.cumulative(line)
-                return (found.map { NoBike.describe($0, on: line, cumulative: cum) },
-                        NoBike.walkStretches(on: polyline, walk: circles, names: names))
+                return ((found.map { NoBike.describe($0, on: line, cumulative: cum) },
+                         NoBike.walkStretches(on: polyline, walk: circles, names: names)),
+                        Hazards.along(line, cumulative: cum))
             }.value
         }
     }
@@ -239,6 +245,24 @@ struct SheetView: View {
                             Text("No cycling here: walk your bike \(Int(w.length.rounded())) m.").font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Kit's count of bundled hazards; tap to list them in route order.
+    private func hazardList(_ line: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button { withAnimation { showHazards.toggle() } } label: {
+                KitBubble(label: "Kit · on your way", text: line, mood: .alarmed)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(showHazards ? "Hides the list" : "Lists them")
+            if showHazards {
+                ForEach(Array(hazards.enumerated()), id: \.offset) { _, h in
+                    Label("\(h.hazard.title) · \(Fmt.km(h.along))",
+                          systemImage: h.hazard.kind == .dismount ? "figure.walk" : "exclamationmark.triangle")
+                        .font(.subheadline.weight(.semibold))
                 }
             }
         }

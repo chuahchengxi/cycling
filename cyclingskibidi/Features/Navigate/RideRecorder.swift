@@ -135,6 +135,10 @@ final class RideRecorder {
     private var alarmClosest = Double.infinity
     /// Closures and walk stretches the current line touches (recomputed on load and reroute).
     var alarmZones: [AlarmZone] = []
+    /// Bundled dismount points and busy crossings on the current line (recomputed with the zones).
+    var lineHazards: [(hazard: Hazard, along: Double, at: Coord)] = []
+    /// Room to step round a dismount point ("Find a way round").
+    static let dismountRadius = 30.0
     /// The first warning (sound + haptic) for an alarm still `warnDistance` away.
     var onAlarmWarn: ((KitAlarm) -> Void)?
 
@@ -329,7 +333,7 @@ final class RideRecorder {
         rerouteFailure = nil; rerouteBlockedReason = nil
         noBikeAhead = nil; silencedNoBike = []; walkingThrough = nil; entranceLast = [:]; entranceAlarmed = []; noBikeLastFix = nil
         nearHazard = nil; warnedHazards.removeAll()
-        obstacleAlarm = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []
+        obstacleAlarm = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []
         // A ride cannot inherit the previous ride's pace or distance.
         rollingSpeed = 0; lastRecorded = nil; offRouteStreak = 0
     }
@@ -582,6 +586,7 @@ final class RideRecorder {
 
     private func refreshAlarmZones() {
         alarmZones = Self.alarmZones(Closures.bundled() + Closures.marked + footpaths, polyline: polyline, cumulative: cumulative, on: Closures.now)
+        lineHazards = Hazards.along(polyline, cumulative: cumulative)
     }
 
     /// Hazards, closures and walk stretches: warn once at `warnDistance`, take over once per
@@ -604,6 +609,12 @@ final class RideRecorder {
                                        detail: z.walk ? "No cycling on this stretch." : (z.note.isEmpty ? "Closed ahead." : z.note),
                                        distance: edge.d, coordinate: edge.c.coord, radius: edge.c.radiusMeters))
         }
+        for x in lineHazards where x.along >= distanceAlong - Self.awayMetres && x.along - distanceAlong <= Self.alarmRearm * 2 {
+            let dismount = x.hazard.kind == .dismount
+            candidates.append(KitAlarm(key: x.hazard.key, kind: dismount ? .dismount : .crossing, title: x.hazard.title,
+                                       detail: dismount ? "Get off and walk your bike here." : "Slow down and look both ways.",
+                                       distance: Geo.distance(fix, x.at.cl), coordinate: x.at, radius: dismount ? Self.dismountRadius : 0))
+        }
         for c in candidates where c.distance > Self.alarmRearm { warnedAlarms.remove(c.key); shownAlarms.remove(c.key) }
 
         if let showing = obstacleAlarm {
@@ -612,9 +623,13 @@ final class RideRecorder {
             if now.distance > alarmClosest + Self.awayMetres { obstacleAlarm = nil } else { obstacleAlarm?.distance = now.distance; return }
         }
         let live = candidates.filter { !silencedAlarms.contains($0.key) }
-        for c in live where c.distance <= Self.warnDistance && warnedAlarms.insert(c.key).inserted { onAlarmWarn?(c) }
+        for c in live where c.distance <= Self.warnDistance && warnedAlarms.insert(c.key).inserted {
+            onAlarmWarn?(c)
+            if c.kind == .crossing, fallPhase == .none { announce("\(c.title).") }   // warn-only: the voice says what the tap was
+        }
         let reach = Self.takeoverDistance(speed: speed)
-        guard let next = live.filter({ $0.distance <= reach && !shownAlarms.contains($0.key) }).min(by: { $0.distance < $1.distance })
+        // A busy crossing never takes over: a town centre would flood the screen.
+        guard let next = live.filter({ $0.distance <= reach && $0.kind != .crossing && !shownAlarms.contains($0.key) }).min(by: { $0.distance < $1.distance })
         else { return }
         shownAlarms.insert(next.key)
         obstacleAlarm = next
@@ -640,7 +655,7 @@ final class RideRecorder {
         case .hazard: obstacleAlarm = nil; rerouteAround(closed: a.coordinate.cl)
         case .closure: obstacleAlarm = nil; rerouteNow()
         case .noBikes: rerouteNow()   // clears only the no-bike alarm; a hazard under it still shows
-        case .walk: dismissAlarm()
+        case .walk, .dismount, .crossing: dismissAlarm()
         }
     }
 
@@ -648,7 +663,7 @@ final class RideRecorder {
     /// for a no-bike entrance moves the camera, so the view handles it.)
     func alarmSecondary() {
         guard let a = alarm else { return }
-        guard case .walk = a.kind else { dismissAlarm(); return }
+        guard a.kind == .walk || a.kind == .dismount else { dismissAlarm(); return }
         obstacleAlarm = nil
         // Every circle of the stretch (Henderson Waves is 6, Changi Boardwalk 84), with room to spare.
         let circles = alarmZones.first { $0.key == a.key }?.circles ?? [NoGoCircle(coord: a.coordinate, radiusMeters: a.radius)]
@@ -927,6 +942,20 @@ final class RideRecorder {
         r.dismissAlarm()
         r.checkAlarms(at: south(-700 + 40 + 90), speed: 5)
         assert(r.alarm?.kind == .walk && r.alarm?.buttons.primary == "I'll walk my bike", "a walk stretch takes over")
+        r.dismissAlarm()
+
+        // Bundled hazards (plan 9): a busy crossing warns once and never takes over; a dismount point takes over.
+        r.reset(); r.hazards = []; warned = []
+        let cross = Hazard(kind: .crossing, name: "Toy Road", coord: Coord(south(-300)), roads: [])
+        let bridge = Hazard(kind: .dismount, name: "Toy Bridge", coord: Coord(south(-600)), roads: [])
+        r.lineHazards = [(cross, 300, cross.coord), (bridge, 600, bridge.coord)]
+        r.checkAlarms(at: south(-300 + 240), speed: 5)
+        assert(warned == [cross.key] && r.alarm == nil, "a busy crossing warns at 240 m: \(warned)")
+        for m in [90.0, 40, 5] { r.checkAlarms(at: south(-300 + m), speed: 5) }
+        assert(r.alarm == nil && warned == [cross.key], "a busy crossing warns once and never takes over")
+        r.checkAlarms(at: south(-600 + 90), speed: 5)
+        assert(r.alarm?.kind == .dismount && r.alarm?.title == "Dismount: Toy Bridge" && r.alarm?.buttons.primary == "I'll walk my bike",
+               "a dismount point takes over: \(String(describing: r.alarm))")
         r.dismissAlarm()
 
         // A hazard on a parallel path 90 m off the line doesn't take over; on the line it does.
