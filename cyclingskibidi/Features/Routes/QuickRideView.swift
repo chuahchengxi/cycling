@@ -177,7 +177,7 @@ struct QuickRideView: View {
             let waypoints = [Coord(from), Coord(place.coordinate)]
             let profile = RiderProfile.decode(profileRaw) ?? RiderProfile()
             do {
-                let plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today)
+                let plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today, bike: profile.bike)
                 guard plan.polyline.count > 1 else { error = "No way there by bike."; return }
                 let route = Route.make(name: "To \(place.name)", mode: mode, waypoints: waypoints, plan: plan)
                 route.isQuick = true

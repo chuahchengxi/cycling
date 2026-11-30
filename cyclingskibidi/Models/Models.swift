@@ -194,6 +194,9 @@ final class Route {
     var scenicRaw: Double?
     /// Built to ride now, not kept: hidden from Routes, listed under Statistics → Quick routes until saved.
     var isQuick: Bool = false
+    /// The bike it was planned for (`BikeType`); nil = planned before bike types, read as a bicycle.
+    var bikeRaw: String?
+    var bike: BikeType { bikeRaw.flatMap(BikeType.init(rawValue:)) ?? .regular }
     static let defaultScenic = 0.5
     var scenic: Double {
         get { scenicRaw ?? Self.defaultScenic }

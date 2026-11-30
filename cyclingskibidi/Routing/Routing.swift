@@ -23,9 +23,19 @@ struct RoutePlan: Sendable {
     var offConnectorMeters: Double = 0
     /// Where a straight fallback leg crosses an expressway or another no-bike way (spec 6a).
     var noBikeCrossings: [Coord] = []
+    /// The bike it was planned for.
+    var bike: BikeType = .regular
 
     var ascent: Double { Geo.climb(elevations).up }
     var descent: Double { Geo.climb(elevations).down }
+}
+
+enum RoutingError: LocalizedError {
+    /// No way through on the ways this bike may legally use; never a straight leg instead.
+    case noLegalWay(BikeType)
+    var errorDescription: String? {
+        switch self { case .noLegalWay(let bike): bike.noWayText }
+    }
 }
 
 enum Routing {
@@ -36,8 +46,13 @@ enum Routing {
     /// triple every estimate, hence a speed-based estimate of our own.
     /// ponytail: one speed per mode for every rider. Learn it per rider from
     /// their own finished rides once there are enough of them.
-    static func duration(distance: Double, ascent: Double, mode: RideMode) -> Double {
-        (distance + ascent * 10) / (mode.planningSpeedKmh * 1000 / 3600)
+    static func duration(distance: Double, ascent: Double, mode: RideMode, bike: BikeType = .regular) -> Double {
+        (distance + ascent * 10) / (speedKmh(mode, bike) * 1000 / 3600)
+    }
+
+    /// The mode's planning speed for this bike, capped at its legal top speed.
+    nonisolated static func speedKmh(_ mode: RideMode, _ bike: BikeType) -> Double {
+        min(mode.planningSpeedKmh * bike.speedFactor, bike.maxKmh)
     }
 
     /// Assemble a ride through the rider's waypoints, entirely offline.
@@ -49,16 +64,20 @@ enum Routing {
     /// off-connector line, so a route always appears.
     /// Bundled closures and every "Path closed" the rider has marked are always
     /// avoided; `closures` adds any not yet saved (a mark made a moment ago).
+    /// `bike` limits the road legs to ways it may legally use; a bike with rules beyond a
+    /// bicycle's throws `RoutingError.noLegalWay` instead of getting a straight leg.
     static func plan(through waypoints: [Coord],
                      mode: RideMode = .moderate,
                      closures: [NoGoCircle] = [],
                      context: Set<RideContext> = [],
                      start: Date = .now,
                      scenic: Double = 0,
-                     noBikeLines: [NoBikeLine] = NoBike.lines) async throws -> RoutePlan {
+                     noBikeLines: [NoBikeLine] = NoBike.lines,
+                     bike: BikeType = .regular) async throws -> RoutePlan {
         guard waypoints.count >= 2 else { return RoutePlan() }
 
         var plan = RoutePlan()
+        plan.bike = bike
         var (closed, walk) = Closures.activeCircles()
         closed += Closures.marked.filter { $0.isActive(on: Closures.now) }.flatMap(\.noGoCircles) + closures
         let roads = await RoadNetwork.graph()
@@ -69,7 +88,7 @@ enum Routing {
             let (line, off, legs) = await Task.detached { [closed, walk] in
                 var line: [Coord] = [], off: [[Coord]] = [], legs: [[Coord]] = []
                 for (a, b) in zip(waypoints, waypoints.dropFirst()) {
-                    var leg = roads?.route(a, b, profile: .fast, closed: closed, walk: walk) ?? []
+                    var leg = roads?.route(a, b, profile: .fast, closed: closed, walk: walk, bike: bike) ?? []
                     if leg.count < 2 { leg = [a, b]; off.append(leg) }
                     legs.append(leg)
                     if !line.isEmpty { leg.removeFirst() }
@@ -103,13 +122,13 @@ enum Routing {
             let result = await PCNRouting.stitched(
                 waypoints: waypoints, graph: graphs[0], base: base, fallbacks: Array(graphs.dropFirst()), closed: closed, avoid: avoid,
                 gap: { [closed, walk] a, b in
-                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk) else { return [a, b] }
+                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, bike: bike) else { return [a, b] }
                     // A short stub can bend at most a few metres: not worth two more searches.
                     guard !roadPretty.isEmpty, (Geo.cumulative(plain.coordinates).last ?? 0) > 200 else { return plain }
                     // Scenic road legs keep the same +30 % cap, falling back to half strength, then plain.
                     let cap = PCNGraph.maxDetourRatio * (Geo.cumulative(plain.coordinates).last ?? 0)
                     for k in [s, s / 2] {
-                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k),
+                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k, bike: bike),
                            (Geo.cumulative(r.coordinates).last ?? 0) <= cap { return r }
                     }
                     return plain
@@ -125,6 +144,10 @@ enum Routing {
             plan.offConnectorSegments = zip(poly, poly.dropFirst()).map { [$0, $1] }   // straight legs, tested below
             plan.offConnectorMeters = Geo.cumulative(poly.coordinates).last ?? 0
         }
+        // A straight leg (two points, only ever a fallback) is not a legal way for a restricted bike.
+        if bike.restricted, plan.offConnectorSegments.contains(where: {
+            $0.count == 2 && Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon
+        }) { throw RoutingError.noLegalWay(bike) }
         plan.noBikeCrossings = NoBike.crossings(inOffSegments: poly.count < 2 ? plan.offConnectorSegments : (straight ?? plan.offConnectorSegments), lines: noBikeLines)
 
         let cl = poly.coordinates
@@ -132,7 +155,7 @@ enum Routing {
         let pcn = mode == .fast ? nil : await PCNDataset.graph()
         plan.steps = PCNRouting.steps(from: poly, pcn: pcn, roads: roads)
         plan.elevations = Elevation.profile(along: cl)
-        plan.expected = duration(distance: plan.distance, ascent: plan.ascent, mode: mode)
+        plan.expected = duration(distance: plan.distance, ascent: plan.ascent, mode: mode, bike: bike)
         plan.polyline = zip(cl, plan.elevations.isEmpty ? [] : resample(plan.elevations, to: cl.count))
             .map { Coord($0.0, alt: $0.1) }
         if plan.polyline.isEmpty { plan.polyline = poly }
@@ -224,9 +247,10 @@ extension Route {
         elevationData = Blob.encode(plan.elevations)
         ascentMeters = plan.ascent
         descentMeters = plan.descent
-        expectedSeconds = Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode)
+        expectedSeconds = Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: bike)
         difficulty = .rated(distanceMeters: distanceMeters, ascentMeters: ascentMeters)
         noBikeData = plan.noBikeCrossings.isEmpty ? nil : Blob.encode(plan.noBikeCrossings)
+        bikeRaw = plan.bike.rawValue
         restStopData = nil   // found afresh for the new line by the route brief
     }
 
@@ -235,7 +259,7 @@ extension Route {
     /// so a route saved under an old speed table never shows a stale ETA.
     /// `expectedSeconds` itself stays around for compatibility/new saves.
     var currentExpectedSeconds: Double {
-        Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode)
+        Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: bike)
     }
 }
 
@@ -274,6 +298,14 @@ extension Routing {
         legacy.expectedSeconds = 999 // deliberately wrong, as if saved under an old formula
         assert(legacy.currentExpectedSeconds == 288,
                "a stored route should recompute its estimate at the mode's current speed, not read the stale stored value")
+        assert(legacy.bike == .regular, "a route saved before bike types reads as a bicycle")
+        assert(duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids) > duration(distance: 1000, ascent: 0, mode: .leisure, bike: .road),
+               "a kids' bike takes longer than a road bike")
+        for bike in [BikeType.pab, .pmd] {
+            for mode in RideMode.allCases { assert(speedKmh(mode, bike) <= 25, "\(bike) planned above 25 km/h") }
+        }
+        var folded = RoutePlan(); folded.bike = .folding
+        assert(Route.make(name: "F", mode: .moderate, waypoints: [], plan: folded).bike == .folding, "the bike is saved with the route")
         assert(legacy.expectedSeconds == 999,
                "the persisted expectedSeconds should stay untouched for compatibility")
     }
@@ -291,6 +323,21 @@ extension Routing {
         let real = try? await plan(through: [Coord(lat: 1.3283, lon: 103.8466), Coord(lat: 1.3318, lon: 103.8466)], mode: .fast)
         assert(real?.noBikeCrossings.isEmpty == true && (real?.polyline.count ?? 0) > 2,
                "a real network route across the PIE must not be flagged: \(real?.noBikeCrossings ?? [])")
+
+        // Jurong East → Clementi: a PAB finds a way; an e-scooter either keeps to legal ways
+        // (no straight legs) or is told plainly there's none. Never a straight leg across a road.
+        let je = Coord(lat: 1.3331, lon: 103.7422), cl = Coord(lat: 1.3151, lon: 103.7652)
+        let pab = try? await plan(through: [je, cl], mode: .moderate, bike: .pab)
+        assert((pab?.polyline.count ?? 0) > 2 && pab?.bike == .pab, "a PAB must get a route Jurong East → Clementi")
+        do {
+            let pmd = try await plan(through: [je, cl], mode: .moderate, bike: .pmd)
+            assert(!pmd.offConnectorSegments.contains { $0.count == 2 && Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon },
+                   "an e-scooter route must have no straight legs")
+            print("Bike check: e-scooter Jurong East → Clementi \(Int(pmd.distance)) m, PAB \(Int(pab?.distance ?? 0)) m")
+        } catch RoutingError.noLegalWay(let b) {
+            assert(b == .pmd)
+            print("Bike check: e-scooter Jurong East → Clementi has no legal way; PAB \(Int(pab?.distance ?? 0)) m")
+        } catch { assertionFailure("unexpected \(error)") }
 
         // Saved routes: none saved = none shown; crossings round-trip.
         assert(Route(name: "Old").noBikeCrossings.isEmpty, "a route saved before no-bike data must show no warning")

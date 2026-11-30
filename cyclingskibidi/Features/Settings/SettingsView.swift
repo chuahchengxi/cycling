@@ -102,6 +102,9 @@ struct SettingsView: View {
                             Text(ridingSummary).font(.footnote).foregroundStyle(.secondary)
                         }
                     }
+                    Picker("What you ride", selection: profile.bike) {
+                        ForEach(BikeType.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
                 }
 
                 Section {

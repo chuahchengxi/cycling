@@ -660,7 +660,8 @@ final class RideRecorder {
             defer { self?.rerouting = false }
             // Routing.plan always avoids every "Path closed" the rider has marked.
             guard let plan = try? await Routing.plan(through: [Coord(fix)] + ahead, mode: self?.mode ?? .moderate,
-                                                      context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0),
+                                                      context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0,
+                                                      bike: self?.loadProfile().bike ?? .regular),
                   !plan.polyline.isEmpty, let self else {
                 if manual { self?.rerouteFailed("Couldn't find a way round from here. Keep to your route and go carefully.") }
                 return
@@ -689,7 +690,8 @@ final class RideRecorder {
         Task { [weak self] in
             defer { self?.rerouting = false }
             guard let plan = try? await Routing.plan(through: [Coord(start)] + ahead, mode: self?.mode ?? .moderate,
-                                                      closures: nogo, context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0),
+                                                      closures: nogo, context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0,
+                                                      bike: self?.loadProfile().bike ?? .regular),
                   !plan.polyline.isEmpty, let self else {
                 self?.rerouteFailure = "Couldn't find a way around that closure."
                 return
