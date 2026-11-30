@@ -99,21 +99,15 @@ struct OfflineMap: UIViewRepresentable {
     var onRegionChange: ((MKCoordinateRegion) -> Void)?
     /// The rider panned, zoomed or rotated the map by hand.
     var onUserMove: (() -> Void)?
-    /// A tap on one of Apple's landmarks, as a Sight (our own place when it's the same one).
-    var onFeatureTap: ((Sight) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
         map.delegate = context.coordinator
-        // Apple's own map underneath (the bundled OSM tiles looked flat); our lines and pins on top.
-        map.preferredConfiguration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
-        // Landmarks a rider cares about, tappable; shops, banks and the like stay hidden.
-        map.pointOfInterestFilter = MKPointOfInterestFilter(including: [
-            .park, .nationalPark, .beach, .marina, .museum, .library, .zoo, .aquarium, .amusementPark,
-            .stadium, .theater, .cafe, .restaurant, .bakery, .foodMarket, .publicTransport, .restroom])
-        map.selectableMapFeatures = onFeatureTap == nil ? [] : [.pointsOfInterest]
+        // The whole base map is the bundled tile pack: nothing is fetched, so it draws with no signal.
+        map.addOverlay(OfflineTileOverlay.shared, level: .aboveLabels)
+        map.pointOfInterestFilter = .excludingAll
         map.showsCompass = false   // our own compass, placed under the locate button so they never overlap
         map.isRotateEnabled = true
         map.cameraBoundary = MKMapView.CameraBoundary(coordinateRegion: TilePack.coverage)
@@ -197,7 +191,6 @@ struct OfflineMap: UIViewRepresentable {
         let location = CLLocationManager()
         private var overlaySignature = ""
         private var annotations: [String: PinAnnotation] = [:]
-        var featureTappedAt = Date.distantPast
 
         func sync(lines: [MapLine], discs: [MapDisc], on map: MKMapView) {
             // Re-add overlays only when they really changed: a ride redraws on every fix.
@@ -247,11 +240,7 @@ struct OfflineMap: UIViewRepresentable {
             // A tap on a pin is the pin's, not the map's.
             if sequence(first: map.hitTest(pt, with: nil), next: { $0?.superview }).contains(where: { $0 is MKAnnotationView }) { return }
             let coord = map.convert(pt, toCoordinateFrom: map)
-            // A landmark tap selects the feature a moment later; then it's the landmark's tap, not a dropped pin.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                guard let self, Date.now.timeIntervalSince(self.featureTappedAt) > 0.5 else { return }
-                onTap(coord)
-            }
+            onTap(coord)
         }
 
         func mapView(_ map: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -308,12 +297,6 @@ struct OfflineMap: UIViewRepresentable {
         }
 
         func mapView(_ map: MKMapView, didSelect annotation: MKAnnotation) {
-            if let f = annotation as? MKMapFeatureAnnotation {
-                featureTappedAt = .now
-                map.deselectAnnotation(f, animated: false)
-                parent?.onFeatureTap?(Discovery.sight(feature: f.title ?? "", at: f.coordinate, category: f.pointOfInterestCategory))
-                return
-            }
             guard let a = annotation as? PinAnnotation else { return }
             map.deselectAnnotation(a, animated: false)
             a.pin.onTap?()
@@ -413,8 +396,40 @@ nonisolated final class TilePack: @unchecked Sendable {
         return out
     }
 
+    /// A picture of `region` stitched from the bundled tiles, and where a coordinate lands
+    /// on it. For still maps (route cards): MKMapSnapshotter would fetch Apple's map.
+    func picture(of region: MKCoordinateRegion, size: CGSize) -> (image: UIImage, point: (CLLocationCoordinate2D) -> CGPoint)? {
+        guard !isEmpty, size.width > 0, size.height > 0 else { return nil }
+        func world(_ lat: Double, _ lon: Double) -> CGPoint {   // web-mercator pixels at zoom 0
+            CGPoint(x: (lon + 180) / 360 * 256, y: (1 - asinh(tan(lat * .pi / 180)) / .pi) / 2 * 256)
+        }
+        let c = region.center, h = region.span.latitudeDelta / 2, w = region.span.longitudeDelta / 2
+        let a = world(c.latitude + h, c.longitude - w), b = world(c.latitude - h, c.longitude + w)
+        // Fit both sides; the zoom's fractional part scales the tiles up a little.
+        let fit = log2(min(size.width / (b.x - a.x), size.height / (b.y - a.y)))
+        let zoom = min(max(fit, Double(Self.minZ)), 18)
+        let z = Int(zoom.rounded(.down)), k = pow(2, zoom)
+        let centre = world(c.latitude, c.longitude)
+        let origin = CGPoint(x: centre.x * k - size.width / 2, y: centre.y * k - size.height / 2)
+        let side = 256 * pow(2, zoom - Double(z))
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            for ty in Int(origin.y / side)...Int((origin.y + size.height) / side) {
+                for tx in Int(origin.x / side)...Int((origin.x + size.width) / side) {
+                    guard let png = tile(z: z, x: tx, y: ty), let t = UIImage(data: png) else { continue }
+                    t.draw(in: CGRect(x: CGFloat(tx) * side - origin.x, y: CGFloat(ty) * side - origin.y, width: side, height: side))
+                }
+            }
+        }
+        return (image, { p in let q = world(p.latitude, p.longitude); return CGPoint(x: q.x * k - origin.x, y: q.y * k - origin.y) })
+    }
+
     static func selfCheck() {
         let p = TilePack.shared
+        let shot = p.picture(of: MKCoordinateRegion(center: .init(latitude: 1.29, longitude: 103.85), latitudinalMeters: 2000, longitudinalMeters: 2000),
+                             size: CGSize(width: 300, height: 150))
+        assert(shot?.image.size == CGSize(width: 300, height: 150), "route card picture")
+        let mid = shot?.point(.init(latitude: 1.29, longitude: 103.85))
+        assert(mid.map { abs($0.x - 150) < 1 && abs($0.y - 75) < 1 } ?? false, "the centre lands mid-picture")
         assert(!p.isEmpty, "tiles.pack missing from the bundle")
         // Central Singapore at z14 is bundled; a deeper zoom is scaled from z16; far away is sea.
         let n = 1 << 14

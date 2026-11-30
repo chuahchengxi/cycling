@@ -212,8 +212,7 @@ struct NavigateView: View {
         OfflineMap(lines: [MapLine(coords: line, color: .systemBlue, width: 7)],
                    pins: mapPins, focus: focus, showsUser: true,
                    onTap: { coord in if placing { place(at: coord) } },
-                   onUserMove: { following = false },
-                   onFeatureTap: { tappedSight = $0 })
+                   onUserMove: { following = false })
             .onChange(of: recorder.snapped.map { "\($0.latitude),\($0.longitude)" }) { follow() }
     }
 

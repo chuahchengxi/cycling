@@ -123,7 +123,7 @@ struct CreditsView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     creditGroup("Map, roads and places") {
                         Text("© OpenStreetMap contributors. Map data is available under the Open Database Licence (ODbL); see openstreetmap.org/copyright.")
-                        Text("Routes, roads and places come from that data and ship inside the app, so planning and directions work offline. The map itself is Apple Maps.")
+                        Text("The map, routes, roads and places come from that data and ship inside the app, so everything works offline.")
                     }
                     creditGroup("Place notes") {
                         Text("Place notes, dishes and timings are this app's own research from public sources, each cited in the app's data. Named stalls are on the Michelin Bib Gourmand Singapore 2026 list, or have a cited founding year.")

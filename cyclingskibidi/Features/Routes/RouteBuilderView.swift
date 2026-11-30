@@ -121,8 +121,7 @@ struct RouteBuilderView: View {
     private var map: some View {
         OfflineMap(lines: mapLines, pins: mapPins, focus: focus, showsUser: true, showsUserButton: true,
                    onTap: { coord in tapped = nil; waypoints.append(Coord(coord)); replan() },
-                   onRegionChange: { mapRegion = $0 },
-                   onFeatureTap: { tapped = $0 })
+                   onRegionChange: { mapRegion = $0 })
             .ignoresSafeArea()
     }
 

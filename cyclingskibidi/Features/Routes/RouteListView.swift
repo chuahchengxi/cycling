@@ -336,12 +336,11 @@ struct RouteSketch: View {
     }
 }
 
-/// The route on a real Apple Maps picture of its surroundings (a snapshot, so a list of
-/// cards stays cheap), with the line and start / end markers drawn on top. Cached per
-/// route, size and theme; the plain sketch shows while it loads or with no signal.
+/// The route on a picture of its surroundings from the bundled tiles (no network), with
+/// the line and start / end markers drawn on top. Cached per route and size; the plain
+/// sketch shows while it draws.
 struct RouteMapPreview: View {
     let coords: [Coord]
-    @Environment(\.colorScheme) private var scheme
     @State private var image: UIImage?
 
     private static let cache = NSCache<NSString, UIImage>()
@@ -353,12 +352,12 @@ struct RouteMapPreview: View {
             }
             .task(id: key(geo.size)) { image = await snapshot(geo.size) }
         }
-        .clipShape(.rect(cornerRadius: 12))
+        .clipped()   // square, like the Kit card around it
         .accessibilityHidden(true)
     }
 
     private func key(_ size: CGSize) -> String {
-        "\(coords.count)-\(coords.first.map { "\($0.lat),\($0.lon)" } ?? "")-\(coords.last.map { "\($0.lat),\($0.lon)" } ?? "")-\(Int(size.width))x\(Int(size.height))-\(scheme == .dark)"
+        "\(coords.count)-\(coords.first.map { "\($0.lat),\($0.lon)" } ?? "")-\(coords.last.map { "\($0.lat),\($0.lon)" } ?? "")-\(Int(size.width))x\(Int(size.height))"
     }
 
     private func snapshot(_ size: CGSize) async -> UIImage? {
@@ -366,16 +365,12 @@ struct RouteMapPreview: View {
         let k = key(size) as NSString
         if let hit = Self.cache.object(forKey: k) { return hit }
         let lats = coords.map(\.lat), lons = coords.map(\.lon)
-        let options = MKMapSnapshotter.Options()
-        options.size = size
-        options.traitCollection = UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light)
-        options.preferredConfiguration = MKStandardMapConfiguration(emphasisStyle: .muted)
-        options.region = MKCoordinateRegion(
+        let region = MKCoordinateRegion(
             center: .init(latitude: (lats.min()! + lats.max()!) / 2, longitude: (lons.min()! + lons.max()!) / 2),
             span: .init(latitudeDelta: max((lats.max()! - lats.min()!) * 1.5, 0.004),
                         longitudeDelta: max((lons.max()! - lons.min()!) * 1.5, 0.004)))
-        guard let shot = try? await MKMapSnapshotter(options: options).start() else { return nil }
-        let points = coords.map { shot.point(for: $0.cl) }
+        guard let shot = TilePack.shared.picture(of: region, size: size) else { return nil }
+        let points = coords.map { shot.point($0.cl) }
         let image = UIGraphicsImageRenderer(size: size).image { r in
             shot.image.draw(at: .zero)
             let c = r.cgContext

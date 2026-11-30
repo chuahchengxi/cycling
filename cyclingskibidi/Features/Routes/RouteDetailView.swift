@@ -72,7 +72,7 @@ struct RouteDetailView: View {
                        c.circles.map { MapDisc(center: .init(latitude: $0.lat, longitude: $0.lon), radius: $0.radiusM,
                                                color: .systemRed.withAlphaComponent(c.kind == .closure ? 0.3 : 0.15)) }
                    },
-                   pins: mapPins, focus: focus, showsUser: true, onFeatureTap: { tapped = $0 })
+                   pins: mapPins, focus: focus, showsUser: true)
         .ignoresSafeArea()
         // The map fills the screen; Back and the title float on their own glass (no bar blur).
         .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
@@ -169,9 +169,9 @@ struct RouteDetailView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(label).font(.caption).foregroundStyle(.secondary)
-                Text(place ?? "Finding the address…").font(.body).foregroundStyle(place == nil ? .secondary : .primary)
+                Text(place ?? "Finding the place…").font(.body).foregroundStyle(place == nil ? .secondary : .primary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .contentTransition(.opacity)   // "Finding…" fades into the address
+                    .contentTransition(.opacity)   // "Finding…" fades into the place
             }
         }
         .accessibilityElement(children: .combine)
@@ -333,7 +333,7 @@ struct ObstacleBadge: View {
     }
 }
 
-/// A readable name for a spot on the route: Apple's address when online, else the nearest of our places.
+/// A readable name for a spot on the route, from the bundled places (no network).
 enum RoutePlace {
     static func ends(of route: Route) async -> (start: String, finish: String)? {
         guard let a = route.polyline.first, let b = route.polyline.last else { return nil }
@@ -342,11 +342,6 @@ enum RoutePlace {
     }
 
     static func name(_ c: Coord) async -> String {
-        if #available(iOS 26, *), let request = MKReverseGeocodingRequest(location: CLLocation(latitude: c.lat, longitude: c.lon)),
-           let item = try? await request.mapItems.first,
-           let text = item.address?.shortAddress ?? item.name {
-            return text
-        }
         let near = Discovery.places.min { Geo.distance($0.coordinate, c.cl) < Geo.distance($1.coordinate, c.cl) }
         return near.map { "Near \($0.name)" } ?? String(format: "%.5f, %.5f", c.lat, c.lon)
     }

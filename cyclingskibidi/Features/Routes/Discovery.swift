@@ -409,33 +409,6 @@ nonisolated enum Discovery {
     }
 }
 
-extension Discovery {
-    /// One of Apple's landmarks as a Sight: our own place (with its notes) when one of the
-    /// same name is within 200 m, else a bare Sight with a matching category.
-    static func sight(feature name: String, at c: CLLocationCoordinate2D, category: MKPointOfInterestCategory?) -> Sight {
-        let here = CLLocation(latitude: c.latitude, longitude: c.longitude)
-        func metres(_ p: Sight) -> Double { here.distance(from: CLLocation(latitude: p.lat, longitude: p.lon)) }
-        if let ours = places.filter({ $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }).min(by: { metres($0) < metres($1) }),
-           metres(ours) < 200 {
-            return ours
-        }
-        let kind: String = switch category {
-        case .park?, .nationalPark?: "park"
-        case .beach?: "beach"
-        case .museum?: "museum"
-        case .library?: "library"
-        case .zoo?: "zoo"
-        case .aquarium?: "aquarium"
-        case .cafe?, .bakery?: "cafe"
-        case .restaurant?, .foodMarket?: "restaurant"
-        case .restroom?: "toilets"
-        case .marina?: "marina"
-        default: "attraction"
-        }
-        return Sight(name: name, category: kind, lat: c.latitude, lon: c.longitude)
-    }
-}
-
 struct DiscoveryPanel: View {
     let region: MKCoordinateRegion
     let onPick: (CLLocationCoordinate2D) -> Void
@@ -549,12 +522,10 @@ struct SightDetail: View {
 }
 
 /// The pre-ride presentation: a native grouped sheet with where the place is, what we
-/// know about it, and Apple Maps' own place card (photos, hours, reviews) when online.
+/// know about it, all from the bundled data.
 struct SightSheet: View {
     let sight: Sight
     @Environment(\.dismiss) private var dismiss
-    @State private var appleItem: MKMapItem?
-    @State private var showingCard = false
 
     private var facts: PlaceFacts? { sight.osmID.flatMap { Discovery.facts[$0] } }
     private var icon: (symbol: String, label: String) { Discovery.icon(for: sight.category) }
@@ -591,14 +562,11 @@ struct SightSheet: View {
                     }
 
                     VStack(spacing: 10) {
-                        if appleItem != nil {
-                            KitButton(title: "Photos, hours and reviews", icon: "kit-icon-photo", style: .primary) { showingCard = true }
-                        }
                         if let tel = telURL {
                             KitButton(title: "Call", icon: "kit-icon-phone", style: .secondary) { UIApplication.shared.open(tel) }
                         }
                         KitButton(title: "Open in Maps", icon: "kit-icon-chevron", style: .secondary) {
-                            (appleItem ?? MKMapItem(placemark: MKPlacemark(coordinate: sight.coordinate))).openInMaps()
+                            MKMapItem(placemark: MKPlacemark(coordinate: sight.coordinate)).openInMaps()
                         }
                     }
                 }
@@ -608,8 +576,6 @@ struct SightSheet: View {
             .navigationTitle(sight.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .mapItemDetailSheet(isPresented: $showingCard, item: appleItem)
-            .task { appleItem = await Self.lookUp(sight) }
         }
     }
 
@@ -621,7 +587,6 @@ struct SightSheet: View {
         if let area = facts?.area, area >= 10_000 { parts[0] += String(format: " of about %.0f ha", area / 10_000) }
         if sight.offsetAlong > 0 { parts.append("\(Fmt.km(sight.offsetAlong)) along your route") }
         return parts.joined(separator: ", ") + ". I don't have notes on it yet."
-            + (appleItem != nil ? " Apple's card below has photos and reviews." : "")
     }
 
     /// Everything else we know, one line each: stalls, dishes, best time, hours, route position, address.
@@ -652,17 +617,4 @@ struct SightSheet: View {
         return digits.isEmpty ? nil : URL(string: "tel://\(digits)")
     }
 
-    /// Apple Maps' entry for this place: same name nearby, within 250 m. Nil offline or when
-    /// Apple doesn't know it, so we never show another place's card.
-    static func lookUp(_ sight: Sight) async -> MKMapItem? {
-        let request = MKLocalSearch.Request()
-        request.naturalLanguageQuery = sight.name
-        request.region = MKCoordinateRegion(center: sight.coordinate, latitudinalMeters: 1000, longitudinalMeters: 1000)
-        request.resultTypes = .pointOfInterest
-        guard let items = try? await MKLocalSearch(request: request).start().mapItems else { return nil }
-        let here = CLLocation(latitude: sight.lat, longitude: sight.lon)
-        return items.first { item in
-            item.placemark.location.map { $0.distance(from: here) < 250 } ?? false
-        }
-    }
 }
