@@ -35,6 +35,9 @@ nonisolated struct RoadGraph: Sendable {
     private let cells: [Int64: [Int32]]
     /// Distinct neighbours per node, either direction (one-way streets count once).
     let degree: [UInt8]
+    /// Nodes at a busy crossing with no lights (`markCrossings`): crossing the road there by
+    /// path (rather than riding along it) costs `PCNGraph.crossingExtraMeters`.
+    var crossings: Set<Int32> = []
 
     var nodeCount: Int { lat.count }
     static let cellDeg = 0.002
@@ -142,6 +145,13 @@ nonisolated struct RoadGraph: Sendable {
             .min { $0.1 < $1.1 }?.0
     }
 
+    /// Mark the nodes within `radius` m of each crossing node (Hazards.crossingNodes).
+    mutating func markCrossings(_ points: [Coord], radius: Double = 10) {
+        for p in points {
+            for i in candidates(near: p, radius: radius) where Geo.distance(p.cl, coord(Int(i)).cl) <= radius { crossings.insert(i) }
+        }
+    }
+
     private func allows(_ bike: BikeType, _ e: Int) -> Bool { bike.allowed(flags[e], cls: cls[e]) }
 
     /// Extra cost on entering a node inside a closure / walk-only zone (metres).
@@ -192,6 +202,9 @@ nonisolated struct RoadGraph: Sendable {
                 if bike.walks(flags[e]) { w *= Self.walkFactor }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
                 w += extra[Int32(v)] ?? 0
+                // A path on or off a crossing node: half each way, so going straight over pays it all
+                // and riding along the road pays nothing.
+                if cls[e] <= 1, crossings.contains(u32) || crossings.contains(Int32(v)) { w += Float(PCNGraph.crossingExtraMeters) / 2 }
                 if g[u] + w < g[v] {
                     g[v] = g[u] + w
                     prev[v] = u32
@@ -260,6 +273,40 @@ extension RoadGraph {
         assert(g.walkedRuns(pushed, bike: .regular).isEmpty, "a bicycle rides footpaths")
         assert(g.flags[0] == .footway && g.flags[1].isEmpty, "flags read back per edge")
     }
+
+    /// Sidewalks south (A, A2) and north (B, B2) of a primary road (X–Y). A–X–B crosses at X with
+    /// no lights; A–A2–Y–B2–B crosses at Y, a signalled crossing ~45 m east. With X marked, the
+    /// planner takes the ~90 m detour; unmarked, it goes straight over.
+    static func selfCheckCrossings() {
+        let pts: [(Int32, Int32)] = [(1_300_000, 103_800_000), (1_300_130, 103_800_000), (1_300_260, 103_800_000),
+                                     (1_300_000, 103_800_400), (1_300_130, 103_800_400), (1_300_260, 103_800_400)]
+        let A = 0, X = 1, B = 2, A2 = 3, Y = 4, B2 = 5
+        let ways: [(Int, Int, UInt8)] = [(A, X, 1), (X, B, 1), (A, A2, 1), (B, B2, 1), (A2, Y, 1), (Y, B2, 1), (X, Y, 5)]
+        func toy() -> RoadGraph? {
+            let c = pts.map { Coord(lat: Double($0.0) / 1e6, lon: Double($0.1) / 1e6) }
+            let edges = ways.flatMap { [($0.0, $0.1, $0.2), ($0.1, $0.0, $0.2)] }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+            var first = [UInt32](repeating: 0, count: pts.count + 1)
+            for e in edges { first[e.0 + 1] += 1 }
+            for i in 0..<pts.count { first[i + 1] += first[i] }
+            var d = Data("RDG2".utf8)
+            func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
+            put([UInt32(pts.count), UInt32(edges.count)])
+            put(pts.map(\.0)); put(pts.map(\.1)); put(first)
+            put(edges.map { UInt32($0.1) })
+            put(edges.map { UInt16((Geo.distance(c[$0.0].cl, c[$0.1].cl) * 2).rounded()) })
+            put(edges.map(\.2)); put(edges.map { _ in UInt8(0) })
+            return RoadGraph(data: d)
+        }
+        guard var g = toy() else { return assertionFailure("toy crossing graph did not load") }
+        let a = g.coord(A), b = g.coord(B)
+        assert(g.route(a, b, profile: .fast)?.contains(g.coord(X)) == true, "with no hazard data, straight over")
+        g.markCrossings([g.coord(X)])
+        assert(g.crossings == [Int32(X)], "only the crossing node is marked")
+        guard let r = g.route(a, b, profile: .fast) else { return assertionFailure("no route round the crossing") }
+        assert(!r.contains(g.coord(X)) && r.contains(g.coord(Y)), "the planner walks ~90 m to the lights")
+        // Riding along the road through X is not crossing it: no extra.
+        assert(g.route(g.coord(Y), g.coord(X), profile: .fast)?.count == 4, "along the road to X costs nothing extra")
+    }
 }
 
 /// The bundled road graph, loaded once off the main actor (an 11 MB read plus
@@ -286,7 +333,9 @@ enum RoadNetwork {
         let task = Task.detached(priority: .userInitiated) { () -> RoadGraph? in
             guard let url = Bundle.main.url(forResource: "roads", withExtension: "bin"),
                   let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
-            return RoadGraph(data: data)
+            var g = RoadGraph(data: data)
+            g?.markCrossings(Hazards.crossingNodes)
+            return g
         }
         building = task
         let g = await task.value

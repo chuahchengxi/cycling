@@ -322,6 +322,12 @@ struct NavigateView: View {
                         Button("Keep riding", role: .cancel) {}
                     } message: { Text("Your ride is saved to your stats.") }
             }
+            // Answered from the bundled places, then ridden to as the next stop.
+            HStack(spacing: 12) {
+                KitButton(title: "Nearest water", style: .tertiary) { recorder.rideToNearest("drinkingWater", called: "water") }
+                KitButton(title: "Nearest toilet", style: .tertiary) { recorder.rideToNearest("toilets", called: "toilet") }
+            }
+            .disabled(recorder.rerouting)
             #if DEBUG
             KitButton(title: "Simulate fall", icon: "kit-icon-hazard", style: .tertiary) { recorder.fallDetected() }
             #endif

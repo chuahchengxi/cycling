@@ -115,10 +115,10 @@ enum Routing {
             let (graphs, avoid) = await Task.detached { [closed, walk] in
                 let avoid = Kit.avoidCircles(for: context, at: start)
                 // Discount first, then penalise, so closures, walk zones and crowds cost in full on scenic edges too.
-                func graph(_ k: Double) -> PCNGraph { base.scenic(pretty, strength: k).penalised(closed: closed, walk: walk, avoid: avoid) }
+                func graph(_ k: Double) -> PCNGraph { base.scenic(pretty, strength: k).penalised(closed: closed, walk: walk, avoid: avoid, crossings: Hazards.crossingCircles) }
                 let plain = graph(0)
                 var graphs = s > 0 && !pretty.isEmpty ? [graph(s), graph(s / 2), plain] : [plain]
-                if !avoid.isEmpty { graphs.append(base.penalised(closed: closed, walk: walk)) }
+                if !avoid.isEmpty { graphs.append(base.penalised(closed: closed, walk: walk, crossings: Hazards.crossingCircles)) }
                 return (graphs, avoid)
             }.value
             let result = await PCNRouting.stitched(
