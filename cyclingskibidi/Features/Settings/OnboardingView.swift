@@ -46,7 +46,7 @@ struct OnboardingView: View {
 
     private var welcome: some View {
         pageView(avatar: .happy, title: "Hi, I'm Kit",
-                 text: "I plan bike rides on Singapore's park connectors and pick stops you'll like along the way: hawker centres, views, heritage, cafés.\n\nEverything works with no signal. The maps, routes and places are all on your phone.")
+                 text: "I plan bike rides on Singapore's park connectors and pick stops you'll like along the way: hawker centres, views, heritage, cafés.\n\nEverything works with no signal: the map, routes, directions and places are all on your phone.")
     }
 
     private var safety: some View {

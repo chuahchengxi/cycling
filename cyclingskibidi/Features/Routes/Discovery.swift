@@ -439,10 +439,9 @@ struct DiscoveryPanel: View {
                                     Text(place.name).font(.footnote.weight(.medium)).lineLimit(1)
                                 }
                                 .foregroundStyle(KitColor.ink)
-                                .padding(.horizontal, 10)
+                                .padding(.horizontal, 12).padding(.vertical, 8)
                                 .frame(minHeight: 44)
-                                .background(KitColor.paper)
-                                .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
+                                .background(.fill.tertiary, in: .capsule)
                             }
                             .buttonStyle(.plain)
                         }
@@ -475,43 +474,147 @@ struct SightBadge: View {
 /// list sheet and the pass-by card.
 struct SightDetail: View {
     let sight: Sight
+    /// Off when the card above already names the kind of place.
+    var showsCategory = true
+
+    private var facts: PlaceFacts? { sight.osmID.flatMap { Discovery.facts[$0] } }
+
+    /// Everything we know, sourced from places.json and our research notes. Nothing invented.
+    var lines: [(symbol: String, text: String)] {
+        var out: [(String, String)] = []
+        let n = facts?.note
+        if n?.status == "closed" {
+            out.append(("xmark.octagon", "Closed" + (n?.valid_until.map { " until \($0)" } ?? "")))
+        }
+        // Kit's note, unless it only repeats the kind of place ("Hawker centre, local dishes").
+        let kind = Discovery.icon(for: sight.category).label
+        if let text = sight.note, !text.isEmpty, text != kind, !text.hasPrefix("Hawker centre, local dishes") {
+            out.append(("pawprint", text))
+        }
+        if let text = n?.note, !text.isEmpty, text != sight.note { out.append(("text.quote", text)) }
+        for stall in n?.stalls ?? [] {
+            let tag = stall.bib.map { "Michelin Bib Gourmand \($0)" } ?? stall.since.map { "since \($0)" }
+            out.append(("fork.knife", tag.map { "\(stall.name), \($0)" } ?? stall.name))
+        }
+        if let dishes = n?.dishes, !dishes.isEmpty { out.append(("takeoutbag.and.cup.and.straw", "Try " + dishes.joined(separator: ", "))) }
+        if let best = n?.best_time, !best.isEmpty { out.append(("clock", "Best time: \(best)")) }
+        if let f = facts, f.hours != nil, n?.status != "closed" {
+            out.append(("clock.badge.checkmark", f.isOpen(at: .now) ? "Open now" : "Closed right now"))
+        }
+        if facts?.wiki == true { out.append(("book", "Has a Wikipedia article")) }
+        return out
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            let icon = Discovery.icon(for: sight.category)
-            Label(icon.label, systemImage: icon.symbol)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-            if !sight.address.isEmpty {
-                Text(sight.address).font(.body)
+        VStack(alignment: .leading, spacing: 12) {
+            if showsCategory {
+                let icon = Discovery.icon(for: sight.category)
+                Label(icon.label, systemImage: icon.symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
             }
-            if let tel = telURL {
-                Link(destination: tel) { Label("Call", systemImage: "phone") }
-                    .font(.subheadline)
-                    .buttonStyle(.bordered)
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                Label(line.text, systemImage: line.symbol).font(.body)
             }
+            if !sight.address.isEmpty { Label(sight.address, systemImage: "mappin.and.ellipse").font(.body) }
         }
+    }
+}
+
+/// The pre-ride presentation: a native grouped sheet with where the place is, what we
+/// know about it, all from the bundled data.
+struct SightSheet: View {
+    let sight: Sight
+    @Environment(\.dismiss) private var dismiss
+
+    private var facts: PlaceFacts? { sight.osmID.flatMap { Discovery.facts[$0] } }
+    private var icon: (symbol: String, label: String) { Discovery.icon(for: sight.category) }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Map(initialPosition: .region(.init(center: sight.coordinate, latitudinalMeters: 600, longitudinalMeters: 600)),
+                        interactionModes: []) {
+                        Marker(sight.name, systemImage: icon.symbol, coordinate: sight.coordinate).tint(KitColor.accentStrong)
+                    }
+                    .frame(height: 170)
+                    .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
+
+                    HStack(spacing: 12) {
+                        PixelIcon(rows: PixelArt.forCategory(sight.category), size: 28).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(sight.name).font(.title2.bold())
+                            Text(icon.label).font(.subheadline).foregroundStyle(KitColor.muted)
+                        }
+                    }
+
+                    KitBubble(label: "Kit · about this place", text: about)
+
+                    if !details.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(Array(details.enumerated()), id: \.offset) { _, line in
+                                Label { Text(line.text) } icon: { Image(systemName: line.symbol).foregroundStyle(KitColor.accentStrong) }
+                                    .font(.body)
+                            }
+                        }
+                        .kitCard()
+                    }
+
+                    VStack(spacing: 10) {
+                        if let tel = telURL {
+                            KitButton(title: "Call", icon: "kit-icon-phone", style: .secondary) { UIApplication.shared.open(tel) }
+                        }
+                        KitButton(title: "Open in Maps", icon: "kit-icon-chevron", style: .secondary) {
+                            MKMapItem(placemark: MKPlacemark(coordinate: sight.coordinate)).openInMaps()
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .kitScreen()
+            .navigationTitle(sight.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+
+    /// Kit's words: our research note when there is one, else what the map data says. Nothing invented.
+    private var about: String {
+        if let n = facts?.note?.note, !n.isEmpty { return n }
+        if let n = sight.note, !n.isEmpty, n != icon.label { return n }
+        var parts = ["A \(icon.label.lowercased())"]
+        if let area = facts?.area, area >= 10_000 { parts[0] += String(format: " of about %.0f ha", area / 10_000) }
+        if sight.offsetAlong > 0 { parts.append("\(Fmt.km(sight.offsetAlong)) along your route") }
+        return parts.joined(separator: ", ") + ". I don't have notes on it yet."
+    }
+
+    /// Everything else we know, one line each: stalls, dishes, best time, hours, route position, address.
+    private var details: [(symbol: String, text: String)] {
+        var out = SightDetail(sight: sight).lines.filter { $0.symbol != "pawprint" && $0.symbol != "text.quote" }
+        if let today = todayHours { out.append(("clock", today)) }
+        if sight.offsetAlong > 0 { out.append(("point.topleft.down.to.point.bottomright.curvepath", "\(Fmt.km(sight.offsetAlong)) along your route")) }
+        if !sight.address.isEmpty { out.append(("mappin.and.ellipse", sight.address)) }
+        return out
+    }
+
+    /// "Today 7 am to 10 pm" from the bundled hours, Singapore time; nil when hours aren't known.
+    private var todayHours: String? {
+        guard let hours = facts?.hours, facts?.note?.status != "closed" else { return nil }
+        let weekday = Closures.sg.component(.weekday, from: .now)
+        let day = (weekday + 5) % 7
+        let spans = hours.filter { $0.count == 3 && $0[0] == day }
+        guard !spans.isEmpty else { return "Closed today" }
+        func t(_ m: Int) -> String {
+            let h = (m / 60) % 24, mm = m % 60, h12 = h % 12 == 0 ? 12 : h % 12
+            return mm == 0 ? "\(h12) \(h < 12 ? "am" : "pm")" : String(format: "%d:%02d %@", h12, mm, h < 12 ? "am" : "pm")
+        }
+        return "Today " + spans.map { "\(t($0[1])) to \(t($0[2]))" }.joined(separator: ", ")
     }
 
     private var telURL: URL? {
         let digits = sight.phone.filter { $0.isNumber || $0 == "+" }
         return digits.isEmpty ? nil : URL(string: "tel://\(digits)")
     }
-}
 
-/// The pre-ride presentation: SightDetail as its own sheet with a title.
-struct SightSheet: View {
-    let sight: Sight
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                SightDetail(sight: sight).padding(20)
-            }
-            .navigationTitle(sight.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-        }
-    }
 }

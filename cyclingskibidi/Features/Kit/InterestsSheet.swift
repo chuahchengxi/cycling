@@ -50,7 +50,7 @@ struct InterestsSheet: View {
             .padding(20)
         }
         .safeAreaInset(edge: .bottom) {
-            KitButton(title: "Continue", icon: "kit-icon-chevron", style: .primary) {
+            KitButton(title: "Done", icon: "kit-icon-check", style: .primary) {
                 raw = profile.encoded
                 dismiss()
             }

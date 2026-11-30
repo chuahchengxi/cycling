@@ -40,7 +40,7 @@ struct FinishedView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 24)
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .kitScreen()
     }
 
     // MARK: Pieces

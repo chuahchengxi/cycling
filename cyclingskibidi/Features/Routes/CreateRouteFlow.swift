@@ -143,7 +143,7 @@ private struct SourceStep: View {
         .kitScreen()
         .fullScreenCover(isPresented: $showingMap) {
             // Builder owns its NavigationStack; Save closes the cover and the flow.
-            RouteBuilderView(mode: mode) { showingMap = false; onFinish() }
+            RouteBuilderView(mode: mode, onSaved: { showingMap = false; onFinish() })
         }
         .fileImporter(isPresented: $importingFile,
                       allowedContentTypes: [.xml, .init(filenameExtension: "gpx") ?? .xml],
@@ -289,9 +289,8 @@ private struct RoutePreview: View {
                 FlowLayout {
                     Pill(text: Fmt.km(plan.distance))
                     Pill(text: Fmt.duration(plan.expected))
-                    Pill(text: Difficulty.rated(distanceMeters: plan.distance, ascentMeters: plan.ascent).rawValue,
-                         tint: Difficulty.rated(distanceMeters: plan.distance, ascentMeters: plan.ascent).color)
-                    Pill(text: mode.rawValue, tint: KitColor.accentStrong)
+                    Pill(text: Difficulty.rated(distanceMeters: plan.distance, ascentMeters: plan.ascent).rawValue)
+                    ModeTag(mode: mode)
                 }
                 TextField("Route name", text: $editedName).textFieldStyle(.roundedBorder)
                 Spacer()
