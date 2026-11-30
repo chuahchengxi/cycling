@@ -83,7 +83,6 @@ struct ContentView: View {
             if Demo.screen != nil { askInterests = false }   // demo screenshots skip onboarding
             #endif
         }
-        .task { WatchLink.shared.activate() }   // early, so the watch is known by the first ride
         .task { _ = await PCNDataset.graph() }
         .task { _ = await RoadNetwork.graph() }
         // Every plan, re-plan and reroute avoids the rider's "Path closed" marks.

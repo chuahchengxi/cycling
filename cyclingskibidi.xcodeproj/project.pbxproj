@@ -7,36 +7,16 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		B1CE0000000000000000000B /* CyclingWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = B1CE00000000000000000001 /* CyclingWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
-		B1CE0000000000000000000D /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = 383BE5952FC1449000B756F5 /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = B1CE00000000000000000003;
-			remoteInfo = CyclingWatch;
-		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
-		B1CE0000000000000000000A /* Embed Watch Content */ = {
-			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 2147483647;
-			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
-			dstSubfolderSpec = 16;
-			files = (
-				B1CE0000000000000000000B /* CyclingWatch.app in Embed Watch Content */,
-			);
-			name = "Embed Watch Content";
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		383BE59D2FC1449000B756F5 /* cyclingskibidi.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = cyclingskibidi.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		B1CE00000000000000000001 /* CyclingWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CyclingWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -45,22 +25,10 @@
 			path = cyclingskibidi;
 			sourceTree = "<group>";
 		};
-		B1CE00000000000000000002 /* CyclingWatch */ = {
-			isa = PBXFileSystemSynchronizedRootGroup;
-			path = CyclingWatch;
-			sourceTree = "<group>";
-		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		383BE59A2FC1449000B756F5 /* Frameworks */ = {
-			isa = PBXFrameworksBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		B1CE00000000000000000005 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -74,7 +42,6 @@
 			isa = PBXGroup;
 			children = (
 				383BE59F2FC1449000B756F5 /* cyclingskibidi */,
-				B1CE00000000000000000002 /* CyclingWatch */,
 				383BE59E2FC1449000B756F5 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -83,7 +50,6 @@
 			isa = PBXGroup;
 			children = (
 				383BE59D2FC1449000B756F5 /* cyclingskibidi.app */,
-				B1CE00000000000000000001 /* CyclingWatch.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -98,12 +64,10 @@
 				383BE5992FC1449000B756F5 /* Sources */,
 				383BE59A2FC1449000B756F5 /* Frameworks */,
 				383BE59B2FC1449000B756F5 /* Resources */,
-				B1CE0000000000000000000A /* Embed Watch Content */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-				B1CE0000000000000000000C /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				383BE59F2FC1449000B756F5 /* cyclingskibidi */,
@@ -113,28 +77,6 @@
 			);
 			productName = cyclingskibidi;
 			productReference = 383BE59D2FC1449000B756F5 /* cyclingskibidi.app */;
-			productType = "com.apple.product-type.application";
-		};
-		B1CE00000000000000000003 /* CyclingWatch */ = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = B1CE00000000000000000007 /* Build configuration list for PBXNativeTarget "CyclingWatch" */;
-			buildPhases = (
-				B1CE00000000000000000004 /* Sources */,
-				B1CE00000000000000000005 /* Frameworks */,
-				B1CE00000000000000000006 /* Resources */,
-			);
-			buildRules = (
-			);
-			dependencies = (
-			);
-			fileSystemSynchronizedGroups = (
-				B1CE00000000000000000002 /* CyclingWatch */,
-			);
-			name = CyclingWatch;
-			packageProductDependencies = (
-			);
-			productName = CyclingWatch;
-			productReference = B1CE00000000000000000001 /* CyclingWatch.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -148,9 +90,6 @@
 				LastUpgradeCheck = 2650;
 				TargetAttributes = {
 					383BE59C2FC1449000B756F5 = {
-						CreatedOnToolsVersion = 26.5;
-					};
-					B1CE00000000000000000003 = {
 						CreatedOnToolsVersion = 26.5;
 					};
 				};
@@ -170,20 +109,12 @@
 			projectRoot = "";
 			targets = (
 				383BE59C2FC1449000B756F5 /* cyclingskibidi */,
-				B1CE00000000000000000003 /* CyclingWatch */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		383BE59B2FC1449000B756F5 /* Resources */ = {
-			isa = PBXResourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
-		B1CE00000000000000000006 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -200,21 +131,9 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		B1CE00000000000000000004 /* Sources */ = {
-			isa = PBXSourcesBuildPhase;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		B1CE0000000000000000000C /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = B1CE00000000000000000003 /* CyclingWatch */;
-			targetProxy = B1CE0000000000000000000D /* PBXContainerItemProxy */;
-		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -415,74 +334,6 @@
 			};
 			name = Release;
 		};
-		B1CE00000000000000000008 /* Debug */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				CODE_SIGN_ENTITLEMENTS = CyclingWatch/CyclingWatch.entitlements;
-				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = S7QZCVUKWA;
-				ENABLE_PREVIEWS = YES;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "CyclingWatch-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = Ride;
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "Keeps the ride on your wrist while you cycle. Nothing is read from Health.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Runs a cycling session so turns stay on your wrist for the whole ride. Your iPhone keeps the ride; nothing is saved to Health.";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
-				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = nailong.cyclingskibidi;
-				INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = NO;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/Frameworks",
-				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = nailong.cyclingskibidi.watchkitapp;
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = watchos;
-				SKIP_INSTALL = YES;
-				SWIFT_APPROACHABLE_CONCURRENCY = YES;
-				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
-				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 4;
-				WATCHOS_DEPLOYMENT_TARGET = 11.0;
-			};
-			name = Debug;
-		};
-		B1CE00000000000000000009 /* Release */ = {
-			isa = XCBuildConfiguration;
-			buildSettings = {
-				CODE_SIGN_ENTITLEMENTS = CyclingWatch/CyclingWatch.entitlements;
-				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = S7QZCVUKWA;
-				ENABLE_PREVIEWS = YES;
-				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = "CyclingWatch-Info.plist";
-				INFOPLIST_KEY_CFBundleDisplayName = Ride;
-				INFOPLIST_KEY_NSHealthShareUsageDescription = "Keeps the ride on your wrist while you cycle. Nothing is read from Health.";
-				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Runs a cycling session so turns stay on your wrist for the whole ride. Your iPhone keeps the ride; nothing is saved to Health.";
-				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
-				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = nailong.cyclingskibidi;
-				INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = NO;
-				LD_RUNPATH_SEARCH_PATHS = (
-					"$(inherited)",
-					"@executable_path/Frameworks",
-				);
-				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = nailong.cyclingskibidi.watchkitapp;
-				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = watchos;
-				SKIP_INSTALL = YES;
-				SWIFT_APPROACHABLE_CONCURRENCY = YES;
-				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
-				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 4;
-				WATCHOS_DEPLOYMENT_TARGET = 11.0;
-			};
-			name = Release;
-		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -500,15 +351,6 @@
 			buildConfigurations = (
 				383BE5A92FC1449100B756F5 /* Debug */,
 				383BE5AA2FC1449100B756F5 /* Release */,
-			);
-			defaultConfigurationIsVisible = 0;
-			defaultConfigurationName = Release;
-		};
-		B1CE00000000000000000007 /* Build configuration list for PBXNativeTarget "CyclingWatch" */ = {
-			isa = XCConfigurationList;
-			buildConfigurations = (
-				B1CE00000000000000000008 /* Debug */,
-				B1CE00000000000000000009 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
