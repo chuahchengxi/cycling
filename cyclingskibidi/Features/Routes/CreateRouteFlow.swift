@@ -20,8 +20,6 @@ import UniformTypeIdentifiers
 /// pushing it here — nesting NavigationStacks is what we are avoiding.
 struct CreateRouteFlow: View {
     @Environment(\.dismiss) private var dismiss
-    /// A quick route was built: the caller closes the flow and opens it.
-    var onQuick: (Route) -> Void = { _ in }
 
     @State private var path: [RideMode] = []
     @Environment(\.colorScheme) private var colorScheme
@@ -33,7 +31,7 @@ struct CreateRouteFlow: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
                 .navigationDestination(for: RideMode.self) { m in
-                    SourceStep(mode: m, onFinish: { dismiss() }, onQuick: onQuick)
+                    SourceStep(mode: m, onFinish: { dismiss() })
                         .navigationTitle(m.rawValue)
                         .navigationBarTitleDisplayMode(.inline)
                 }
@@ -102,7 +100,6 @@ extension RideMode {
 private struct SourceStep: View {
     let mode: RideMode
     let onFinish: () -> Void
-    let onQuick: (Route) -> Void
 
     /// One sheet, enum-driven — never two `.sheet` modifiers on one view. The
     /// workout picker swaps this to `.preview` in place, so there is no
@@ -146,7 +143,7 @@ private struct SourceStep: View {
         .kitScreen()
         .fullScreenCover(isPresented: $showingMap) {
             // Builder owns its NavigationStack; Save closes the cover and the flow.
-            RouteBuilderView(mode: mode, onSaved: { showingMap = false; onFinish() }, onQuick: onQuick)
+            RouteBuilderView(mode: mode, onSaved: { showingMap = false; onFinish() })
         }
         .fileImporter(isPresented: $importingFile,
                       allowedContentTypes: [.xml, .init(filenameExtension: "gpx") ?? .xml],
