@@ -63,6 +63,70 @@ extension View {
     }
 }
 
+extension View {
+    /// A full-screen map under the nav bar: no blur strip behind the bar; its buttons and title keep their own glass.
+    @ViewBuilder func noTopEdgeBlur() -> some View {
+        if #available(iOS 26, *) {
+            scrollEdgeEffectHidden(true, for: .top).toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        } else { self }
+    }
+}
+
+/// The bar over a full-screen map, drawn by hand: the system bar on a pushed screen keeps a blur
+/// strip over the map. Back and the title sit on their own glass so they stay clear on any map.
+struct MapTopBar<Trailing: View>: View {
+    let title: String
+    let onBack: () -> Void
+    /// Set: the title is a button (the route's ends), so a tap never falls through to the map.
+    var onTitle: (() -> Void)? = nil
+    /// The title's panel is open: its chevron points up.
+    var titleExpanded = false
+    @ViewBuilder var trailing: Trailing
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button(action: onBack) {
+                Image(systemName: "chevron.backward").font(.title3.weight(.semibold)).frame(width: 48, height: 48)
+            }
+            .mapGlass(.circle)
+            .accessibilityLabel("Back")
+            Spacer(minLength: 0)
+            Button { onTitle?() } label: {
+                HStack(spacing: 6) {
+                    Text(title).font(.headline).lineLimit(1)
+                    if onTitle != nil { Image(systemName: "chevron.down").font(.caption.weight(.bold)).foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(titleExpanded ? 180 : 0)) }
+                }
+                .padding(.horizontal, 16).frame(minHeight: 48)
+                .contentShape(.capsule)
+            }
+            .buttonStyle(.plain)
+            .mapGlass(.capsule)
+            .accessibilityRemoveTraits(onTitle == nil ? .isButton : [])
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityHint(onTitle == nil ? "" : "Shows where the route starts and ends")
+            Spacer(minLength: 0)
+            trailing.frame(minWidth: 48, minHeight: 48)
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 16)
+    }
+}
+
+extension MapTopBar where Trailing == Color {
+    init(title: String, onBack: @escaping () -> Void) {
+        self.init(title: title, onBack: onBack, trailing: { Color.clear })
+    }
+}
+
+extension View {
+    /// Liquid Glass where there is one, a thin material before.
+    @ViewBuilder func mapGlass<S: Shape>(_ shape: S) -> some View {
+        if #available(iOS 26, *) { glassEffect(.regular.interactive(), in: shape) }
+        else { background(.thinMaterial, in: shape) }
+    }
+}
+
 /// Registers the bundled pixel font once, without an Info.plist entry.
 enum KitFont {
     static let jersey = "Jersey10-Regular"
@@ -92,8 +156,21 @@ struct KitButton: View {
 
     var body: some View {
         Button(action: action) { KitButtonLabel(title: title, icon: icon, style: style) }
-            .buttonStyle(.plain)
+            .buttonStyle(.kitPress)
     }
+}
+
+/// Kit's press: the square slides down-right into its hard shadow, like a key going down.
+struct KitPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .offset(x: configuration.isPressed ? 2 : 0, y: configuration.isPressed ? 2 : 0)
+            .animation(.snappy(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+extension ButtonStyle where Self == KitPressStyle {
+    static var kitPress: KitPressStyle { KitPressStyle() }
 }
 
 /// The look of a Kit button, for places that need it without a Button (HoldButton, links).
@@ -227,7 +304,7 @@ struct KitIconButton: View {
                 .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
                 .environment(\.colorScheme, caution ? .light : colorScheme)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.kitPress)
         .accessibilityLabel(label)
     }
     @Environment(\.colorScheme) private var colorScheme

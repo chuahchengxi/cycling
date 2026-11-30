@@ -13,6 +13,9 @@ struct StatsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
+    @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var quickRoutes: [Route]
+    /// Opens a quick route on the Routes screen (this sheet closes first).
+    var onOpenRoute: (Route) -> Void = { _ in }
 
     @State private var window: Window = .month
     @State private var importing = false
@@ -46,6 +49,7 @@ struct StatsView: View {
                     periodPicker
                     totalsGrid
                     chartSection
+                    quickSection
                     ridesSection
                 }
                 .padding(16)
@@ -217,6 +221,24 @@ struct StatsView: View {
                         // A scroll view, not a List, so no swipe: delete sits on long-press and in the VoiceOver rotor.
                         .contextMenu { Button("Delete", systemImage: "trash", role: .destructive) { delete(IndexSet(integer: index)) } }
                         .accessibilityAction(named: "Delete") { delete(IndexSet(integer: index)) }
+                }
+            }
+        }
+    }
+
+    /// Routes ridden without saving, newest first: open one to ride it again or save it.
+    @ViewBuilder
+    private var quickSection: some View {
+        if !quickRoutes.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                KitHeader("Quick routes")
+                ForEach(quickRoutes) { route in
+                    Button { onOpenRoute(route) } label: { RouteCard(route: route) }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button("Delete", systemImage: "trash", role: .destructive) { context.delete(route); try? context.save() }
+                        }
+                        .accessibilityAction(named: "Delete") { context.delete(route); try? context.save() }
                 }
             }
         }

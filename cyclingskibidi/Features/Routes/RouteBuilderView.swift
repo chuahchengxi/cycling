@@ -16,6 +16,8 @@ struct RouteBuilderView: View {
     @Environment(\.dismiss) private var dismiss
 
     var onSaved: (() -> Void)? = nil
+    /// Ride without saving: the route is kept as a quick route and opened like any other.
+    var onQuick: ((Route) -> Void)? = nil
 
     /// The mode CreateRouteFlow sent us in, kept as the map builder's starting
     /// point; the segmented control below can then move it to any of the three.
@@ -52,6 +54,8 @@ struct RouteBuilderView: View {
     @State private var editingInterests = false
     /// The collapsed sheet's content, measured: the small detent fits it exactly.
     @State private var topHeight: CGFloat = 200
+    @State private var detent: PresentationDetent = .height(226)
+    private var collapsed: PresentationDetent { .height(topHeight + 26) }
     /// The model's picks replaced the quick ones for the current line.
     @State private var kitByModel = false
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
@@ -60,9 +64,10 @@ struct RouteBuilderView: View {
     @State private var query = ""
     @State private var results: [Sight] = []
 
-    init(mode: RideMode = .moderate, onSaved: (() -> Void)? = nil) {
+    init(mode: RideMode = .moderate, onSaved: (() -> Void)? = nil, onQuick: ((Route) -> Void)? = nil) {
         _mode = State(initialValue: mode)
         self.onSaved = onSaved
+        self.onQuick = onQuick
     }
 
     var body: some View {
@@ -70,11 +75,24 @@ struct RouteBuilderView: View {
             map
             // The map runs under the bar; the title and buttons float over it.
             .toolbarBackground(.hidden, for: .navigationBar)
+            .noTopEdgeBlur()   // the map fills the screen, no blur under the bar
             .navigationTitle("New route")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button { dismiss() } label: { Label("Cancel", systemImage: "xmark") }
+                }
+                if let onQuick {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Quick route") {
+                            let route = makeRoute(name: "Quick route · \(Date.now.formatted(date: .abbreviated, time: .shortened))")
+                            route.isQuick = true
+                            context.insert(route)
+                            try? context.save()
+                            onQuick(route)
+                        }
+                        .disabled(!canSave)
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { naming = true }.disabled(!canSave)
@@ -185,16 +203,24 @@ struct RouteBuilderView: View {
         ScrollView {
             VStack(spacing: 12) {
                 top.onGeometryChange(for: CGFloat.self, of: \.size.height) { topHeight = $0 }
-                if waypoints.count >= 2 { more }
+                    .padding(.bottom, 24)   // what's below the fold stays below it, not peeking under the edge
+                if waypoints.count >= 2 { more } else {
+                    // Dragged up before a route: the loops, then places to start from.
+                    if waypoints.isEmpty { loopsSection }   // never wipes pins the rider placed
+                    discovery
+                }
             }
             .padding(16).padding(.top, 8)
         }
         .scrollBounceBehavior(.basedOnSize)
-        .presentationDetents(waypoints.count >= 2 ? [.height(topHeight + 26), .medium, .large]
-                             // Before a route there's little to show: a floor keeps it from shrinking to a cramped strip.
-                             : [.height(max(topHeight + 40, 180))])
+        // Opens minimised; drag up for the loops and places (or, with a route, Kit's places).
+        .presentationDetents([collapsed, .medium, .large], selection: $detent)
+        .onChange(of: topHeight, initial: true) { old, _ in
+            // Anything but a size the rider dragged to follows the content: it opens collapsed.
+            if detent != .medium && detent != .large { detent = collapsed }
+        }
         .presentationBackgroundInteraction(.enabled)
-        .presentationDragIndicator(waypoints.count >= 2 ? .visible : .hidden)
+        .presentationDragIndicator(.visible)
         .interactiveDismissDisabled()
         // Presented from the sheet: only the topmost sheet can present.
         .alert("Name this route", isPresented: $naming) {
@@ -224,16 +250,16 @@ struct RouteBuilderView: View {
                             .buttonStyle(.bordered)
                     }
                 }
+                scenerySlider
             } else {
-                discovery
-                Text("Tap the map to drop pins. Two or more makes a route.")
+                Text(waypoints.isEmpty ? "Tap the map where you'll start, or search for a place." : "Now tap where you'll finish.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                if waypoints.isEmpty { loopsSection }   // never wipes pins the rider placed
             }
-            undoClear
+            if !waypoints.isEmpty { undoClear }
         }
+        .animation(.snappy, value: waypoints.count)
     }
 
     @ViewBuilder
@@ -257,9 +283,9 @@ struct RouteBuilderView: View {
         }
     }
 
-    /// Below the fold: the scenery slider, climbing, Kit's places, the search.
+    /// Leisure only, in the collapsed sheet: how far to bend toward the scenery.
     @ViewBuilder
-    private var more: some View {
+    private var scenerySlider: some View {
         if mode == .leisure {
             VStack(alignment: .leading, spacing: 2) {
                 Slider(value: $scenic, in: 0...1) {
@@ -286,6 +312,11 @@ struct RouteBuilderView: View {
                 }
             }
         }
+    }
+
+    /// Below the fold: climbing, Kit's places, the search.
+    @ViewBuilder
+    private var more: some View {
         if !planning, plan.ascent > 0 {
             Label("\(Int(plan.ascent)) m of climbing", systemImage: "arrow.up.right")
                 .font(.footnote).foregroundStyle(.secondary)
@@ -345,6 +376,7 @@ struct RouteBuilderView: View {
         if mode == .leisure, let region = mapRegion {
             DiscoveryPanel(region: region) { coord in
                 waypoints.append(Coord(coord))
+                detent = collapsed
                 focus = .region(.init(center: coord, latitudinalMeters: 1500, longitudinalMeters: 1500))
                 replan()
             }
@@ -359,7 +391,6 @@ struct RouteBuilderView: View {
             } label: {
                 Label("Undo pin", systemImage: "arrow.uturn.backward")
             }
-            .disabled(waypoints.isEmpty)
 
             Spacer()
             // Single pins (and Clear all) are in the Pins list when the sheet is dragged up.
@@ -440,15 +471,14 @@ struct RouteBuilderView: View {
     private var loopsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Loops").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+            VStack(spacing: 10) {
                     ForEach(PresetLoops.all) { loop in
                         Button { use(loop) } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(loop.name).font(.footnote.weight(.semibold)).lineLimit(1)
                                 Text(loop.blurb).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                             }
-                            .frame(width: 240, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 12).padding(.vertical, 10)
                             .frame(minHeight: 44, alignment: .leading)
                             .background(.fill.tertiary, in: .rect(cornerRadius: 12))
@@ -456,7 +486,6 @@ struct RouteBuilderView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(loop.name). \(loop.blurb)")
                     }
-                }
             }
         }
     }
@@ -475,6 +504,7 @@ struct RouteBuilderView: View {
 
     private func use(_ loop: PresetLoop) {
         waypoints = loop.waypoints
+        detent = collapsed   // the sheet gets out of the way of the loop
         // Whole loop in view; extra padding since the panel covers the lower part of the map.
         // The panel covers the lower half of the map: centre the loop in the half above it.
         let lats = loop.waypoints.map(\.lat), lons = loop.waypoints.map(\.lon)
@@ -559,11 +589,14 @@ struct RouteBuilderView: View {
         g == current ? result : nil
     }
 
-    private func save() {
-        let route = Route.make(
-            name: name.isEmpty ? "Route \(Date.now.formatted(date: .abbreviated, time: .shortened))" : name,
-            mode: mode, waypoints: waypoints, plan: plan, sights: sights ?? [])
+    private func makeRoute(name: String) -> Route {
+        let route = Route.make(name: name, mode: mode, waypoints: waypoints, plan: plan, sights: sights ?? [])
         route.scenicRaw = mode == .leisure ? scenic : nil
+        return route
+    }
+
+    private func save() {
+        let route = makeRoute(name: name.isEmpty ? "Route \(Date.now.formatted(date: .abbreviated, time: .shortened))" : name)
         context.insert(route)
         try? context.save()
         (onSaved ?? { dismiss() })()
@@ -583,7 +616,7 @@ private struct WaypointPin: View {
         // Round with a white ring, as Maps draws its own markers: start green, end red.
         Text("\(index + 1)").font(.caption2.bold()).foregroundStyle(.white)
             .frame(width: 26, height: 26)
-            .background(last ? Color.red : index == 0 ? Color.green : Color.blue, in: .circle)
+            .background(last ? KitColor.terracotta : index == 0 ? KitColor.accentStrong : KitColor.shadow, in: .circle)
             .overlay(Circle().strokeBorder(.white, lineWidth: 2))
             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
     }

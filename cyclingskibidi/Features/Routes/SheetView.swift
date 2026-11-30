@@ -328,7 +328,7 @@ struct SheetView: View {
                     if stop.sheltered {
                         Image(systemName: "umbrella.fill")
                             .font(.caption)
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(KitColor.muted)
                             .accessibilityLabel("Sheltered")
                     }
                     Text(Fmt.km(stop.offsetAlong)).font(.caption).foregroundStyle(.secondary)

@@ -221,7 +221,7 @@ struct NavigateView: View {
         var pins: [MapPin] = []
         if let step = recorder.currentStep {
             pins.append(MapPin(id: "step", coordinate: step.coordinate, title: step.instruction,
-                               look: .marker(symbol: step.maneuver.symbol, tint: .systemPurple)))
+                               look: .marker(symbol: step.maneuver.symbol, tint: UIColor(KitColor.shadow))))
         }
         if let end = line.last {
             pins.append(MapPin(id: "finish", coordinate: end, title: "Finish", look: .marker(symbol: "flag.checkered", tint: .systemRed)))
@@ -231,7 +231,7 @@ struct NavigateView: View {
         }
         if let pending {
             pins.append(MapPin(id: "pending", coordinate: pending.coordinate, title: "New obstacle",
-                               look: .marker(symbol: "exclamationmark.triangle.fill", tint: .systemOrange)))
+                               look: .view(AnyView(ObstacleBadge(kind: .pothole)))))
         }
         pins += recorder.sights.map { sight in
             MapPin(id: sight.id.uuidString, coordinate: sight.coordinate, title: sight.name,
@@ -277,24 +277,11 @@ struct NavigateView: View {
 
     private var navSheet: some View {
         VStack(spacing: 0) {
-            // Next turn, then km to go, then the (smaller) timer.
-            if let step = recorder.currentStep {
-                HStack(spacing: 10) {
-                    Image(systemName: step.maneuver.symbol).font(.headline).accessibilityHidden(true)
-                    Text("\(Fmt.km(recorder.distanceToManeuver)) · \(step.instruction)")
-                        .font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 18)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Next turn: \(step.instruction), in \(Fmt.km(recorder.distanceToManeuver))")
-            }
             KitTimer(elapsed: recorder.movingSeconds,
                      stats: RideStat.decode(rideStats).map { ($0.value(recorder), $0.caption) },
                      progress: recorder.progress)
                 .padding(.horizontal, 16)
-                .padding(.top, recorder.currentStep == nil ? 18 : 8)
+                .padding(.top, 18)
 
             if detent != .height(190) {
                 controls.padding(.top, 18)
@@ -321,7 +308,10 @@ struct NavigateView: View {
                 KitButton(title: recorder.phase == .running ? "Pause" : "Resume",
                           icon: recorder.phase == .running ? "kit-icon-pause" : "kit-icon-play",
                           style: recorder.phase == .running ? .secondary : .primary) {
-                    recorder.phase == .running ? recorder.pause() : recorder.resume()
+                    if recorder.phase == .running { recorder.pause() } else {
+                        recorder.resume()
+                        detent = .height(190)   // back to riding: just the ride box
+                    }
                 }
                 // A hold, so a bump or a wet glove can't end the ride.
                 KitButton(title: "End ride", icon: "kit-icon-stop", style: .destructive) { confirmEnd = true }

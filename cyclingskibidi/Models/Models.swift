@@ -192,6 +192,8 @@ final class Route {
     var restStopData: Data?
     /// Direct (0) ↔ Scenic (1) for Leisure; nil on older saves, read as the midway default.
     var scenicRaw: Double?
+    /// Built to ride now, not kept: hidden from Routes, listed under Statistics → Quick routes until saved.
+    var isQuick: Bool = false
     static let defaultScenic = 0.5
     var scenic: Double {
         get { scenicRaw ?? Self.defaultScenic }

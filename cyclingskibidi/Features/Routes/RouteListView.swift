@@ -52,7 +52,7 @@ enum DifficultyFilter: String, CaseIterable, Identifiable {
 // MARK: - Screen
 
 struct RouteListView: View {
-    @Query(sort: \Route.createdAt, order: .reverse) private var routes: [Route]
+    @Query(filter: #Predicate<Route> { !$0.isQuick }, sort: \Route.createdAt, order: .reverse) private var routes: [Route]
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
 
     @State private var search = ""
@@ -61,10 +61,13 @@ struct RouteListView: View {
     @State private var difficulty: DifficultyFilter = .any
 
     @State private var creating = false
+    /// A quick route to open once the sheet it came from (the builder, Statistics) has closed.
+    @State private var pendingOpen: Route?
+    @State private var opened: Route?
+    @Environment(Trip.self) private var trip
     @State private var showingStats = false
     @AppStorage("statsSeenCount") private var statsSeen = 0
     @State private var showingMarks = false
-    @State private var showingCredits = false
     @State private var showingInterests = false
     @State private var showingSettings = false
 
@@ -102,17 +105,29 @@ struct RouteListView: View {
         .kitScreen()
         .navigationTitle("Routes")
         .navigationDestination(for: Route.self) { RouteDetailView(route: $0) }
+        .navigationDestination(item: $opened) { RouteDetailView(route: $0) }
+        // Ride over: back to Routes (ContentView resets the path; this push isn't on it).
+        .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .searchable(text: $search, placement: .toolbar, prompt: "Search...")
         .toolbar { toolbarItems }
-        .sheet(isPresented: $creating) { CreateRouteFlow() }
+        .sheet(isPresented: $creating, onDismiss: openPending) {
+            CreateRouteFlow { pendingOpen = $0; creating = false }
+        }
         #if DEBUG
         .onAppear { if Demo.screen == "build" { creating = true } }
         #endif
-        .sheet(isPresented: $showingStats) { StatsView() }
+        .sheet(isPresented: $showingStats, onDismiss: openPending) {
+            StatsView { pendingOpen = $0; showingStats = false }
+        }
         .sheet(isPresented: $showingMarks) { MarksView() }
-        .sheet(isPresented: $showingCredits) { CreditsView() }
         .sheet(isPresented: $showingInterests) { InterestsSheet() }
         .sheet(isPresented: $showingSettings) { SettingsView() }
+    }
+
+    /// Opened from the main stack, so Start ride can present the ride over it.
+    private func openPending() {
+        opened = pendingOpen
+        pendingOpen = nil
     }
 
     // MARK: Pieces
@@ -160,7 +175,6 @@ struct RouteListView: View {
                 Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                 Button { showingInterests = true } label: { Label("Your interests", systemImage: "heart") }
                 Button { showingMarks = true } label: { Label("Your marks", systemImage: "exclamationmark.triangle") }
-                Button { showingCredits = true } label: { Label("Credits", systemImage: "info.circle") }
             } label: { Label("More", systemImage: "ellipsis.circle") }
         }
     }
