@@ -96,6 +96,9 @@ struct NavigateView: View {
             .ignoresSafeArea(edges: .bottom)
         }
         .onAppear(perform: begin)
+        // The watch follows the turn: each fix, the stage of the ride.
+        .onChange(of: recorder.distanceAlong) { toWatch() }
+        .onChange(of: recorder.phase) { toWatch() }
         // A ride keeps the screen awake, so the HELP screen is there when someone picks the phone up.
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: recorder.fallPhase) { _, phase in
@@ -373,12 +376,14 @@ struct NavigateView: View {
         guard trip.finished == nil, recorder.phase == .idle else { return }   // never restart a ride that's over
         line = route.polyline.coordinates
         recorder.onReroute = { plan in line = plan.polyline.coordinates }
-        recorder.onAlarmWarn = { _ in   // first warning: a tap on the wrist and a short tone, no takeover yet
+        recorder.onAlarmWarn = { alarm in   // first warning: a tap on the wrist and a short tone, no takeover yet
             guard AppSettings.flag(AppSettings.warnBeep) else { return }
+            WatchLink.shared.warn(alarm)
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             AudioServicesPlayAlertSound(SystemSoundID(1005))
         }
         recorder.start()
+        WatchLink.shared.rideStarted()
         UIApplication.shared.isIdleTimerDisabled = true
         var askNotifications = (RiderProfile.decode(UserDefaults.standard.string(forKey: RiderProfile.storageKey) ?? "") ?? RiderProfile()).fallSensitivity != .off
         #if DEBUG
@@ -407,6 +412,11 @@ struct NavigateView: View {
         else { return }
         placing = false
         pending = PendingObstacle(coordinate: snapped)
+    }
+
+    private func toWatch() {
+        WatchLink.shared.update(phase: recorder.phase, step: recorder.currentStep, stepIndex: recorder.stepIndex,
+                                toTurn: recorder.distanceToManeuver, left: recorder.remainingDistance)
     }
 
     private func end() {
