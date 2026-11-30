@@ -121,9 +121,9 @@ struct CreditsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    creditGroup("Map, roads and places") {
+                    creditGroup("Map, roads, places and hazards") {
                         Text("© OpenStreetMap contributors. Map data is available under the Open Database Licence (ODbL); see openstreetmap.org/copyright.")
-                        Text("The map, routes, roads and places come from that data and ship inside the app, so everything works offline.")
+                        Text("The map, routes, roads, places, dismount points and busy crossings come from that data and ship inside the app, so everything works offline.")
                     }
                     creditGroup("Place notes") {
                         Text("Place notes, dishes and timings are this app's own research from public sources, each cited in the app's data. Named stalls are on the Michelin Bib Gourmand Singapore 2026 list, or have a cited founding year.")
