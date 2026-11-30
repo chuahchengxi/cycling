@@ -39,7 +39,7 @@ final class RideRecorder {
     private(set) var fallPhase: FallPhase = .none
     static let askSeconds = 30.0
     /// Injectable so the DEBUG checks never wait on the clock or play audio.
-    var now: () -> Date = { .now }
+    var now: () -> Date = { Sun.now }
     var startSound: (AlarmSound.Style) -> Void = { AlarmSound.shared.start($0) }
     var stopSound: () -> Void = { AlarmSound.shared.stop() }
     private let fallMonitor = FallMonitor()
@@ -142,6 +142,12 @@ final class RideRecorder {
     /// The first warning (sound + haptic) for an alarm still `warnDistance` away.
     var onAlarmWarn: ((KitAlarm) -> Void)?
 
+    // Night (plan 10): dark from sunset to sunrise, worked out on the phone.
+    private(set) var isDark = false
+    /// Once per ride, when a ride that started in daylight passes sunset.
+    var onSunset: (() -> Void)?
+    private var sunsetNudged = false
+
     var currentStep: StoredStep? { steps[safe: stepIndex] }
     var upcomingSteps: [StoredStep] { Array(steps.dropFirst(stepIndex)) }
     var routeLength: Double { cumulative.last ?? 0 }
@@ -217,6 +223,7 @@ final class RideRecorder {
         warnedHazards.removeAll()
         obstacleAlarm = nil; warnedAlarms = []; shownAlarms = []
         refreshAlarmZones()
+        sunsetNudged = false
     }
 
     func start() {
@@ -228,6 +235,7 @@ final class RideRecorder {
             distance = 0
             movingSeconds = 0
             maxSpeed = 0
+            isDark = darkNow(at: polyline.first.map { Coord($0) } ?? Self.singapore)
         }
         phase = .running
         lastFixAt = nil
@@ -338,6 +346,40 @@ final class RideRecorder {
         rollingSpeed = 0; lastRecorded = nil; offRouteStreak = 0
     }
 
+    static let singapore = Coord(lat: 1.3521, lon: 103.8198)
+
+    private func darkNow(at c: Coord) -> Bool {
+        let t = now()
+        guard let set = Sun.sunset(on: t, at: c), let rise = Sun.sunrise(on: t, at: c) else { return false }
+        return t >= set || t < rise
+    }
+
+    /// Light to dark nudges once per ride; a ride that started after dark never does (the brief said so).
+    func checkDark(at c: Coord) {
+        let dark = darkNow(at: c)
+        if dark, !isDark, !sunsetNudged { sunsetNudged = true; onSunset?() }
+        isDark = dark
+    }
+
+    static func selfCheckSunset() {
+        let r = RideRecorder()
+        var t = Closures.sg.date(bySettingHour: 18, minute: 30, second: 0, of: Closures.day("2026-11-30")!)!
+        r.now = { t }; r.startSensors = { _ in }
+        var nudges = 0
+        r.onSunset = { nudges += 1 }
+        r.start()
+        r.checkDark(at: singapore)
+        assert(!r.isDark && nudges == 0, "18:30 is daylight")
+        t += 3600; r.checkDark(at: singapore)
+        assert(r.isDark && nudges == 1, "19:30: sunset nudge")
+        r.pause(); r.resume(); t += 60; r.checkDark(at: singapore)
+        assert(nudges == 1, "pause and resume never nudge again")
+        let late = RideRecorder(); late.now = { t }; late.startSensors = { _ in }
+        late.onSunset = { nudges += 1 }
+        late.start(); late.checkDark(at: singapore)
+        assert(late.isDark && nudges == 1, "a ride starting after dark gets no sunset nudge")
+    }
+
     // MARK: - Location stream
 
     private func listen() {
@@ -387,6 +429,7 @@ final class RideRecorder {
             lastRecorded = loc
         }
 
+        checkDark(at: Coord(loc.coordinate))
         // Time stopped at a junction is not riding time.
         checkWalk(at: loc.coordinate)
         // Pushing a bike over a walk-your-bike bridge isn't riding either.

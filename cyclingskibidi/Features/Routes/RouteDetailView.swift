@@ -59,7 +59,7 @@ struct RouteDetailView: View {
 
     /// Kit's after-dark line for riding this now (Review: rides starting after dark get no sunset maths).
     private var night: String? {
-        route.polyline.first.flatMap { SheetView.nightLine(start: .now, seconds: route.currentExpectedSeconds, at: $0) }
+        route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds, at: $0) }
     }
     private var lowDetent: PresentationDetent { night == nil ? SheetView.collapsedDetent : SheetView.nightDetent }
 

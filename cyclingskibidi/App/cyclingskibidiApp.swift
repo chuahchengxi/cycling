@@ -69,6 +69,8 @@ struct cyclingskibidiApp: App {
         RideRecorder.selfCheckState()
         RideRecorder.selfCheckNoBike()
         RideRecorder.selfCheckAlarms()
+        RideRecorder.selfCheckSunset()
+        NightTileRenderer.selfCheck()
         RideRecorder.selfCheckFall()
         RideRecorder.speechOff = false
         FlowLayout.selfCheck()

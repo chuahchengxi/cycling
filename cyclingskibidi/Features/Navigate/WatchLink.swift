@@ -56,9 +56,11 @@ final class WatchLink: NSObject, WCSessionDelegate {
 
     /// A hazard, closure or no-bike way ahead: the watch taps it in. Only live: a stale
     /// warning delivered later would be wrong.
-    func warn(_ alarm: KitAlarm) {
+    func warn(_ alarm: KitAlarm) { warn(alarm.title, detail: alarm.detail) }
+
+    func warn(_ title: String, detail: String) {
         guard ready, WCSession.default.isReachable else { return }
-        WCSession.default.sendMessage(["warn": alarm.title, "detail": alarm.detail], replyHandler: nil)
+        WCSession.default.sendMessage(["warn": title, "detail": detail], replyHandler: nil)
     }
 
     private func deliver(_ state: [String: Any]) {

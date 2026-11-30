@@ -72,3 +72,14 @@ nonisolated enum Sun {
         assert(sunset(on: jun, at: Coord(lat: 78.2, lon: 15.6)) == nil, "Svalbard midnight sun")
     }
 }
+
+extension Sun {
+    /// Now, or in DEBUG the `-nightAt HH:mm` launch argument (today, Singapore time), for night screenshots.
+    static var now: Date {
+        #if DEBUG
+        if let s = UserDefaults.standard.string(forKey: "nightAt"), case let p = s.split(separator: ":").compactMap({ Int($0) }), p.count == 2,
+           let d = Closures.sg.date(bySettingHour: p[0], minute: p[1], second: 0, of: .now) { return d }
+        #endif
+        return .now
+    }
+}
