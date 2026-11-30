@@ -36,6 +36,8 @@ struct NavigateView: View {
     /// A sight the rider tapped on the map: its full brief in a Kit card. (Passing one goes in the banner.)
     @State private var tappedSight: Sight?
     @State private var confirmEnd = false
+    /// "Sunset: lights on" in the banner for 8 s, once per ride.
+    @State private var sunsetBanner = false
 
     private var recorder: RideRecorder { trip.recorder }
 
@@ -145,6 +147,7 @@ struct NavigateView: View {
         BannerMessage.pick(failure: recorder.rerouteFailure, blocked: recorder.rerouteBlockedReason,
                            walking: recorder.walkingThrough,
                            hazard: recorder.alarm == nil ? recorder.nearHazard : nil,   // the takeover replaces it
+                           sunset: sunsetBanner,
                            passing: recorder.passingSight)
     }
 
@@ -215,7 +218,7 @@ struct NavigateView: View {
         OfflineMap(lines: [MapLine(coords: line, color: .systemBlue, width: 7)],
                    pins: mapPins, focus: focus, showsUser: true,
                    onTap: { coord in if placing { place(at: coord) } },
-                   onUserMove: { following = false })
+                   onUserMove: { following = false }, night: recorder.isDark)
             .onChange(of: recorder.snapped.map { "\($0.latitude),\($0.longitude)" }) { follow() }
     }
 
@@ -388,6 +391,12 @@ struct NavigateView: View {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             AudioServicesPlayAlertSound(SystemSoundID(1005))
         }
+        recorder.onSunset = {
+            sunsetBanner = true
+            WatchLink.shared.warn("Sunset: lights on", detail: "White at the front, red at the back.")
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            Task { try? await Task.sleep(for: .seconds(8)); sunsetBanner = false }
+        }
         recorder.start()
         WatchLink.shared.rideStarted()
         UIApplication.shared.isIdleTimerDisabled = true
@@ -469,7 +478,7 @@ struct PassBySightCard: View {
 
 /// The Kit message that slides into the guidance banner. One at a time, most urgent first.
 nonisolated struct BannerMessage: Equatable {
-    enum Kind: Equatable { case failure, blocked, walking, hazard, passing }
+    enum Kind: Equatable { case failure, blocked, walking, hazard, sunset, passing }
     let kind: Kind
     let label: String
     let text: String
@@ -477,11 +486,11 @@ nonisolated struct BannerMessage: Equatable {
     var headline: String? = nil
     /// Replaces the instruction line.
     var subtitle: String? = nil
-    var mood: KitAvatar.Mood { kind == .passing ? .happy : .alarmed }
+    var mood: KitAvatar.Mood { kind == .passing || kind == .sunset ? .happy : .alarmed }
     /// Pass-bys hide on their own after this long (the pixel bar shows time left); warnings stay.
     static let passingSeconds = 8.0
 
-    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, passing: Sight?) -> BannerMessage? {
+    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, sunset: Bool = false, passing: Sight?) -> BannerMessage? {
         if let failure { return .init(kind: .failure, label: "Kit · no way round", text: failure) }
         if let blocked {
             return .init(kind: .blocked, label: "Kit · keeping you off the expressway",
@@ -497,6 +506,7 @@ nonisolated struct BannerMessage: Equatable {
             let note = hazard.note.isEmpty ? "Slow down and go carefully." : hazard.note
             return .init(kind: .hazard, label: "Kit · \(hazard.kind.rawValue) in \(Fmt.km(hazard.distance))", text: note)
         }
+        if sunset { return .init(kind: .sunset, label: "Kit · sunset", text: "Sunset: lights on, white at the front and red at the back.") }
         if let passing {
             return .init(kind: .passing, label: "Kit · coming up",
                          text: [passing.name, passing.note].compactMap { $0 }.joined(separator: ". "))
@@ -515,6 +525,8 @@ nonisolated struct BannerMessage: Equatable {
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: nil)?.text == "Slow down and go carefully.")
         let p = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight)
         assert(p?.kind == .passing && p?.mood == .happy && p?.text == "Red bridge", "pass-by: happy Kit, the place's name")
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, sunset: true, passing: sight)?.kind == .sunset, "sunset beats a pass-by")
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, sunset: true, passing: nil)?.kind == .hazard, "a hazard beats sunset")
     }
 }
 

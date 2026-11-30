@@ -27,6 +27,8 @@ struct RoutePlan: Sendable {
     var bike: BikeType = .regular
     /// Footpath stretches a PAB must push along (LTA: no riding PABs on footpaths).
     var walkSegments: [[Coord]] = []
+    /// Planned to prefer lit ways. False after asking for `lit` means the lit way broke the +30 % cap.
+    var lit = false
 
     var ascent: Double { Geo.climb(elevations).up }
     var descent: Double { Geo.climb(elevations).down }
@@ -68,6 +70,8 @@ enum Routing {
     /// avoided; `closures` adds any not yet saved (a mark made a moment ago).
     /// `bike` limits the road legs to ways it may legally use; a bike with rules beyond a
     /// bicycle's throws `RoutingError.noLegalWay` instead of getting a straight leg.
+    /// `lit` makes unlit road legs dearer (`RoadGraph.darkFactor`); past +30 % the plain plan comes back.
+    /// Park connectors count as lit, so the connector stretches are unchanged.
     static func plan(through waypoints: [Coord],
                      mode: RideMode = .moderate,
                      closures: [NoGoCircle] = [],
@@ -75,7 +79,8 @@ enum Routing {
                      start: Date = .now,
                      scenic: Double = 0,
                      noBikeLines: [NoBikeLine] = NoBike.lines,
-                     bike: BikeType = .regular) async throws -> RoutePlan {
+                     bike: BikeType = .regular,
+                     lit: Bool = false) async throws -> RoutePlan {
         guard waypoints.count >= 2 else { return RoutePlan() }
 
         var plan = RoutePlan()
@@ -90,7 +95,7 @@ enum Routing {
             let (line, off, legs) = await Task.detached { [closed, walk] in
                 var line: [Coord] = [], off: [[Coord]] = [], legs: [[Coord]] = []
                 for (a, b) in zip(waypoints, waypoints.dropFirst()) {
-                    var leg = roads?.route(a, b, profile: .fast, closed: closed, walk: walk, bike: bike) ?? []
+                    var leg = roads?.route(a, b, profile: .fast, closed: closed, walk: walk, bike: bike, lit: lit) ?? []
                     if leg.count < 2 { leg = [a, b]; off.append(leg) }
                     legs.append(leg)
                     if !line.isEmpty { leg.removeFirst() }
@@ -124,13 +129,13 @@ enum Routing {
             let result = await PCNRouting.stitched(
                 waypoints: waypoints, graph: graphs[0], base: base, fallbacks: Array(graphs.dropFirst()), closed: closed, avoid: avoid,
                 gap: { [closed, walk] a, b in
-                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, bike: bike) else { return [a, b] }
+                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, bike: bike, lit: lit) else { return [a, b] }
                     // A short stub can bend at most a few metres: not worth two more searches.
                     guard !roadPretty.isEmpty, (Geo.cumulative(plain.coordinates).last ?? 0) > 200 else { return plain }
                     // Scenic road legs keep the same +30 % cap, falling back to half strength, then plain.
                     let cap = PCNGraph.maxDetourRatio * (Geo.cumulative(plain.coordinates).last ?? 0)
                     for k in [s, s / 2] {
-                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k, bike: bike),
+                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k, bike: bike, lit: lit),
                            (Geo.cumulative(r.coordinates).last ?? 0) <= cap { return r }
                     }
                     return plain
@@ -162,6 +167,12 @@ enum Routing {
         plan.polyline = zip(cl, plan.elevations.isEmpty ? [] : resample(plan.elevations, to: cl.count))
             .map { Coord($0.0, alt: $0.1) }
         if plan.polyline.isEmpty { plan.polyline = poly }
+        if lit {
+            let plain = try await self.plan(through: waypoints, mode: mode, closures: closures, context: context, start: start,
+                                            scenic: scenic, noBikeLines: noBikeLines, bike: bike)
+            if plan.distance > PCNGraph.maxDetourRatio * plain.distance { return plain }
+            plan.lit = true
+        }
         return plan
     }
 

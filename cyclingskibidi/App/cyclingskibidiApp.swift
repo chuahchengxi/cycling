@@ -54,11 +54,14 @@ struct cyclingskibidiApp: App {
         Elevation.selfCheck()
         Closures.selfCheck()
         Hazards.selfCheck()
+        Sun.selfCheck()
         Task { await PCNDataset.selfCheck() }
         Task { await PCNRouting.selfCheck() }
         Task { await RoadNetwork.selfCheck() }
         RoadGraph.selfCheckBikes()
         RoadGraph.selfCheckCrossings()
+        RoadGraph.selfCheckLit()
+        SheetView.selfCheckNight()
         TilePack.selfCheck()
         RideMode.selfCheck()
         Routing.selfCheck()
@@ -66,6 +69,8 @@ struct cyclingskibidiApp: App {
         RideRecorder.selfCheckState()
         RideRecorder.selfCheckNoBike()
         RideRecorder.selfCheckAlarms()
+        RideRecorder.selfCheckSunset()
+        NightTileRenderer.selfCheck()
         RideRecorder.selfCheckFall()
         RideRecorder.speechOff = false
         FlowLayout.selfCheck()

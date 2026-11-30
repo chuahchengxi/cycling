@@ -131,6 +131,9 @@ struct CreditsView: View {
                     creditGroup("Bike rules") {
                         Text("Where each bike may ride follows the Land Transport Authority's active mobility rules: power-assisted bikes may use roads, cycling paths and park connectors, never footpaths (push them there), and stop assisting at 25 km/h. See lta.gov.sg, Active Mobility, Rules and Code of Conduct.")
                     }
+                    creditGroup("Night riding") {
+                        Text("Sunset and sunrise are worked out on your phone with NOAA's solar equations. Lights: Singapore's Road Traffic (Bicycles) Rules require a white front light and a red rear light between 7 pm and 7 am (Ministry of Transport, written parliamentary reply, mot.gov.sg).")
+                    }
                     creditGroup("Elevation") {
                         Text("Terrain Tiles (Mapzen, hosted by AWS Open Data), from SRTM and other public sources.")
                     }

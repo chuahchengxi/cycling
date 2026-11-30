@@ -99,6 +99,8 @@ struct OfflineMap: UIViewRepresentable {
     var onRegionChange: ((MKCoordinateRegion) -> Void)?
     /// The rider panned, zoomed or rotated the map by hand.
     var onUserMove: (() -> Void)?
+    /// After sunset on a ride: dim the tiles as dark mode does.
+    var night = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -115,6 +117,10 @@ struct OfflineMap: UIViewRepresentable {
         map.setRegion(initialRegion ?? TilePack.coverage, animated: false)
         map.isUserInteractionEnabled = interactive
         map.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))))
+        let coordinator = context.coordinator
+        map.registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (map: MKMapView, _) in
+            coordinator.applyDim(map)
+        }
 
         // Native controls, left as iOS draws them (restyling the tracking button made it
         // flip between pill and square). The compass sits under the locate button.
@@ -164,6 +170,7 @@ struct OfflineMap: UIViewRepresentable {
             if showsUser { c.location.requestWhenInUseAuthorization() }
             map.showsUserLocation = showsUser
         }
+        c.applyDim(map)
         c.sync(lines: lines, discs: discs, on: map)
         c.sync(pins: pins, on: map)
         if let focus, focus != c.applied {
@@ -234,6 +241,15 @@ struct OfflineMap: UIViewRepresentable {
             }
         }
 
+        func dim(_ map: MKMapView) -> CGFloat {
+            NightTileRenderer.dim(dark: map.traitCollection.userInterfaceStyle == .dark || parent?.night == true,
+                                  increaseContrast: map.traitCollection.accessibilityContrast == .high)
+        }
+
+        func applyDim(_ map: MKMapView) {
+            (map.renderer(for: OfflineTileOverlay.shared) as? NightTileRenderer)?.dim = dim(map)
+        }
+
         @objc func tapped(_ g: UITapGestureRecognizer) {
             guard let map = g.view as? MKMapView, let onTap = parent?.onTap else { return }
             let pt = g.location(in: map)
@@ -244,7 +260,7 @@ struct OfflineMap: UIViewRepresentable {
         }
 
         func mapView(_ map: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            if let t = overlay as? MKTileOverlay { return MKTileOverlayRenderer(tileOverlay: t) }
+            if let t = overlay as? MKTileOverlay { let r = NightTileRenderer(tileOverlay: t); r.dim = dim(map); return r }
             if let l = overlay as? StyledLine {
                 let r = MKPolylineRenderer(polyline: l)
                 r.strokeColor = l.style.color
@@ -452,5 +468,40 @@ nonisolated final class OfflineTileOverlay: MKTileOverlay, @unchecked Sendable {
     }
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
         result(TilePack.shared.tile(z: path.z, x: path.x, y: path.y), nil)
+    }
+}
+
+/// The light tiles with a translucent ink layer on top, for dark mode and riding after sunset:
+/// cheaper than a second 45 MB dark pack. Only the tiles dim; route lines and pins draw above.
+/// ponytail: a real night palette (tiles.py) would look better; ship it if riders ask.
+final class NightTileRenderer: MKTileOverlayRenderer {
+    /// Read on MapKit's drawing threads; set on main, a stale frame at worst.
+    nonisolated(unsafe) var dim: CGFloat = 0 { didSet { if dim != oldValue { setNeedsDisplay() } } }
+    static let ink: UInt32 = 0x2B2A27
+
+    nonisolated override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
+        super.draw(mapRect, zoomScale: zoomScale, in: context)
+        guard dim > 0 else { return }
+        context.setFillColor(red: 0x2B / 255, green: 0x2A / 255, blue: 0x27 / 255, alpha: dim)
+        context.fill(rect(for: mapRect))
+    }
+
+    /// Increase Contrast dims less so tile labels keep 4.5:1 against their halo.
+    nonisolated static func dim(dark: Bool, increaseContrast: Bool) -> CGFloat { dark ? (increaseContrast ? 0.3 : 0.45) : 0 }
+
+    static func selfCheck() {
+        func blend(_ c: UInt32, _ a: Double) -> UInt32 {
+            [16, 8, 0].reduce(0) { acc, sh in
+                let v = Double((c >> UInt32(sh)) & 0xFF) * (1 - a) + Double((ink >> UInt32(sh)) & 0xFF) * a
+                return acc | UInt32(v.rounded()) << UInt32(sh)
+            }
+        }
+        // tiles.py: labels are at most #505050 (stations) on a white halo.
+        let label: UInt32 = 0x505050, halo: UInt32 = 0xFFFFFF
+        let high = KitColor.contrast(blend(label, Double(dim(dark: true, increaseContrast: true))), blend(halo, Double(dim(dark: true, increaseContrast: true))))
+        let normal = KitColor.contrast(blend(label, Double(dim(dark: true, increaseContrast: false))), blend(halo, Double(dim(dark: true, increaseContrast: false))))
+        assert(high >= 4.5, "Increase Contrast night labels must keep 4.5:1: \(high)")
+        assert(normal >= 3, "night labels must keep 3:1 (bold 12 pt+): \(normal)")
+        assert(dim(dark: false, increaseContrast: true) == 0, "no dimming by day")
     }
 }

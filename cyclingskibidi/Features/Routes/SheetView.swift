@@ -21,6 +21,12 @@ struct SheetView: View {
     /// "Re-planned for your folding bike", or why there's no legal way for it.
     var bikeNote: String? = nil
     var restLevel: RiderLevel = .regular
+    /// Kit's after-dark line (`nightLine`); nil by day. Grows the collapsed brief to `nightDetent`.
+    var night: String? = nil
+    /// What the lit re-plan did. Shown in place of the Lit route button once it ran.
+    var litNote: String? = nil
+    /// Re-plan preferring lit ways; nil hides the button.
+    var onLitRoute: (() -> Void)? = nil
     @Binding var currentDetent: PresentationDetent
     var onStart: () -> Void
     var onReplan: () -> Void = {}
@@ -38,18 +44,22 @@ struct SheetView: View {
 
     /// Just the summary line and Start: no empty space above the button.
     static let collapsedDetent = PresentationDetent.height(160)
-    private var collapsed: Bool { currentDetent == Self.collapsedDetent }
+    /// Collapsed with Kit's night bubble between the summary and Start.
+    static let nightDetent = PresentationDetent.height(320)
+    private var collapsed: Bool { currentDetent != .large }
 
     var body: some View {
         VStack(spacing: 0) {
             if collapsed {
                 summary.padding(.top, 24)
+                nightBubble.padding(.horizontal, 20).padding(.top, 16)
                 startButton.padding(.horizontal, 20).padding(.top, 16)
                 Spacer(minLength: 0)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         summary
+                        nightBubble
                         if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
                         if let bikeNote { KitBubble(label: "Kit", text: bikeNote) }
                         returnBikeLine
@@ -106,6 +116,37 @@ struct SheetView: View {
         .minimumScaleFactor(0.75)   // shrink to fit rather than wrap ("Leisure"/"Moderate")
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, collapsed ? 20 : 0)
+    }
+
+    @ViewBuilder
+    private var nightBubble: some View {
+        if let night {
+            KitBubble(label: "Kit · after dark", text: litNote.map { "\(night) \($0)" } ?? night) {
+                if let onLitRoute, litNote == nil {
+                    Button("Lit route", systemImage: "lightbulb.fill", action: onLitRoute)
+                        .buttonStyle(.bordered).tint(KitColor.ink).disabled(replanning)
+                }
+            }
+        }
+    }
+
+    /// Kit's line for a ride starting at `start` and lasting `seconds`: dark already, ending after
+    /// sunset, or nil. Sun times are absolute, so the phone's own time zone never matters.
+    nonisolated static func nightLine(start: Date, seconds: Double, at c: Coord) -> String? {
+        guard let sunset = Sun.sunset(on: start, at: c), let sunrise = Sun.sunrise(on: start, at: c) else { return nil }
+        if start >= sunset || start < sunrise { return "It's dark: lights on, white at the front and red at the back." }
+        let after = start.addingTimeInterval(seconds).timeIntervalSince(sunset) / 60
+        guard after > 0 else { return nil }
+        return "This ride ends about \(max(5, Int((after / 5).rounded()) * 5)) min after sunset. Lights on."
+    }
+
+    static func selfCheckNight() {
+        let sg = Coord(lat: 1.3521, lon: 103.8198)
+        func at(_ h: Int, _ m: Int) -> Date { Closures.sg.date(bySettingHour: h, minute: m, second: 0, of: Closures.day("2026-11-30")!)! }
+        assert(nightLine(start: at(12, 0), seconds: 3600, at: sg) == nil, "a midday hour is daylight")
+        assert(nightLine(start: at(18, 30), seconds: 3600, at: sg)?.contains("min after sunset") == true, "18:30 for an hour ends after sunset")
+        assert(nightLine(start: at(20, 0), seconds: 600, at: sg)?.hasPrefix("It's dark") == true, "after dark: no sunset maths")
+        assert(nightLine(start: at(5, 0), seconds: 600, at: sg)?.hasPrefix("It's dark") == true, "before sunrise is dark too")
     }
 
     /// When the ride ends at a bike place, say so: the rider knows where to
