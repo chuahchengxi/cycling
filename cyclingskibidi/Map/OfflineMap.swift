@@ -99,7 +99,7 @@ struct OfflineMap: UIViewRepresentable {
     var onRegionChange: ((MKCoordinateRegion) -> Void)?
     /// The rider panned, zoomed or rotated the map by hand.
     var onUserMove: (() -> Void)?
-    /// After sunset on a ride: dim the tiles as dark mode does.
+    /// After sunset on a ride: the dark tiles, as in dark mode.
     var night = false
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -108,7 +108,8 @@ struct OfflineMap: UIViewRepresentable {
         let map = MKMapView()
         map.delegate = context.coordinator
         // The whole base map is the bundled tile pack: nothing is fetched, so it draws with no signal.
-        map.addOverlay(OfflineTileOverlay.shared, level: .aboveLabels)
+        context.coordinator.parent = self
+        context.coordinator.applyTheme(map)
         map.pointOfInterestFilter = .excludingAll
         map.showsCompass = false   // our own compass, placed under the locate button so they never overlap
         map.isRotateEnabled = true
@@ -119,7 +120,7 @@ struct OfflineMap: UIViewRepresentable {
         map.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))))
         let coordinator = context.coordinator
         map.registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (map: MKMapView, _) in
-            coordinator.applyDim(map)
+            coordinator.applyTheme(map)
         }
 
         // Native controls, left as iOS draws them (restyling the tracking button made it
@@ -170,7 +171,7 @@ struct OfflineMap: UIViewRepresentable {
             if showsUser { c.location.requestWhenInUseAuthorization() }
             map.showsUserLocation = showsUser
         }
-        c.applyDim(map)
+        c.applyTheme(map)
         c.sync(lines: lines, discs: discs, on: map)
         c.sync(pins: pins, on: map)
         if let focus, focus != c.applied {
@@ -241,13 +242,13 @@ struct OfflineMap: UIViewRepresentable {
             }
         }
 
-        func dim(_ map: MKMapView) -> CGFloat {
-            NightTileRenderer.dim(dark: map.traitCollection.userInterfaceStyle == .dark || parent?.night == true,
-                                  increaseContrast: map.traitCollection.accessibilityContrast == .high)
-        }
-
-        func applyDim(_ map: MKMapView) {
-            (map.renderer(for: OfflineTileOverlay.shared) as? NightTileRenderer)?.dim = dim(map)
+        /// Light or dark tiles: dark mode, or a ride after sunset. Swapped under the lines and pins.
+        func applyTheme(_ map: MKMapView) {
+            let want = map.traitCollection.userInterfaceStyle == .dark || parent?.night == true ? OfflineTileOverlay.dark : OfflineTileOverlay.light
+            let have = map.overlays.compactMap { $0 as? OfflineTileOverlay }
+            guard have != [want] else { return }
+            map.removeOverlays(have)
+            map.insertOverlay(want, at: 0, level: .aboveLabels)
         }
 
         @objc func tapped(_ g: UITapGestureRecognizer) {
@@ -260,7 +261,7 @@ struct OfflineMap: UIViewRepresentable {
         }
 
         func mapView(_ map: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            if let t = overlay as? MKTileOverlay { let r = NightTileRenderer(tileOverlay: t); r.dim = dim(map); return r }
+            if let t = overlay as? MKTileOverlay { return MKTileOverlayRenderer(tileOverlay: t) }
             if let l = overlay as? StyledLine {
                 let r = MKPolylineRenderer(polyline: l)
                 r.strokeColor = l.style.color
@@ -359,6 +360,8 @@ private final class StyledDisc: MKCircle { var color: UIColor = .systemRed }
 /// The bundled raster tiles: `tiles.pack` is a small index plus the PNGs back
 /// to back (format in scripts/map/tiles.py). Deeper zooms crop and scale the
 /// deepest bundled tile, so the map never runs out of detail-less blanks.
+/// Tiles are palette PNGs in the light style; a dark tile is the same PNG with
+/// each palette colour swapped for its pair from the pack's night table.
 nonisolated final class TilePack: @unchecked Sendable {
     static let shared = TilePack()
     /// Must match scripts/map/tiles.py.
@@ -368,15 +371,20 @@ nonisolated final class TilePack: @unchecked Sendable {
 
     private let data: Data
     private var index: [UInt64: (offset: Int, length: Int)] = [:]
+    /// Light RGB -> dark RGB, one pair per palette colour.
+    private var night: [UInt32: UInt32] = [:]
     private let scaled = NSCache<NSNumber, NSData>()
 
     init(url: URL? = Bundle.main.url(forResource: "tiles", withExtension: "pack")) {
         data = url.flatMap { try? Data(contentsOf: $0, options: .alwaysMapped) } ?? Data()
-        guard data.count >= 8, data.prefix(4) == Data("TPK1".utf8) else { return }
+        guard data.count >= 12, data.prefix(4) == Data("TPK2".utf8) else { return }
         data.withUnsafeBytes { raw in
             let count = Int(raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian)
+            let pairs = Int(raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian)
+            func rgb(_ at: Int) -> UInt32 { UInt32(raw[at]) << 16 | UInt32(raw[at + 1]) << 8 | UInt32(raw[at + 2]) }
+            for i in 0..<pairs { night[rgb(12 + i * 6)] = rgb(12 + i * 6 + 3) }
             for i in 0..<count {
-                let o = 8 + i * 20
+                let o = 12 + pairs * 6 + i * 20
                 func u32(_ at: Int) -> Int { Int(raw.loadUnaligned(fromByteOffset: o + at, as: UInt32.self).littleEndian) }
                 index[Self.key(Int(raw[o]), u32(4), u32(8))] = (u32(12), u32(16))
             }
@@ -389,17 +397,47 @@ nonisolated final class TilePack: @unchecked Sendable {
     private static func key(_ z: Int, _ x: Int, _ y: Int) -> UInt64 { UInt64(z) << 56 | UInt64(x) << 28 | UInt64(y) }
 
     /// PNG bytes for a tile; the sea tile outside coverage; nil above the shallowest zoom.
-    func tile(z: Int, x: Int, y: Int) -> Data? {
-        if z > Self.maxZ { return deeper(z: z, x: x, y: y) }
-        if let e = index[Self.key(z, x, y)] { return data.subdata(in: e.offset..<e.offset + e.length) }
-        return index[Self.key(0, 0, 0)].map { data.subdata(in: $0.offset..<$0.offset + $0.length) }   // sea
+    func tile(z: Int, x: Int, y: Int, dark: Bool = false) -> Data? {
+        if z > Self.maxZ { return deeper(z: z, x: x, y: y, dark: dark) }
+        guard let e = index[Self.key(z, x, y)] ?? index[Self.key(0, 0, 0)] else { return nil }   // else the sea
+        let png = data.subdata(in: e.offset..<e.offset + e.length)
+        return dark ? darkened(png) : png
     }
 
-    private func deeper(z: Int, x: Int, y: Int) -> Data? {
-        let k = NSNumber(value: Self.key(z, x, y))
+    /// The same PNG with its PLTE colours swapped for their night pairs (and the chunk's CRC redone).
+    private func darkened(_ png: Data) -> Data {
+        var out = png
+        var at = 8   // after the signature: length, type, data, crc per chunk
+        while at + 12 <= out.count {
+            let len = out[at..<at + 4].reduce(0) { $0 << 8 | Int($1) }
+            guard at + 12 + len <= out.count else { break }
+            if out[at + 4..<at + 8].elementsEqual("PLTE".utf8) {
+                for p in stride(from: at + 8, to: at + 8 + len - 2, by: 3) {
+                    let c = UInt32(out[p]) << 16 | UInt32(out[p + 1]) << 8 | UInt32(out[p + 2])
+                    guard let d = night[c] else { continue }
+                    out[p] = UInt8(d >> 16 & 0xFF); out[p + 1] = UInt8(d >> 8 & 0xFF); out[p + 2] = UInt8(d & 0xFF)
+                }
+                let crc = Self.crc32(out[at + 4..<at + 8 + len])
+                for i in 0..<4 { out[at + 8 + len + i] = UInt8(crc >> (24 - 8 * i) & 0xFF) }
+                break
+            }
+            at += 12 + len
+        }
+        return out
+    }
+
+    private static let crcTable: [UInt32] = (0..<256).map { n in
+        (0..<8).reduce(UInt32(n)) { c, _ in c & 1 == 1 ? 0xEDB88320 ^ (c >> 1) : c >> 1 }
+    }
+    static func crc32(_ bytes: Data) -> UInt32 {
+        ~bytes.reduce(~UInt32(0)) { crcTable[Int(($0 ^ UInt32($1)) & 0xFF)] ^ ($0 >> 8) }
+    }
+
+    private func deeper(z: Int, x: Int, y: Int, dark: Bool) -> Data? {
+        let k = NSNumber(value: Self.key(z, x, y) | (dark ? 1 << 63 : 0))
         if let hit = scaled.object(forKey: k) { return hit as Data }
         let d = z - Self.maxZ, n = 1 << d
-        guard let parent = tile(z: Self.maxZ, x: x >> d, y: y >> d), let img = UIImage(data: parent) else { return nil }
+        guard let parent = tile(z: Self.maxZ, x: x >> d, y: y >> d, dark: dark), let img = UIImage(data: parent) else { return nil }
         let side = img.size.width / CGFloat(n)
         let crop = CGRect(x: CGFloat(x & (n - 1)) * side, y: CGFloat(y & (n - 1)) * side, width: side, height: side)
         let out = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: {
@@ -455,53 +493,36 @@ nonisolated final class TilePack: @unchecked Sendable {
         assert(p.tile(z: 14, x: x, y: y).flatMap(UIImage.init(data:)) != nil, "tile bytes aren't a PNG")
         assert(p.tile(z: 18, x: x << 4, y: y << 4).flatMap(UIImage.init(data:))?.size.width == 256, "overzoom tile wrong")
         assert(p.tile(z: 14, x: 0, y: 0) != nil, "outside coverage must fall back to the sea tile")
+        // Night: the sea turns dark, a busy tile still decodes, and the CRC matches a known value.
+        assert(crc32(Data("IEND".utf8)) == 0xAE426082, "crc32 wrong")
+        assert(!p.night.isEmpty, "tiles.pack has no night table")
+        func brightness(_ png: Data?) -> CGFloat {
+            guard let png, let img = UIImage(data: png)?.cgImage, let px = img.cropping(to: CGRect(x: 128, y: 128, width: 1, height: 1)) else { return -1 }
+            let ctx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(px, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let d = ctx.data!.assumingMemoryBound(to: UInt8.self)
+            return (CGFloat(d[0]) + CGFloat(d[1]) + CGFloat(d[2])) / 765
+        }
+        assert(brightness(p.tile(z: 14, x: 0, y: 0)) > 0.6 && brightness(p.tile(z: 14, x: 0, y: 0, dark: true)) < 0.25, "night sea isn't dark")
+        assert(p.tile(z: 14, x: x, y: y, dark: true).flatMap(UIImage.init(data:)) != nil, "dark tile isn't a PNG")
+        assert(p.tile(z: 18, x: x << 4, y: y << 4, dark: true).flatMap(UIImage.init(data:)) != nil, "dark overzoom tile broken")
     }
 }
 
 nonisolated final class OfflineTileOverlay: MKTileOverlay, @unchecked Sendable {
-    static let shared = OfflineTileOverlay()
-    private init() {
+    static let light = OfflineTileOverlay(dark: false)
+    /// Dark mode and riding after sunset (the ride's `night`).
+    static let dark = OfflineTileOverlay(dark: true)
+    let dark: Bool
+    private init(dark: Bool) {
+        self.dark = dark
         super.init(urlTemplate: nil)
         canReplaceMapContent = true
         minimumZ = TilePack.minZ
         maximumZ = 20
     }
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
-        result(TilePack.shared.tile(z: path.z, x: path.x, y: path.y), nil)
-    }
-}
-
-/// The light tiles with a translucent ink layer on top, for dark mode and riding after sunset:
-/// cheaper than a second 45 MB dark pack. Only the tiles dim; route lines and pins draw above.
-/// ponytail: a real night palette (tiles.py) would look better; ship it if riders ask.
-final class NightTileRenderer: MKTileOverlayRenderer {
-    /// Read on MapKit's drawing threads; set on main, a stale frame at worst.
-    nonisolated(unsafe) var dim: CGFloat = 0 { didSet { if dim != oldValue { setNeedsDisplay() } } }
-    static let ink: UInt32 = 0x2B2A27
-
-    nonisolated override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
-        super.draw(mapRect, zoomScale: zoomScale, in: context)
-        guard dim > 0 else { return }
-        context.setFillColor(red: 0x2B / 255, green: 0x2A / 255, blue: 0x27 / 255, alpha: dim)
-        context.fill(rect(for: mapRect))
-    }
-
-    /// Increase Contrast dims less so tile labels keep 4.5:1 against their halo.
-    nonisolated static func dim(dark: Bool, increaseContrast: Bool) -> CGFloat { dark ? (increaseContrast ? 0.3 : 0.45) : 0 }
-
-    static func selfCheck() {
-        func blend(_ c: UInt32, _ a: Double) -> UInt32 {
-            [16, 8, 0].reduce(0) { acc, sh in
-                let v = Double((c >> UInt32(sh)) & 0xFF) * (1 - a) + Double((ink >> UInt32(sh)) & 0xFF) * a
-                return acc | UInt32(v.rounded()) << UInt32(sh)
-            }
-        }
-        // tiles.py: labels are at most #505050 (stations) on a white halo.
-        let label: UInt32 = 0x505050, halo: UInt32 = 0xFFFFFF
-        let high = KitColor.contrast(blend(label, Double(dim(dark: true, increaseContrast: true))), blend(halo, Double(dim(dark: true, increaseContrast: true))))
-        let normal = KitColor.contrast(blend(label, Double(dim(dark: true, increaseContrast: false))), blend(halo, Double(dim(dark: true, increaseContrast: false))))
-        assert(high >= 4.5, "Increase Contrast night labels must keep 4.5:1: \(high)")
-        assert(normal >= 3, "night labels must keep 3:1 (bold 12 pt+): \(normal)")
-        assert(dim(dark: false, increaseContrast: true) == 0, "no dimming by day")
+        result(TilePack.shared.tile(z: path.z, x: path.x, y: path.y, dark: dark), nil)
     }
 }

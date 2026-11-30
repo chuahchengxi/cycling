@@ -2,9 +2,11 @@
 from the same OpenStreetMap extract as the road graph. Build time only.
 
     python -I scripts/map/tiles.py layers.pickle [zooms, e.g. 11-16]   (needs: shapely, pillow, numpy)
+    python -I scripts/map/tiles.py layers.pickle --preview out.png      before | light | dark sheet, no pack written
 
 Output cyclingskibidi/tiles.pack, little-endian (must match TilePack in OfflineMap.swift):
-    "TPK1", count:u32, count x (z:u8, pad:3, x:u32, y:u32, offset:u32, length:u32), PNG bytes...
+    "TPK2", count:u32, n:u32, n x (light rgb, dark rgb), count x (z:u8, pad:3, x:u32, y:u32, offset:u32, length:u32), PNG bytes...
+Tiles are palette PNGs in the light style; the app swaps each PLTE colour for its dark pair after dark.
 Entry (0,0,0) is the plain sea tile, served for anything outside coverage.
 """
 import io, json, math, os, pickle, struct, sys   # pickle: our own extract.py output, never downloaded
@@ -18,40 +20,69 @@ ROOT = os.path.join(os.path.dirname(__file__), "../..")
 OUT = os.path.join(ROOT, "cyclingskibidi/tiles.pack")
 LON0, LON1, LAT0, LAT1 = 103.60, 104.10, 1.20, 1.48     # TilePack.coverage
 ZOOMS = range(11, 17)
-if len(sys.argv) > 2:
+PREVIEW = sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == "--preview" else None
+if len(sys.argv) > 2 and not PREVIEW:
     a, b = sys.argv[2].split("-"); ZOOMS = range(int(a), int(b) + 1)
 SS, BLOCK, MARGIN = 2, 8, 64        # supersample, tiles per block side, px of overdraw for labels/lines
 
-SEA, LAND = (170, 211, 223), (242, 239, 233)
-AREA = {"park": (200, 240, 190), "wood": (173, 209, 158), "pitch": (170, 224, 203), "cemetery": (170, 203, 175),
-        "sand": (245, 233, 198), "airport": (233, 231, 226), "water": SEA, "building": (217, 208, 201)}
+# Kit's palette (KitColor): warm paper land, sage parks, gold arterials, terracotta cycleways.
+# DARK draws the same map for dark mode and riding after sunset. Only LIGHT tiles are stored;
+# the pack carries a light->dark colour table and the app swaps each tile's PNG palette.
+LIGHT = dict(
+    sea=(168, 202, 214), land=(244, 241, 234), park=(218, 228, 203), wood=(199, 215, 184), pitch=(208, 226, 204),
+    cemetery=(212, 222, 202), sand=(239, 230, 205), airport=(236, 232, 224), building=(230, 224, 213),
+    building_edge=(216, 208, 195),
+    motorway=((233, 206, 148), (197, 170, 110)), trunk=((243, 220, 170), (205, 180, 128)),
+    primary=((250, 234, 200), (212, 192, 150)), secondary=((255, 255, 255), (214, 204, 184)),
+    tertiary=((255, 255, 255), (220, 211, 195)), minor=((255, 255, 255), (226, 219, 206)),
+    service=((255, 255, 255), (230, 224, 213)), path=((196, 176, 156), None), cycleway=((183, 110, 82), None),
+    pcn=(140, 188, 118), rail=(160, 154, 146), runway=(220, 214, 204), taxiway=(226, 221, 212),
+    label=(58, 56, 52), label_park=(76, 104, 64), label_station=(90, 86, 80))
+DARK = dict(
+    sea=(24, 30, 44), land=(38, 36, 46), park=(42, 52, 46), wood=(40, 54, 44), pitch=(44, 56, 50),
+    cemetery=(44, 52, 48), sand=(54, 50, 46), airport=(46, 44, 54), building=(52, 49, 60),
+    building_edge=(62, 59, 70),
+    motorway=((122, 102, 64), (78, 66, 44)), trunk=((104, 90, 64), (70, 60, 46)),
+    primary=((90, 83, 74), (62, 57, 52)), secondary=((80, 77, 88), (58, 55, 66)),
+    tertiary=((74, 71, 82), (56, 53, 64)), minor=((66, 63, 74), (52, 50, 60)),
+    service=((60, 57, 68), (50, 48, 58)), path=((110, 98, 90), None), cycleway=((200, 120, 92), None),
+    pcn=(76, 112, 70), rail=(96, 92, 104), runway=(58, 56, 66), taxiway=(54, 52, 62),
+    label=(230, 224, 210), label_park=(160, 190, 150), label_station=(200, 194, 182))
 AREA_MINZ = {"park": 11, "wood": 11, "water": 11, "airport": 11, "pitch": 14, "cemetery": 13, "sand": 13, "building": 15}
-# highway -> (fill, casing, {zoom: width px})
-ROAD = {
-    "motorway": ((232, 146, 162), (200, 100, 120), {11: 2, 12: 2.5, 13: 3.5, 14: 5, 15: 7, 16: 10}),
-    "trunk":    ((249, 178, 156), (200, 130, 110), {11: 1.5, 12: 2, 13: 3, 14: 4.5, 15: 6.5, 16: 9}),
-    "primary":  ((252, 214, 164), (190, 150, 100), {11: 1, 12: 1.6, 13: 2.5, 14: 4, 15: 6, 16: 8.5}),
-    "secondary": ((247, 250, 191), (170, 170, 120), {12: 1, 13: 2, 14: 3.5, 15: 5.5, 16: 8}),
-    "tertiary": ((255, 255, 255), (180, 180, 180), {13: 1.5, 14: 3, 15: 4.5, 16: 7}),
-    "minor":    ((255, 255, 255), (190, 190, 190), {14: 1.5, 15: 3, 16: 5}),
-    "service":  ((255, 255, 255), (200, 200, 200), {15: 1.5, 16: 3}),
-    "path":     ((235, 140, 120), None, {15: 1, 16: 1.5}),
-    "cycleway": ((60, 110, 230), None, {14: 1, 15: 1.5, 16: 2}),
+ROAD = {   # highway group -> {zoom: width px}, drawn bottom to top
+    "cycleway": {14: 1, 15: 1.5, 16: 2},
+    "path": {15: 1, 16: 1.5},
+    "service": {15: 1.5, 16: 3},
+    "minor": {14: 1.5, 15: 3, 16: 5},
+    "tertiary": {13: 1.5, 14: 3, 15: 4.5, 16: 7},
+    "secondary": {12: 1, 13: 2, 14: 3.5, 15: 5.5, 16: 8},
+    "primary": {11: 1, 12: 1.6, 13: 2.5, 14: 4, 15: 6, 16: 8.5},
+    "trunk": {11: 1.5, 12: 2, 13: 3, 14: 4.5, 15: 6.5, 16: 9},
+    "motorway": {11: 2, 12: 2.5, 13: 3.5, 14: 5, 15: 7, 16: 10},
 }
 GROUP = {"motorway": "motorway", "motorway_link": "motorway", "trunk": "trunk", "trunk_link": "trunk",
          "primary": "primary", "primary_link": "primary", "secondary": "secondary", "secondary_link": "secondary",
          "tertiary": "tertiary", "tertiary_link": "tertiary", "residential": "minor", "unclassified": "minor",
          "living_street": "minor", "service": "service", "footway": "path", "path": "path", "pedestrian": "path",
          "track": "path", "bridleway": "path", "steps": "path", "cycleway": "cycleway"}
-PCN = ((46, 158, 79), {12: 1.5, 13: 2, 14: 3, 15: 4, 16: 5})
-LINE = {"river": (SEA, {12: 1.5, 13: 2, 14: 3, 15: 4, 16: 6}), "canal": (SEA, {12: 1.5, 13: 2, 14: 3, 15: 4, 16: 6}),
-        "drain": (SEA, {15: 1.5, 16: 2.5}), "stream": (SEA, {15: 1, 16: 2}),
-        "rail": ((120, 120, 120), {12: 1, 13: 1, 14: 1.5, 15: 2, 16: 2.5}),
-        "runway": ((190, 190, 200), {12: 2, 13: 4, 14: 8, 15: 14, 16: 26}), "taxiway": ((200, 200, 210), {14: 2, 15: 4, 16: 7})}
+PCN = {12: 1.5, 13: 2, 14: 3, 15: 4, 16: 5}
+LINE = {"river": ("sea", {12: 1.5, 13: 2, 14: 3, 15: 4, 16: 6}), "canal": ("sea", {12: 1.5, 13: 2, 14: 3, 15: 4, 16: 6}),
+        "drain": ("sea", {15: 1.5, 16: 2.5}), "stream": ("sea", {15: 1, 16: 2}),
+        "rail": ("rail", {12: 1, 13: 1, 14: 1.5, 15: 2, 16: 2.5}),
+        "runway": ("runway", {12: 2, 13: 4, 14: 8, 15: 14, 16: 26}), "taxiway": ("taxiway", {14: 2, 15: 4, 16: 7})}
 LABEL = {"town": (11, 13, 15, True), "suburb": (13, 16, 13, True), "island": (12, 16, 12, False),
          "quarter": (14, 16, 12, False), "neighbourhood": (15, 16, 11, False), "station": (14, 16, 11, False),
          "park": (15, 16, 11, False)}   # kind -> (minz, maxz, size pt, bold)
-FONT = {False: "/System/Library/Fonts/Supplemental/Arial.ttf", True: "/System/Library/Fonts/Supplemental/Arial Bold.ttf"}
+FONT = ("/System/Library/Fonts/Avenir Next.ttc", {False: 5, True: 2})   # (file, {bold: face index}): Medium, Demi Bold
+
+def contrast(a, b):   # WCAG ratio, as KitColor.contrast
+    def lum(c): return sum(w * ((v / 255) / 12.92 if v / 255 <= 0.04045 else ((v / 255 + 0.055) / 1.055) ** 2.4)
+                           for v, w in zip(c, (0.2126, 0.7152, 0.0722)))
+    x, y = lum(a), lum(b)
+    return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+for T in (LIGHT, DARK):   # labels sit on a land-coloured halo
+    for k in ("label", "label_park", "label_station"):
+        assert contrast(T[k], T["land"]) >= 4.5, f"{k} fails WCAG AA on land"
 
 def px(z, lon, lat):
     n = 256 * 2 ** z
@@ -104,7 +135,7 @@ def polys(rings):
             out.append(p if p.is_valid else p.buffer(0))
     return out
 
-areas = {k: [] for k in AREA}
+areas = {k: [] for k in AREA_MINZ}
 named_parks = []
 for kind, name, rings in L["areas"]:
     for p in polys(rings):
@@ -130,17 +161,17 @@ labels += [("park", n, p.representative_point().x, p.representative_point().y) f
 fonts = {}
 
 def font(size, bold):
-    if (size, bold) not in fonts: fonts[(size, bold)] = ImageFont.truetype(FONT[bold], size * SS)
+    if (size, bold) not in fonts: fonts[(size, bold)] = ImageFont.truetype(FONT[0], size * SS, index=FONT[1][bold])
     return fonts[(size, bold)]
 
-def render_block(z, bx, by, nx, ny):
-    """Tiles (bx..bx+nx, by..by+ny) at zoom z -> {(x, y): PIL image}."""
+def render_block(z, bx, by, nx, ny, T=LIGHT):
+    """Tiles (bx..bx+nx, by..by+ny) at zoom z, in theme T -> {(x, y): PIL image}."""
     W, H = (nx * 256 + 2 * MARGIN) * SS, (ny * 256 + 2 * MARGIN) * SS
     ox, oy = bx * 256 - MARGIN, by * 256 - MARGIN
     lo0, la1 = lonlat(z, ox, oy); lo1, la0 = lonlat(z, ox + W / SS, oy + H / SS)
     view = box(lo0, la0, lo1, la1)
     deg_px = (lo1 - lo0) / (W / SS)
-    img = Image.new("RGB", (W, H), SEA)
+    img = Image.new("RGB", (W, H), T["sea"])
     d = ImageDraw.Draw(img)
 
     def xy(geom):
@@ -184,16 +215,16 @@ def render_block(z, bx, by, nx, ny):
         tree, geoms = tree_geoms
         return [geoms[i] for i in tree.query(view)]
 
-    fill([land.intersection(view)], LAND)
+    fill([land.intersection(view)], T["land"])
     for kind in ("airport", "sand", "cemetery", "pitch", "park", "wood", "water", "building"):
         if z >= AREA_MINZ[kind] and kind in trees:
-            fill(query(trees[kind]), AREA[kind], (196, 182, 171) if kind == "building" else None)
+            fill(query(trees[kind]), T["sea" if kind == "water" else kind], T["building_edge"] if kind == "building" else None)
     for kind in ("river", "canal", "drain", "stream", "runway", "taxiway", "rail"):
         color, widths = LINE[kind]
-        if z in widths and kind in line_trees: stroke(query(line_trees[kind]), color, widths[z])
-    if z in PCN[1]: stroke(query((pcn_tree, pcn)), PCN[0], PCN[1][z] + 2)   # under the paths: a green band
-    for g in ("cycleway", "path", "service", "minor", "tertiary", "secondary", "primary", "trunk", "motorway"):
-        fillc, casing, widths = ROAD[g]
+        if z in widths and kind in line_trees: stroke(query(line_trees[kind]), T[color], widths[z])
+    if z in PCN: stroke(query((pcn_tree, pcn)), T["pcn"], PCN[z] + 2)   # under the paths: a sage band
+    for g, widths in ROAD.items():
+        fillc, casing = T[g]
         if z in widths and g in road_trees: stroke(query(road_trees[g]), fillc, widths[z], casing if z >= 13 else None)
 
     placed = []
@@ -207,8 +238,8 @@ def render_block(z, bx, by, nx, ny):
         l, t, r, b = d.textbbox((x, y), name, font=f, anchor="mm", stroke_width=2 * SS)
         if any(not (r < pl or l > pr or b < pt or t > pb) for pl, pt, pr, pb in placed): continue
         placed.append((l, t, r, b))
-        color = (40, 90, 50) if kind == "park" else (80, 80, 80) if kind == "station" else (50, 50, 50)
-        d.text((x, y), name, font=f, anchor="mm", fill=color, stroke_width=2 * SS, stroke_fill=(255, 255, 255))
+        color = T["label_park"] if kind == "park" else T["label_station"] if kind == "station" else T["label"]
+        d.text((x, y), name, font=f, anchor="mm", fill=color, stroke_width=2 * SS, stroke_fill=T["land"])
 
     img = img.resize((W // SS, H // SS), Image.LANCZOS)
     out = {}
@@ -219,23 +250,84 @@ def render_block(z, bx, by, nx, ny):
     return out
 
 PALETTE = None   # one palette for every tile, so colours match across tile edges
+def quantize(im): return im.quantize(palette=PALETTE, dither=Image.Dither.NONE)
 def png(im):
     buf = io.BytesIO()
-    im.quantize(palette=PALETTE, dither=Image.Dither.NONE).save(buf, "PNG", optimize=True)
+    quantize(im).save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
-# The palette comes from a dense central block at z15 (roads, parks, water, buildings, labels).
-_x0, _, _y0, _ = tile_range(15)   # (x0, x1, y0, y1)
-_sample = render_block(15, _x0 + 20, _y0 + 12, 4, 4)   # around Orchard and the river
-_strip = Image.new("RGB", (256 * 16, 256))
-for _i, _im in enumerate(_sample.values()): _strip.paste(_im, (_i * 256, 0))
-PALETTE = _strip.quantize(colors=96, method=Image.Quantize.MEDIANCUT)
+def tile_at(z, lon, lat):
+    x, y = px(z, lon, lat)
+    return int(x // 256), int(y // 256)
+
+# The palette comes from dense sample blocks (roads, parks, water, buildings, labels, the PCN).
+# Each is also drawn in DARK; the mean DARK colour under each palette entry is its night colour,
+# so antialiased edges and label halos darken the way a real dark render would.
+SAMPLES = [(15, 103.835, 1.300), (16, 103.925, 1.300), (12, 103.85, 1.33)]   # Orchard, East Coast Park, the island
+_light, _dark = [], []
+for _z, _lo, _la in SAMPLES:
+    _bx, _by = tile_at(_z, _lo, _la)
+    _light += render_block(_z, _bx - 2, _by - 2, 4, 4).values()
+    _dark += render_block(_z, _bx - 2, _by - 2, 4, 4, DARK).values()
+def strip(ims):
+    out = Image.new("RGB", (256 * len(ims), 256))
+    for i, im in enumerate(ims): out.paste(im, (i * 256, 0))
+    return out
+# Every exact style colour gets its own entry, so no two features share one (the PCN band once
+# shared an entry with label edges and glowed at night); median cut fills in the blends.
+_keys = list(dict.fromkeys(c for v in LIGHT.values() for c in (v if isinstance(v[0], tuple) else (v,)) if c))
+_cut = strip(_light).quantize(colors=96, method=Image.Quantize.MEDIANCUT).getpalette()[:96 * 3]
+_cols = list(dict.fromkeys(_keys + [tuple(_cut[i:i + 3]) for i in range(0, len(_cut), 3)]))
+PALETTE = Image.new("P", (1, 1))
+PALETTE.putpalette([v for c in _cols for v in c])
+_idx = np.asarray(quantize(strip(_light))).ravel()
+_rgb = np.asarray(strip(_dark)).reshape(-1, 3).astype(float)
+_pal = np.array(_cols)
+_seen = {i: _rgb[_idx == i].mean(0) for i in np.unique(_idx)}
+NIGHT = []   # (light rgb, dark rgb) per palette entry; an entry no sample pixel chose borrows its nearest seen neighbour's
+for i, c in enumerate(_pal):
+    j = i if i in _seen else min(_seen, key=lambda k: ((_pal[k] - c) ** 2).sum())
+    NIGHT.append((tuple(int(v) for v in c), tuple(int(round(v)) for v in _seen[j])))
+assert len({l for l, _ in NIGHT}) == len(NIGHT), "two palette entries share a colour: the app maps by colour"
+_find = dict(NIGHT)
+assert contrast(_find[min(_find, key=lambda c: sum(c))], DARK["land"]) >= 4.5, "the darkest label colour must turn light at night"
+
+def night(im):   # what the app does to a tile after dark
+    q = quantize(im)
+    q.putpalette([v for c in _pal for v in _find[tuple(int(x) for x in c)]])
+    return q.convert("RGB")
+
+if PREVIEW:   # before | light | dark for a few spots, from the current pack and the new style
+    old = open(OUT, "rb").read()
+    n = struct.unpack_from("<I", old, 4)[0]
+    oidx = {}
+    for i in range(n):
+        z, x, y, o, l = struct.unpack_from("<B3xIIII", old, 8 + 20 * i)
+        oidx[(z, x, y)] = (o, l)
+    rows = []
+    for z, lo, la in [(13, 103.86, 1.29), (15, 103.835, 1.300), (16, 103.925, 1.302), (16, 103.94, 1.335)]:
+        bx, by = tile_at(z, lo, la)
+        new = render_block(z, bx, by, 3, 2)
+        row = Image.new("RGB", (3 * 768 + 40, 512), (255, 255, 255))
+        for (x, y), im in new.items():
+            dx, dy = (x - bx) * 256, (y - by) * 256
+            if (z, x, y) in oidx:
+                o, l = oidx[(z, x, y)]
+                row.paste(Image.open(io.BytesIO(old[o:o + l])).convert("RGB"), (dx, dy))
+            row.paste(quantize(im).convert("RGB"), (768 + 20 + dx, dy))
+            row.paste(night(im), (2 * 768 + 40 + dx, dy))
+        rows.append(row)
+    sheet = Image.new("RGB", (rows[0].width, sum(r.height + 20 for r in rows)), (255, 255, 255))
+    for i, r in enumerate(rows): sheet.paste(r, (0, i * 532))
+    sheet.save(PREVIEW)
+    print("preview ->", PREVIEW)
+    sys.exit()
 
 blobs, entries = {}, []
 def add(z, x, y, data):
     if data not in blobs: blobs[data] = len(blobs)
     entries.append((z, x, y, blobs[data]))
-add(0, 0, 0, png(Image.new("RGB", (256, 256), SEA)))
+add(0, 0, 0, png(Image.new("RGB", (256, 256), LIGHT["sea"])))
 for z in ZOOMS:
     x0, x1, y0, y1 = tile_range(z)
     count = 0
@@ -246,10 +338,12 @@ for z in ZOOMS:
     print(f"z{z}: {count} tiles, {len(blobs)} distinct so far", flush=True)
 
 data = list(blobs)
-offsets, pos = [], 8 + 20 * len(entries)
+head = 12 + 6 * len(NIGHT)
+offsets, pos = [], head + 20 * len(entries)
 for b in data: offsets.append(pos); pos += len(b)
 with open(OUT, "wb") as f:
-    f.write(b"TPK1" + struct.pack("<I", len(entries)))
+    f.write(b"TPK2" + struct.pack("<II", len(entries), len(NIGHT)))
+    for l, d in NIGHT: f.write(bytes(l + d))
     for z, x, y, k in entries: f.write(struct.pack("<B3xIIII", z, x, y, offsets[k], len(data[k])))
     for b in data: f.write(b)
 print(f"{len(entries)} tiles, {len(data)} distinct, {os.path.getsize(OUT)} bytes -> {OUT}")
