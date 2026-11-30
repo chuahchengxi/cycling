@@ -33,6 +33,8 @@ struct ContentView: View {
     @Environment(\.modelContext) private var context
     @State private var trip = Trip()
     @State private var path = NavigationPath()
+    enum AppTab { case ride, routes }
+    @State private var tab = AppTab.ride
     @Query private var obstacles: [Obstacle]
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @State private var askInterests = false
@@ -47,9 +49,16 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            RouteListView()
+        // Ride (quick, from where you are) first; saved routes second.
+        TabView(selection: $tab) {
+            Tab("Ride", systemImage: "bicycle", value: AppTab.ride) {
+                NavigationStack { QuickRideView() }
+            }
+            Tab("Routes", systemImage: "map", value: AppTab.routes) {
+                NavigationStack(path: $path) { RouteListView() }
+            }
         }
+        .tint(KitColor.accentStrong)
         // The welcome, then (first run only) the interests sheet.
         .fullScreenCover(isPresented: Binding(get: { showWelcome }, set: { _ in }),
                          onDismiss: { if firstRun { askInterests = true; firstRun = false } }) { OnboardingView() }
@@ -81,6 +90,7 @@ struct ContentView: View {
             case "sight": SightSheet(sight: Discovery.places.first { Discovery.facts[$0.osmID ?? ""]?.note?.stalls?.isEmpty == false } ?? Discovery.places[0])
             case "sight-plain": SightSheet(sight: Discovery.places.first { $0.name == "Neighbourhood Park" } ?? Discovery.places[0])
             case "builder", "builder-route": RouteBuilderView(mode: .leisure)
+            case "builder-quick": RouteBuilderView(mode: .moderate, onQuick: { _ in })
             case "interests": InterestsSheet()
             case "mark": ObstacleReportView(coordinate: nil)
             case "stats": NavigationStack { StatsView() }
@@ -98,7 +108,7 @@ struct ContentView: View {
     private func openDemoScreen() async {
         guard let screen = Demo.screen, let route = await Demo.seed(context) else { return }
         switch screen {
-        case "detail", "detail-full", "detail-tap", "detail-ends":   path.append(route)
+        case "detail", "detail-full", "detail-tap", "detail-ends":   tab = .routes; path.append(route)
         case "navigate": trip.begin(route)
         case "navigate-kit":   // a pass-by in the banner (v3 · 04)
             trip.begin(route)

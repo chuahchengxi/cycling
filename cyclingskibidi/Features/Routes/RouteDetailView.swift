@@ -75,7 +75,7 @@ struct RouteDetailView: View {
                    pins: mapPins, focus: focus, showsUser: true, onFeatureTap: { tapped = $0 })
         .ignoresSafeArea()
         // The map fills the screen; Back and the title float on their own glass (no bar blur).
-        .toolbarVisibility(.hidden, for: .navigationBar)
+        .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
         .overlay(alignment: .top) {
             VStack(spacing: 10) {
                 MapTopBar(title: route.name, onBack: { backPending = true; sheetShown = false },

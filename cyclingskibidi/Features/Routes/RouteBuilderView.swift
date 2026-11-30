@@ -76,26 +76,29 @@ struct RouteBuilderView: View {
             // The map runs under the bar; the title and buttons float over it.
             .toolbarBackground(.hidden, for: .navigationBar)
             .noTopEdgeBlur()   // the map fills the screen, no blur under the bar
-            .navigationTitle("New route")
+            .navigationTitle(onQuick == nil ? "New route" : "Draw a route")
             .navigationBarTitleDisplayMode(.inline)
+            // One way out, one way on: Done (ride it, Save is on the brief) from Ride; Save from Routes.
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button { dismiss() } label: { Label("Cancel", systemImage: "xmark") }
                 }
-                if let onQuick {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Quick route") {
+                ToolbarItem(placement: .confirmationAction) {
+                    if let onQuick {
+                        Button("Done") {
                             let route = makeRoute(name: "Quick route · \(Date.now.formatted(date: .abbreviated, time: .shortened))")
                             route.isQuick = true
                             context.insert(route)
                             try? context.save()
                             onQuick(route)
                         }
+                        .buttonStyle(.borderedProminent)
                         .disabled(!canSave)
+                    } else {
+                        Button("Save") { naming = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!canSave)
                     }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { naming = true }.disabled(!canSave)
                 }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search for a place")

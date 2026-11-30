@@ -61,7 +61,7 @@ struct RouteListView: View {
     @State private var difficulty: DifficultyFilter = .any
 
     @State private var creating = false
-    /// A quick route to open once the sheet it came from (the builder, Statistics) has closed.
+    /// A quick route to open once Statistics has closed.
     @State private var pendingOpen: Route?
     @State private var opened: Route?
     @Environment(Trip.self) private var trip
@@ -110,9 +110,7 @@ struct RouteListView: View {
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .searchable(text: $search, placement: .toolbar, prompt: "Search...")
         .toolbar { toolbarItems }
-        .sheet(isPresented: $creating, onDismiss: openPending) {
-            CreateRouteFlow { pendingOpen = $0; creating = false }
-        }
+        .sheet(isPresented: $creating) { CreateRouteFlow() }
         #if DEBUG
         .onAppear { if Demo.screen == "build" { creating = true } }
         #endif
