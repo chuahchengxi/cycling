@@ -4,6 +4,8 @@
 
 **Goal:** The rider says what they ride: a regular bike, road bike, folding bike, power-assisted bicycle (PAB), e-scooter (PMD), tricycle or adaptive bike, or kids' bike. Time estimates and the ways a route may use follow from that. A PAB never gets a footpath, an e-scooter never gets a footpath or a road, and a tricycle never gets steps or narrow barriers.
 
+> **Changed while building (2026-11-30):** e-scooters (PMDs) were dropped: OpenStreetMap can't tell Singapore's footpaths from shared paths, so almost no e-scooter trip had a legal way. PABs prefer roads, and push along footpaths (LTA: dismount and push) as walk-your-bike stretches the brief lists and the ride warns about. The PMD lines below are history.
+
 **Do this one first.** The bundled hazards plan (`09`) and the night riding plan (`10`) both read the bike type.
 
 **Architecture:**

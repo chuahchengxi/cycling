@@ -89,7 +89,7 @@ nonisolated struct EdgeFlags: OptionSet, Sendable {
 
 /// "What do you ride?" Sets the legal ways a route may use (LTA rules) and the pace.
 nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
-    case regular, road, folding, pab, pmd, tricycle, kids
+    case regular, road, folding, pab, tricycle, kids
 
     var label: String {
         switch self {
@@ -97,7 +97,6 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
         case .road: "Road bike"
         case .folding: "Folding bike"
         case .pab: "Power-assisted bike"
-        case .pmd: "E-scooter"
         case .tricycle: "Tricycle or adaptive bike"
         case .kids: "Kids' bike"
         }
@@ -110,7 +109,6 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
         case .road: "road bike"
         case .folding: "folding bike"
         case .pab: "power-assisted bike"
-        case .pmd: "e-scooter"
         case .tricycle: "tricycle"
         case .kids: "kids' bike"
         }
@@ -118,7 +116,7 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
 
     var kitIcon: String {
         switch self {
-        case .pab, .pmd, .road: "kit-icon-bolt"
+        case .pab, .road: "kit-icon-bolt"
         case .kids: "kit-icon-kids"
         default: "kit-icon-bike"
         }
@@ -128,7 +126,7 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
     /// ponytail: hand-set; tune from real rides per bike type.
     var speedFactor: Double {
         switch self {
-        case .regular, .pmd: 1.0
+        case .regular: 1.0
         case .road: 1.15
         case .folding: 0.9
         case .pab: 1.1
@@ -137,8 +135,8 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    /// The legal top speed (PAB and PMD: 25 km/h).
-    var maxKmh: Double { self == .pab || self == .pmd ? 25 : .infinity }
+    /// The legal top speed (PAB: the motor cuts out at 25 km/h).
+    var maxKmh: Double { self == .pab ? 25 : .infinity }
 
     /// May go on trains and buses folded.
     var foldable: Bool { self == .folding }
@@ -147,21 +145,25 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
     /// 1 path/footway, 2+ roads). Park connector edges are always allowed.
     func allowed(_ flags: EdgeFlags, cls: UInt8) -> Bool {
         switch self {
-        case .pmd: cls <= 1 && !flags.contains(.footway)   // cycling paths and park connectors only
-        case .pab: !flags.contains(.footway)
         case .tricycle: flags.isDisjoint(with: [.barrier, .narrow])
         default: true
         }
     }
 
+    /// PABs may not ride on footpaths (LTA): they push the bike over them, so a footpath
+    /// edge is walked, costed at walking pace and warned about like a walk-your-bike zone.
+    func walks(_ flags: EdgeFlags) -> Bool { self == .pab && flags.contains(.footway) }
+
+    /// PABs mostly ride on roads: road legs prefer roads over paths.
+    var prefersRoads: Bool { self == .pab }
+
     /// Bikes with rules beyond a bicycle's never get a straight "ride across it" fallback leg.
-    var restricted: Bool { self == .pmd || self == .pab || self == .tricycle }
+    var restricted: Bool { self == .pab || self == .tricycle }
 
     /// Why no route exists, in Kit's voice.
     var noWayText: String {
         switch self {
-        case .pmd: "No way there on cycling paths and park connectors. E-scooters can't use roads or footpaths."
-        case .pab: "No way there without a footpath. Power-assisted bikes can't use footpaths."
+        case .pab: "No way there by road or cycling path. Power-assisted bikes can't ride on footpaths."
         default: "No way there without steps, barriers or narrow paths."
         }
     }
@@ -250,7 +252,8 @@ extension RiderProfile {
         level = try c.decodeIfPresent(RiderLevel.self, forKey: .level) ?? .regular
         weights = try c.decodeIfPresent([String: Double].self, forKey: .weights) ?? [:]
         fallSensitivity = try c.decodeIfPresent(FallSensitivity.self, forKey: .fallSensitivity) ?? .normal
-        bike = try c.decodeIfPresent(BikeType.self, forKey: .bike) ?? .regular
+        // A bike type this version doesn't know (e-scooters were dropped) reads as a bicycle.
+        bike = (try? c.decodeIfPresent(BikeType.self, forKey: .bike)) ?? .regular
     }
 
     static func selfCheck() {
@@ -260,10 +263,9 @@ extension RiderProfile {
         assert(decode(#"{"likes":["food"],"level":"strong"}"#)?.bike == .regular, "an old profile without a bike decodes as a bicycle")
         var folder = p; folder.bike = .folding
         assert(decode(folder.encoded)?.bike == .folding, "the bike round-trips")
-        // LTA rules: e-scooters on cycling paths and park connectors only; PABs anywhere but footpaths.
-        assert(!BikeType.pmd.allowed([], cls: 2) && !BikeType.pmd.allowed(.footway, cls: 1), "PMD: no roads, no footpaths")
-        assert(BikeType.pmd.allowed([], cls: 0) && BikeType.pmd.allowed([], cls: 1), "PMD: cycling and shared paths")
-        assert(!BikeType.pab.allowed(.footway, cls: 1) && BikeType.pab.allowed([], cls: 5), "PAB: roads yes, footpaths no")
+        assert(decode(#"{"likes":["food"],"bike":"pmd"}"#)?.likes == [.food], "an unknown bike keeps the rest of the profile")
+        // LTA rules: PABs ride roads and paths, and push over footpaths.
+        assert(BikeType.pab.walks(.footway) && !BikeType.pab.walks([]) && !BikeType.regular.walks(.footway), "only a PAB walks footpaths")
         assert(!BikeType.tricycle.allowed(.barrier, cls: 0) && !BikeType.tricycle.allowed(.narrow, cls: 1), "tricycle: no barriers or narrow paths")
         assert(BikeType.regular.allowed([.footway, .barrier, .narrow], cls: 6), "a bicycle may use everything in the graph")
         assert(Interest.food.personaTags == ["food"] && Interest.food.categories == ["hawker"], "food maps to hawker")

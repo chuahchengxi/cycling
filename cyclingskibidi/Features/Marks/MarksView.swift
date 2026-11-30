@@ -128,6 +128,9 @@ struct CreditsView: View {
                     creditGroup("Place notes") {
                         Text("Place notes, dishes and timings are this app's own research from public sources, each cited in the app's data. Named stalls are on the Michelin Bib Gourmand Singapore 2026 list, or have a cited founding year.")
                     }
+                    creditGroup("Bike rules") {
+                        Text("Where each bike may ride follows the Land Transport Authority's active mobility rules: power-assisted bikes may use roads, cycling paths and park connectors, never footpaths (push them there), and stop assisting at 25 km/h. See lta.gov.sg, Active Mobility, Rules and Code of Conduct.")
+                    }
                     creditGroup("Elevation") {
                         Text("Terrain Tiles (Mapzen, hosted by AWS Open Data), from SRTM and other public sources.")
                     }

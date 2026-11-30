@@ -197,6 +197,26 @@ final class Route {
     /// The bike it was planned for (`BikeType`); nil = planned before bike types, read as a bicycle.
     var bikeRaw: String?
     var bike: BikeType { bikeRaw.flatMap(BikeType.init(rawValue:)) ?? .regular }
+    /// Footpath stretches to push the bike along, as [[Coord]]; nil = none (and on older saves).
+    var walkData: Data?
+    var walkSegments: [[Coord]] { Blob.decode([[Coord]].self, walkData) ?? [] }
+    /// Each walked stretch as a walk-your-bike zone, so the brief lists it and the ride warns
+    /// before it and pauses the moving time on it, as for a bundled no-cycling zone.
+    var walkClosures: [Closure] { Self.walkClosures(walkSegments) }
+    nonisolated static func walkClosures(_ segments: [[Coord]]) -> [Closure] {
+        segments.enumerated().map { i, seg in
+            // ponytail: 15 m circles every 20 m along the stretch; fine for alarms, rough at its ends.
+            let line = seg.map(\.cl), cum = Geo.cumulative(line), total = cum.last ?? 0
+            let circles = stride(from: 0, through: total, by: 20).compactMap { d -> Closure.Circle? in
+                guard let k = cum.lastIndex(where: { $0 <= d }) else { return nil }
+                let n = min(k + 1, seg.count - 1), span = cum[n] - cum[k], t = span > 0 ? (d - cum[k]) / span : 0
+                return Closure.Circle(lat: seg[k].lat + (seg[n].lat - seg[k].lat) * t, lon: seg[k].lon + (seg[n].lon - seg[k].lon) * t,
+                                      radiusM: 15, coordSource: "route")
+            }
+            return Closure(id: "footpath-\(i)", name: "Footpath", circles: circles, starts: nil, validUntil: nil,
+                           note: "Power-assisted bikes can't ride on footpaths. Push it here.", sourceUrl: "", kind: .noCycling)
+        }
+    }
     static let defaultScenic = 0.5
     var scenic: Double {
         get { scenicRaw ?? Self.defaultScenic }

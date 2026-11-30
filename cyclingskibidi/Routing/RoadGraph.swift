@@ -37,7 +37,9 @@ nonisolated struct RoadGraph: Sendable {
     let degree: [UInt8]
 
     var nodeCount: Int { lat.count }
-    static let cellDeg = 0.002     // ~220 m buckets for nearest-node lookups
+    static let cellDeg = 0.002
+    /// Pushing a bike: about 5 km/h against ~18 riding.
+    static let walkFactor: Float = 4     // ~220 m buckets for nearest-node lookups
 
     init?(data: Data) {
         if data.prefix(4) == Data("RDG1".utf8) { assertionFailure("roads.bin is RDG1: rebuild it with scripts/map/roads.py") }
@@ -75,6 +77,30 @@ nonisolated struct RoadGraph: Sendable {
             }
         }
         self.degree = degree
+    }
+
+    /// Flags of the edge u -> v, if there is one either way.
+    func edgeFlags(_ u: Int, _ v: Int) -> EdgeFlags? {
+        func find(_ a: Int, _ b: Int) -> EdgeFlags? {
+            (Int(first[a])..<Int(first[a + 1])).first { to[$0] == UInt32(b) }.map { flags[$0] }
+        }
+        return find(u, v) ?? find(v, u)
+    }
+
+    /// The stretches of `line` this bike walks (consecutive road-node vertices joined by a walked
+    /// edge), runs under `join` metres apart merged and runs shorter than `minimum` dropped.
+    func walkedRuns(_ line: [Coord], bike: BikeType, join: Double = 50, minimum: Double = 15) -> [[Coord]] {
+        guard bike == .pab, line.count >= 2 else { return [] }
+        let nodes = line.map(node(at:))
+        var runs: [[Coord]] = []
+        for i in 1..<line.count {
+            guard let u = nodes[i - 1], let v = nodes[i], let f = edgeFlags(u, v), bike.walks(f) else { continue }
+            if let last = runs.last?.last, last == line[i - 1] { runs[runs.count - 1].append(line[i]) }
+            else if let last = runs.last?.last, Geo.distance(last.cl, line[i - 1].cl) < join {
+                runs[runs.count - 1] += [line[i - 1], line[i]]
+            } else { runs.append([line[i - 1], line[i]]) }
+        }
+        return runs.filter { (Geo.cumulative($0.coordinates).last ?? 0) >= minimum }
     }
 
     /// Class of the edge u -> v (see roads.py), if there is one either way.
@@ -142,7 +168,8 @@ nonisolated struct RoadGraph: Sendable {
         guard let s = nearest(a, bike: bike), let t = nearest(b, bike: bike) else { return nil }
         if s == t { return [a, coord(s), b] }
         let pretty = scenic.isEmpty ? Float(1) : Float(1 - PCNGraph.maxScenicDiscount * min(max(scenicStrength, 0), 1))
-        let factors = profile.factors, minFactor = (factors.min() ?? 1) * pretty
+        // PABs mostly ride on roads: paths cost a little more than any road below trunk.
+        let factors = bike.prefersRoads ? [1.25, 1.3, 1.0, 1.0, 1.0, 1.05, 1.2] : profile.factors, minFactor = (factors.min() ?? 1) * pretty
         let extra = penalties(closed: closed, walk: walk)
         let tl = Float(lat[t]) / 1e6, to0 = Float(lon[t]) / 1e6
         let kx = Float(cos(Double(tl) * .pi / 180) * PCNGraph.metresPerDegree), ky = Float(PCNGraph.metresPerDegree)
@@ -162,6 +189,7 @@ nonisolated struct RoadGraph: Sendable {
             for e in Int(first[u])..<Int(first[u + 1]) where bike == .regular || allows(bike, e) {
                 let v = Int(to[e])
                 var w = Float(len[e]) / 2 * factors[Int(cls[e])]
+                if bike.walks(flags[e]) { w *= Self.walkFactor }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
                 w += extra[Int32(v)] ?? 0
                 if g[u] + w < g[v] {
@@ -209,7 +237,7 @@ nonisolated struct RoadGraph: Sendable {
 
 extension RoadGraph {
     /// A hand-built triangle: A–B is a footpath, A–C–B a road. A bicycle takes the footpath,
-    /// a PAB goes round by road, an e-scooter has no legal way at all.
+    /// a PAB goes round by road; with the road shut, the PAB walks the footpath.
     static func selfCheckBikes() {
         let pts: [(Int32, Int32)] = [(1_300_000, 103_800_000), (1_300_000, 103_801_000), (1_300_500, 103_800_500)]
         // (from, to, half-metres, cls, flags), sorted by from
@@ -226,7 +254,10 @@ extension RoadGraph {
         let a = g.coord(0), b = g.coord(1), c = g.coord(2)
         assert(g.route(a, b, profile: .fast) == [a, a, b, b], "a bicycle takes the footpath")
         assert(g.route(a, b, profile: .fast, bike: .pab)?.contains(c) == true, "a PAB goes round the footpath by road")
-        assert(g.route(a, b, profile: .fast, bike: .pmd) == nil, "an e-scooter has no legal way: no route, not a road")
+        let shut = NoGoCircle(coord: c, radiusMeters: 5)
+        guard let pushed = g.route(a, b, profile: .fast, closed: [shut], bike: .pab) else { return assertionFailure("a PAB can push along a footpath") }
+        assert(!pushed.contains(c) && g.walkedRuns(pushed, bike: .pab).count == 1, "the footpath is one walked stretch")
+        assert(g.walkedRuns(pushed, bike: .regular).isEmpty, "a bicycle rides footpaths")
         assert(g.flags[0] == .footway && g.flags[1].isEmpty, "flags read back per edge")
     }
 }

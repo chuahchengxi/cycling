@@ -9,7 +9,7 @@
 
 The route brief counts them, the ride warns before them, and routing prefers to avoid the crossings.
 
-**Depends on:** `08-bike-profiles` (edge flags in `roads.bin`, and `BikeType` for the PMD rules). Build after it.
+**Depends on:** `08-bike-profiles` (edge flags in `roads.bin`, and `BikeType` for the bike rules; e-scooters were dropped in 08). Build after it.
 
 **Architecture:**
 - A new build script, `scripts/map/hazards.py`, writes `cyclingskibidi/hazards.json`: `{"points": [{"kind": "dismount"|"crossing", "name", "lat", "lon", "road"?}]}`, clipped to Singapore and sorted, the same way `nobike.py` does it.

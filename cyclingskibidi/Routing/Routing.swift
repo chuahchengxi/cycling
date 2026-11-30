@@ -25,6 +25,8 @@ struct RoutePlan: Sendable {
     var noBikeCrossings: [Coord] = []
     /// The bike it was planned for.
     var bike: BikeType = .regular
+    /// Footpath stretches a PAB must push along (LTA: no riding PABs on footpaths).
+    var walkSegments: [[Coord]] = []
 
     var ascent: Double { Geo.climb(elevations).up }
     var descent: Double { Geo.climb(elevations).down }
@@ -148,6 +150,7 @@ enum Routing {
         if bike.restricted, plan.offConnectorSegments.contains(where: {
             $0.count == 2 && Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon
         }) { throw RoutingError.noLegalWay(bike) }
+        plan.walkSegments = roads?.walkedRuns(poly, bike: bike) ?? []
         plan.noBikeCrossings = NoBike.crossings(inOffSegments: poly.count < 2 ? plan.offConnectorSegments : (straight ?? plan.offConnectorSegments), lines: noBikeLines)
 
         let cl = poly.coordinates
@@ -251,6 +254,7 @@ extension Route {
         difficulty = .rated(distanceMeters: distanceMeters, ascentMeters: ascentMeters)
         noBikeData = plan.noBikeCrossings.isEmpty ? nil : Blob.encode(plan.noBikeCrossings)
         bikeRaw = plan.bike.rawValue
+        walkData = plan.walkSegments.isEmpty ? nil : Blob.encode(plan.walkSegments)
         restStopData = nil   // found afresh for the new line by the route brief
     }
 
@@ -301,7 +305,7 @@ extension Routing {
         assert(legacy.bike == .regular, "a route saved before bike types reads as a bicycle")
         assert(duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids) > duration(distance: 1000, ascent: 0, mode: .leisure, bike: .road),
                "a kids' bike takes longer than a road bike")
-        for bike in [BikeType.pab, .pmd] {
+        for bike in [BikeType.pab] {
             for mode in RideMode.allCases { assert(speedKmh(mode, bike) <= 25, "\(bike) planned above 25 km/h") }
         }
         var folded = RoutePlan(); folded.bike = .folding
@@ -324,20 +328,15 @@ extension Routing {
         assert(real?.noBikeCrossings.isEmpty == true && (real?.polyline.count ?? 0) > 2,
                "a real network route across the PIE must not be flagged: \(real?.noBikeCrossings ?? [])")
 
-        // Jurong East → Clementi: a PAB finds a way; an e-scooter either keeps to legal ways
-        // (no straight legs) or is told plainly there's none. Never a straight leg across a road.
+        // Jurong East → Clementi: a PAB finds a way, by road where it can; any footpath on it is walked.
         let je = Coord(lat: 1.3331, lon: 103.7422), cl = Coord(lat: 1.3151, lon: 103.7652)
         let pab = try? await plan(through: [je, cl], mode: .moderate, bike: .pab)
         assert((pab?.polyline.count ?? 0) > 2 && pab?.bike == .pab, "a PAB must get a route Jurong East → Clementi")
-        do {
-            let pmd = try await plan(through: [je, cl], mode: .moderate, bike: .pmd)
-            assert(!pmd.offConnectorSegments.contains { $0.count == 2 && Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon },
-                   "an e-scooter route must have no straight legs")
-            print("Bike check: e-scooter Jurong East → Clementi \(Int(pmd.distance)) m, PAB \(Int(pab?.distance ?? 0)) m")
-        } catch RoutingError.noLegalWay(let b) {
-            assert(b == .pmd)
-            print("Bike check: e-scooter Jurong East → Clementi has no legal way; PAB \(Int(pab?.distance ?? 0)) m")
-        } catch { assertionFailure("unexpected \(error)") }
+        let walked = pab?.walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) } ?? 0
+        print("Bike check: PAB Jurong East → Clementi \(Int(pab?.distance ?? 0)) m, \(pab?.walkSegments.count ?? 0) footpath stretches to push, \(Int(walked)) m")
+        let saved = Route.make(name: "PAB", mode: .moderate, waypoints: [je, cl], plan: pab ?? RoutePlan())
+        assert(saved.walkClosures.count == saved.walkSegments.count && saved.walkClosures.allSatisfy { $0.kind == .noCycling && !$0.circles.isEmpty },
+               "each walked stretch becomes one walk-your-bike zone")
 
         // Saved routes: none saved = none shown; crossings round-trip.
         assert(Route(name: "Old").noBikeCrossings.isEmpty, "a route saved before no-bike data must show no warning")

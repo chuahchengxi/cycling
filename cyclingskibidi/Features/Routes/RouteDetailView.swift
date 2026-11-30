@@ -215,7 +215,7 @@ struct RouteDetailView: View {
     }
 
     private func checkClosures() {
-        closureHits = Closures.hits(route.polyline, in: Closures.bundled() + Closures.marked, on: Closures.now)
+        closureHits = Closures.hits(route.polyline, in: Closures.bundled() + Closures.marked + route.walkClosures, on: Closures.now)
     }
 
     /// Re-plan the saved route through its waypoints; routing now bends round active closures.
