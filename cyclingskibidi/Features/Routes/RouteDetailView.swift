@@ -17,6 +17,7 @@ struct RouteDetailView: View {
 
     @Environment(Trip.self) private var trip
     @Environment(\.modelContext) private var context
+    @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
@@ -24,11 +25,17 @@ struct RouteDetailView: View {
 
     @State private var sheetShown = true
     @State private var startPending = false
+    /// Back closes the brief first, then pops: a sheet left up slides away only after the pop.
+    @State private var backPending = false
+    /// A place tapped on the map, shown as Kit's card above it.
+    @State private var tapped: Sight?
+    /// The full place sheet (notes, Apple's place card), from the card's Details.
+    @State private var detailSight: Sight?
     @State private var detent: PresentationDetent = {
         #if DEBUG
         if Demo.screen == "detail-full" { return .large }
         #endif
-        return .fraction(0.28)
+        return SheetView.collapsedDetent
     }()
     @State private var focus: MapFocus?
     /// Bundled closures and the rider's own closed marks this route rides — checked when opened.
@@ -39,6 +46,13 @@ struct RouteDetailView: View {
     @State private var replanFailed = false
     @State private var kitByModel = false
     @State private var restLevel: RiderLevel?
+    /// Saving a quick route: it gets a name and joins Routes.
+    @State private var naming = false
+    @State private var saveName = ""
+    /// The title was tapped: where the route starts and ends, under the bar.
+    @State private var showEnds = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var ends: (start: String, finish: String)?
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
 
@@ -58,8 +72,30 @@ struct RouteDetailView: View {
                        c.circles.map { MapDisc(center: .init(latitude: $0.lat, longitude: $0.lon), radius: $0.radiusM,
                                                color: .systemRed.withAlphaComponent(c.kind == .closure ? 0.3 : 0.15)) }
                    },
-                   pins: mapPins, focus: focus, showsUser: true)
-        .ignoresSafeArea(edges: .bottom)
+                   pins: mapPins, focus: focus, showsUser: true, onFeatureTap: { tapped = $0 })
+        .ignoresSafeArea()
+        // The map fills the screen; Back and the title float on their own glass (no bar blur).
+        .toolbarVisibility(.hidden, for: .navigationBar)
+        .overlay(alignment: .top) {
+            VStack(spacing: 10) {
+                MapTopBar(title: route.name, onBack: { backPending = true; sheetShown = false },
+                          onTitle: { withAnimation(.snappy) { showEnds.toggle() } }, titleExpanded: showEnds) {
+                    if route.isQuick {
+                        Button("Save") { saveName = ""; naming = true }
+                            .font(.headline).padding(.horizontal, 16).frame(minHeight: 48).mapGlass(.capsule)
+                    }
+                }
+                if showEnds {
+                    endsCard.transition(reduceMotion ? .opacity : .scale(scale: 0.9, anchor: .top).combined(with: .opacity))
+                }
+            }
+        }
+        .task { let found = await RoutePlace.ends(of: route); withAnimation(.smooth) { ends = found } }
+        .sensoryFeedback(.selection, trigger: showEnds)
+        #if DEBUG
+        .onAppear { if Demo.screen == "detail-ends" { showEnds = true } }
+        .task { if Demo.screen == "detail-tap" { try? await Task.sleep(for: .seconds(2)); tapped = route.sights.first } }
+        #endif
         // Keep the title inline so the large title bar doesn't cover the map.
         .navigationTitle(route.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -79,6 +115,7 @@ struct RouteDetailView: View {
             // Presenting the navigate cover while this sheet is still up is the
             // "the current sheet is blocking the next one" failure.
             if startPending { startPending = false; trip.begin(route) }
+            if backPending { backPending = false; dismiss() }
         }) {
             SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
                       currentDetent: $detent, onStart: {
@@ -92,11 +129,52 @@ struct RouteDetailView: View {
                 Button("Ride anyway") { start() }
                 Button("Cancel", role: .cancel) {}
             }
-            .presentationDetents([.fraction(0.28), .large], selection: $detent)
+            // Presented from the brief: only the topmost sheet can present.
+            .alert("Save this route", isPresented: $naming) {
+                TextField("Route name", text: $saveName)
+                Button("Save") {
+                    route.name = saveName.isEmpty ? "Route \(route.createdAt.formatted(date: .abbreviated, time: .shortened))" : saveName
+                    route.isQuick = false
+                    try? context.save()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("It moves from Quick routes to your Routes.") }
+            // From the brief: only the topmost sheet can present another.
+            .sheet(item: $detailSight) { SightSheet(sight: $0) }
+            .presentationDetents([SheetView.collapsedDetent, .large], selection: $detent)
             .presentationBackgroundInteraction(.enabled)
             .presentationDragIndicator(.visible)
             .interactiveDismissDisabled()
         }
+    }
+
+    /// Start and finish, flagged like their pins. Glass, as it floats over the map like the bar.
+    private var endsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            endRow("Start", ends?.start, symbol: "flag.fill", tint: .green)
+            Divider()
+            endRow("Destination", ends?.finish, symbol: "flag.checkered", tint: .red)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .mapGlass(.rect(cornerRadius: 24))
+        .padding(.horizontal, 16)
+        .onTapGesture { withAnimation(.snappy) { showEnds = false } }
+    }
+
+    private func endRow(_ label: String, _ place: String?, symbol: String, tint: Color) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).font(.body.weight(.semibold)).foregroundStyle(.white)
+                .frame(width: 32, height: 32).background(tint, in: .circle)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Text(place ?? "Finding the address…").font(.body).foregroundStyle(place == nil ? .secondary : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentTransition(.opacity)   // "Finding…" fades into the address
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var mapPins: [MapPin] {
@@ -112,10 +190,13 @@ struct RouteDetailView: View {
         }
         pins += route.restStops.map { r in
             MapPin(id: "rest-\(r.id.uuidString)", coordinate: r.coordinate, title: "Rest stop, \(r.name)",
-                   look: .marker(symbol: r.amenities.contains("drinkingWater") ? "drop.fill" : Discovery.icon(for: r.amenities.first ?? "").symbol, tint: .systemTeal))
+                   look: .marker(symbol: r.amenities.contains("drinkingWater") ? "drop.fill" : Discovery.icon(for: r.amenities.first ?? "").symbol, tint: UIColor(KitColor.accentStrong)))
         }
         pins += route.sights.map { s in
-            MapPin(id: s.id.uuidString, coordinate: s.coordinate, title: s.name, look: .view(AnyView(SightBadge(sight: s))))
+            MapPin(id: s.id.uuidString, coordinate: s.coordinate, title: s.name, look: .view(AnyView(SightBadge(sight: s))), onTap: { tapped = s })
+        }
+        if let s = tapped {
+            pins.append(.callout(for: s, onClose: { tapped = nil }, onMore: { tapped = nil; detailSight = s }))
         }
         return pins
     }
@@ -240,12 +321,33 @@ struct ObstacleBadge: View {
     let kind: ObstacleKind
 
     var body: some View {
+        // Kit's hazard look, as on Your marks: gold (terracotta for a closed path), ink glyph and ring.
         Image(systemName: kind.symbol)
             .font(.caption.bold())
-            .foregroundStyle(.white)
+            .foregroundStyle(KitColor.ink)
             .padding(6)
-            .background(.orange, in: .circle)
-            .overlay(Circle().strokeBorder(.white, lineWidth: 2))
+            .background(kind == .closed ? KitColor.terracotta : KitColor.gold, in: .circle)
+            .overlay(Circle().strokeBorder(KitColor.ink, lineWidth: 2))
+            .kitSurface()
             .shadow(radius: 2)
+    }
+}
+
+/// A readable name for a spot on the route: Apple's address when online, else the nearest of our places.
+enum RoutePlace {
+    static func ends(of route: Route) async -> (start: String, finish: String)? {
+        guard let a = route.polyline.first, let b = route.polyline.last else { return nil }
+        async let start = name(a), finish = name(b)
+        return await (start, finish)
+    }
+
+    static func name(_ c: Coord) async -> String {
+        if #available(iOS 26, *), let request = MKReverseGeocodingRequest(location: CLLocation(latitude: c.lat, longitude: c.lon)),
+           let item = try? await request.mapItems.first,
+           let text = item.address?.shortAddress ?? item.name {
+            return text
+        }
+        let near = Discovery.places.min { Geo.distance($0.coordinate, c.cl) < Geo.distance($1.coordinate, c.cl) }
+        return near.map { "Near \($0.name)" } ?? String(format: "%.5f, %.5f", c.lat, c.lon)
     }
 }

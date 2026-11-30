@@ -11,7 +11,6 @@ import SwiftUI
 /// AppStorage keys outside the rider profile.
 nonisolated enum AppSettings {
     static let onboarded = "onboarded"
-    static let voice = "voiceGuidance"        // spoken directions at the start of a ride
     static let warnBeep = "alarmWarnBeep"     // beep + buzz at 250 m, before an alarm takes over
 
     /// Read outside a view (the recorder's warn callback). Missing = on.
@@ -77,12 +76,11 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @AppStorage(AlertScheme.storageKey) private var scheme: AlertScheme = .kit
-    @AppStorage(AppSettings.voice) private var voice = true
     @AppStorage(AppSettings.warnBeep) private var warnBeep = true
     @AppStorage(AppSettings.onboarded) private var onboarded = true
+    @AppStorage(RideStat.storageKey) private var rideStats = ""
 
     @State private var showInterests = false
-    @State private var showMarks = false
     @State private var showCredits = false
     @State private var confirmForget = false
     @State private var replayWelcome = false
@@ -93,7 +91,8 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            // Grouped, not inset: square rows, in step with Kit's square corners.
+            List {
                 Section("Your riding") {
                     Button { showInterests = true } label: {
                         LabeledContent {
@@ -124,12 +123,26 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    let shown = RideStat.decode(rideStats)
+                    ForEach(RideStat.allCases) { stat in
+                        Toggle(stat.title, isOn: Binding(
+                            get: { shown.contains(stat) },
+                            set: { on in rideStats = RideStat.encode(on ? shown + [stat] : shown.filter { $0 != stat }) }))
+                        // At least one, at most four: what fits across the box.
+                        .disabled(shown.contains(stat) ? shown.count == 1 : shown.count >= RideStat.maxShown)
+                    }
+                } header: {
+                    Text("During a ride")
+                } footer: {
+                    Text("Pick up to \(RideStat.maxShown) figures for the box under the next turn. The moving time always shows.")
+                }
+
+                Section {
                     Toggle("Beep and buzz before an alarm", isOn: $warnBeep)
-                    Toggle("Spoken directions", isOn: $voice)
                 } header: {
                     Text("Sounds")
                 } footer: {
-                    Text("The help alarm always rings, even on silent and through the loudspeaker. Other alarms flash, vibrate and speak their warning even with spoken directions off; that speech follows the silent switch.")
+                    Text("The help alarm always rings, even on silent and through the loudspeaker. Other alarms flash, vibrate and speak their warning. Directions are on screen only.")
                 }
 
                 Section {
@@ -143,29 +156,51 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Button("Forget what Kit has learned", role: .destructive) { confirmForget = true }
+                    let learned = profile.wrappedValue.weights.filter { $0.value != 0 }.sorted { $0.value > $1.value }
+                    if learned.isEmpty {
+                        Text("Nothing yet. Stop at or skip Kit's picks on a ride and it learns what you like.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    ForEach(learned, id: \.key) { category, weight in
+                        let icon = Discovery.icon(for: category)
+                        LabeledContent {
+                            Text(weight > 0 ? "Picks more" : "Picks fewer")
+                                .foregroundStyle(weight > 0 ? KitColor.accentStrong : KitColor.terracotta)
+                        } label: {
+                            Label(icon.label, systemImage: icon.symbol)
+                        }
+                    }
+                    KitButton(title: "Forget what Kit has learned", icon: "kit-icon-close", style: .destructive) { confirmForget = true }
+                        .disabled(learned.isEmpty)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                 } header: {
-                    Text("Kit")
+                    Text("What Kit has learned")
                 } footer: {
-                    Text("Kit learns from where you stop and skip. Your interests stay.")
+                    Text("Kit learns from where you stop and skip. Forgetting keeps your interests.")
                 }
 
                 Section {
-                    Button("Your marks") { showMarks = true }
-                    Button("Credits and data sources") { showCredits = true }
-                    Button("Show the welcome again") { replayWelcome = true; dismiss() }
+                    VStack(spacing: 12) {
+                        KitButton(title: "Credits and data sources", icon: "kit-icon-chevron", style: .secondary) { showCredits = true }
+                        KitButton(title: "Show the welcome again", icon: "kit-icon-play", style: .secondary) { replayWelcome = true; dismiss() }
+                    }
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                }
+                Section {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                 }
             }
+            .listStyle(.grouped)
             .kitScreen(ink: false)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .sheet(isPresented: $showInterests) { InterestsSheet() }
-            .sheet(isPresented: $showMarks) { MarksView() }
             .sheet(isPresented: $showCredits) { CreditsView() }
             .confirmationDialog("Forget what Kit has learned?", isPresented: $confirmForget, titleVisibility: .visible) {
-                Button("Forget", role: .destructive) { profile.wrappedValue.weights = [:] }
+                Button("Forget", role: .destructive) { withAnimation { profile.wrappedValue.weights = [:] } }
             } message: {
                 Text("Kit's picks go back to your interests alone.")
             }

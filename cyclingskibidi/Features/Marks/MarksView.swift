@@ -8,6 +8,7 @@
 
 import SwiftUI
 import SwiftData
+import MapKit
 
 struct MarksView: View {
     @Environment(\.modelContext) private var context
@@ -18,6 +19,7 @@ struct MarksView: View {
         NavigationStack {
             List {
                 ForEach(marks) { mark in
+                    NavigationLink(value: mark) {
                     HStack(spacing: 12) {
                         markIcon(for: mark.kind)
                         VStack(alignment: .leading, spacing: 2) {
@@ -27,6 +29,7 @@ struct MarksView: View {
                                 .font(.caption)
                                 .foregroundStyle(mark.isActive ? KitColor.muted : KitColor.terracotta)
                         }
+                    }
                     }
                     .opacity(mark.isActive ? 1 : 0.6)
                     .accessibilityElement(children: .combine)
@@ -54,6 +57,7 @@ struct MarksView: View {
                 }
             }
             .kitScreen()
+            .navigationDestination(for: Obstacle.self) { MarkMapView(mark: $0) }
             .navigationTitle("Your marks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -83,6 +87,32 @@ struct MarksView: View {
     }
 }
 
+/// One mark on the map: close in and tilted a little, so the spot and the path around it read at a glance.
+struct MarkMapView: View {
+    let mark: Obstacle
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        OfflineMap(pins: [MapPin(id: mark.pinID, coordinate: mark.coordinate, title: mark.kind.rawValue,
+                                 look: .view(AnyView(ObstacleBadge(kind: mark.kind))))],
+                   focus: .camera(center: mark.coordinate, heading: 0, distance: 400, pitch: 30),
+                   showsUser: true)
+            .ignoresSafeArea()
+            .toolbarVisibility(.hidden, for: .navigationBar)
+            .overlay(alignment: .top) { MapTopBar(title: mark.kind.rawValue, onBack: { dismiss() }) }
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(mark.kind.rawValue).font(.headline)
+                    if !mark.note.isEmpty { Text(mark.note).font(.subheadline).foregroundStyle(KitColor.muted) }
+                    Text(mark.expiryText).font(.caption).foregroundStyle(mark.isActive ? KitColor.muted : KitColor.terracotta)
+                }
+                .foregroundStyle(KitColor.ink)
+                .kitCard(shadow: true)
+                .padding(16)
+            }
+    }
+}
+
 /// Where the map, roads, places, elevation and closures come from.
 struct CreditsView: View {
     @Environment(\.dismiss) private var dismiss
@@ -93,7 +123,7 @@ struct CreditsView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     creditGroup("Map, roads and places") {
                         Text("© OpenStreetMap contributors. Map data is available under the Open Database Licence (ODbL); see openstreetmap.org/copyright.")
-                        Text("Map tiles are drawn by this app from that data and ship inside it, so the map works offline.")
+                        Text("Routes, roads and places come from that data and ship inside the app, so planning and directions work offline. The map itself is Apple Maps.")
                     }
                     creditGroup("Place notes") {
                         Text("Place notes, dishes and timings are this app's own research from public sources, each cited in the app's data. Named stalls are on the Michelin Bib Gourmand Singapore 2026 list, or have a cited founding year.")
