@@ -193,7 +193,7 @@ private struct SourceStep: View {
             let parsed = try GPXParser.parse(url)
             let waypoints = parsed.makeWaypoints()
             guard waypoints.count >= 2 else { message = "No usable track in that file."; return }
-            let plan = try await Routing.plan(through: waypoints, mode: mode)
+            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike)
             activeSheet = .preview(PreviewBox(name: parsed.name, waypoints: waypoints, plan: plan))
         } catch {
             message = error.localizedDescription
@@ -260,7 +260,7 @@ private struct WorkoutPicker: View {
         do {
             let waypoints = try await Providers.waypoints(for: workout)
             guard waypoints.count >= 2 else { error = "That ride has no GPS track."; return }
-            let plan = try await Routing.plan(through: waypoints, mode: mode)
+            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike)
             // Parent swaps the sheet to the preview in place; do not dismiss here.
             onBuilt(PreviewBox(name: "\(workout.startDate.formatted(date: .abbreviated, time: .omitted)) ride",
                                waypoints: waypoints, plan: plan))

@@ -70,6 +70,8 @@ final class RideRecorder {
     private(set) var walkingThrough: String?
     var noBikeEntrances: [NoBikeEntrance] = []   // filled off the main actor in load(route:)
     var walkZones: [(circle: NoGoCircle, name: String)] = []
+    /// Footpaths on this line a PAB pushes along (`Route.walkClosures`), warned and walked like no-cycling zones.
+    private var footpaths: [Closure] = []
     static let entranceRadius = 60.0
     /// An alarmed entrance re-arms once the rider is this far from it.
     static let entranceRearm = 120.0
@@ -201,8 +203,8 @@ final class RideRecorder {
             let entrances = await Task.detached { NoBike.entrances }.value   // 1.7 MB decode stays off main
             self?.noBikeEntrances = entrances
         }
-        walkZones = Closures.bundled().filter { $0.kind == .noCycling && $0.isActive(on: Closures.now) }
-            .flatMap { c in c.noGoCircles.map { ($0, c.name) } }
+        footpaths = route.walkClosures
+        refreshWalkZones()
         passedSights.removeAll()
         passingSight = nil
         kitBefore = loadProfile(); kitDecided = []; kitSummary = nil
@@ -573,8 +575,13 @@ final class RideRecorder {
         }
     }
 
+    private func refreshWalkZones() {
+        walkZones = (Closures.bundled() + footpaths).filter { $0.kind == .noCycling && $0.isActive(on: Closures.now) }
+            .flatMap { c in c.noGoCircles.map { ($0, c.name) } }
+    }
+
     private func refreshAlarmZones() {
-        alarmZones = Self.alarmZones(Closures.bundled() + Closures.marked, polyline: polyline, cumulative: cumulative, on: Closures.now)
+        alarmZones = Self.alarmZones(Closures.bundled() + Closures.marked + footpaths, polyline: polyline, cumulative: cumulative, on: Closures.now)
     }
 
     /// Hazards, closures and walk stretches: warn once at `warnDistance`, take over once per
@@ -660,7 +667,8 @@ final class RideRecorder {
             defer { self?.rerouting = false }
             // Routing.plan always avoids every "Path closed" the rider has marked.
             guard let plan = try? await Routing.plan(through: [Coord(fix)] + ahead, mode: self?.mode ?? .moderate,
-                                                      context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0),
+                                                      context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0,
+                                                      bike: self?.loadProfile().bike ?? .regular),
                   !plan.polyline.isEmpty, let self else {
                 if manual { self?.rerouteFailed("Couldn't find a way round from here. Keep to your route and go carefully.") }
                 return
@@ -689,7 +697,8 @@ final class RideRecorder {
         Task { [weak self] in
             defer { self?.rerouting = false }
             guard let plan = try? await Routing.plan(through: [Coord(start)] + ahead, mode: self?.mode ?? .moderate,
-                                                      closures: nogo, context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0),
+                                                      closures: nogo, context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0,
+                                                      bike: self?.loadProfile().bike ?? .regular),
                   !plan.polyline.isEmpty, let self else {
                 self?.rerouteFailure = "Couldn't find a way around that closure."
                 return
@@ -733,6 +742,8 @@ final class RideRecorder {
         // Places already passed stay passed (same IDs), so they don't pop up again.
         sights = Discovery.sightsAlong(sights, polyline: polyline, cumulative: cumulative, small: 150)
         passingSight = nil
+        footpaths = Route.walkClosures(plan.walkSegments)
+        refreshWalkZones()
         refreshAlarmZones()
         onReroute?(plan)
         return true

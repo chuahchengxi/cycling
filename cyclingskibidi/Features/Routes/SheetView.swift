@@ -18,6 +18,8 @@ struct SheetView: View {
     var closures: (active: [Closure], expired: [Closure]) = ([], [])
     var replanning = false
     var kitByModel = false
+    /// "Re-planned for your folding bike", or why there's no legal way for it.
+    var bikeNote: String? = nil
     var restLevel: RiderLevel = .regular
     @Binding var currentDetent: PresentationDetent
     var onStart: () -> Void
@@ -44,6 +46,8 @@ struct SheetView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         summary
+                        if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
+                        if let bikeNote { KitBubble(label: "Kit", text: bikeNote) }
                         returnBikeLine
                         heatHint
                         climb
