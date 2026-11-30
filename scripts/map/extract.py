@@ -42,17 +42,22 @@ def ring_area_m2(ring):
     xy = [(lo * k, la * 111195) for lo, la in ring]
     return abs(sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(xy, xy[1:] + xy[:1]))) / 2
 
+HAZARD_TAGS = ("highway", "crossing", "crossing:signals", "crossing_ref", "bicycle", "name")
+
 class H(osmium.SimpleHandler):
     def __init__(self):
         super().__init__()
         self.roads, self.areas, self.lines, self.coast, self.labels, self.pois = [], [], [], [], [], []
         self.barriers = set()   # node ids of cycle barriers, bollards and kissing gates (roads.py edge flags)
         self.border = {}   # way id -> points of Singapore's national boundary (see sg_polygon)
+        self.hazard_nodes = []   # (id, tags, lon, lat): crossings, traffic signals, bicycle=dismount (hazards.py)
 
     def node(self, n):
         t = n.tags
         if t.get("barrier") in ("cycle_barrier", "bollard", "kissing_gate"):
             self.barriers.add(n.id)
+        if t.get("highway") in ("crossing", "traffic_signals") or t.get("bicycle") == "dismount":
+            self.hazard_nodes.append((n.id, {k: t[k] for k in HAZARD_TAGS if k in t}, n.location.lon, n.location.lat))
         if (pt := poi_tags(t)) is not None:
             self.pois.append(("n%d" % n.id, pt, n.location.lon, n.location.lat, [], 0))
         if "place" in t and t["place"] in ("suburb", "town", "quarter", "neighbourhood", "island") and "name" in t:
@@ -69,7 +74,7 @@ class H(osmium.SimpleHandler):
         if len(pts) < 2: return
         hw = t.get("highway")
         if hw in ROADS:
-            keep = {k: t[k] for k in ("highway", "oneway", "oneway:bicycle", "bicycle", "access", "name", "area", "bridge", "tunnel", "footway", "width", "lit") if k in t}
+            keep = {k: t[k] for k in ("highway", "oneway", "oneway:bicycle", "bicycle", "access", "name", "area", "bridge", "tunnel", "footway", "cycleway", "crossing", "crossing:signals", "width", "lit") if k in t}
             self.roads.append((keep, pts, [n.ref for n in w.nodes]))
         if w.id in BORDER_WAYS:
             self.border[w.id] = pts
@@ -142,6 +147,6 @@ BORDER_WAYS = b.ways
 h = H()
 h.apply_file(sys.argv[1], locations=True)
 h.sg = sg_polygon(h.border)
-pickle.dump({"roads": h.roads, "areas": h.areas, "lines": h.lines, "coast": h.coast, "labels": h.labels, "pois": h.pois, "barriers": h.barriers, "sg": h.sg},
+pickle.dump({"roads": h.roads, "areas": h.areas, "lines": h.lines, "coast": h.coast, "labels": h.labels, "pois": h.pois, "barriers": h.barriers, "hazard_nodes": h.hazard_nodes, "sg": h.sg},
             open(sys.argv[2], "wb"))
 print({k: len(v) for k, v in vars(h).items() if isinstance(v, list)})
