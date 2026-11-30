@@ -702,28 +702,50 @@ final class RideRecorder {
         reroute(avoiding: [NoGoCircle(coord: Coord(coordinate), radiusMeters: radius)])
     }
 
-    /// Re-plan from here through the pins still ahead, keeping clear of `nogo`.
-    func reroute(avoiding nogo: [NoGoCircle]) {
+    /// Re-plan from here through the pins still ahead, keeping clear of `nogo`; through `via`
+    /// first when given (it becomes the next pin only once a route there is found).
+    func reroute(avoiding nogo: [NoGoCircle], via: Coord? = nil, failure: String = "Couldn't find a way around that closure") {
         guard !pinsAhead.isEmpty, let start = snapped ?? location ?? polyline.first else { return }
         guard !rerouting else { rerouteFailure = "Already finding a new route. Try again in a moment."; return }
         rerouteFailure = nil
         rerouting = true
-        let ahead = pinsAhead
+        let ahead = (via.map { [$0] } ?? []) + pinsAhead
         Task { [weak self] in
             defer { self?.rerouting = false }
             guard let plan = try? await Routing.plan(through: [Coord(start)] + ahead, mode: self?.mode ?? .moderate,
                                                       closures: nogo, context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0,
                                                       bike: self?.loadProfile().bike ?? .regular),
                   !plan.polyline.isEmpty, let self else {
-                self?.rerouteFailure = "Couldn't find a way around that closure."
+                self?.rerouteFailure = failure + "."
                 return
             }
             // On route, so a refused reroute isn't "turn back": say there's no safe way round.
             if !self.applyReroute(plan) {
                 self.rerouteBlockedReason = nil
-                self.rerouteFailure = "Couldn't find a way around that closure without an expressway or a no-bike way."
-            }
+                self.rerouteFailure = failure + " without an expressway or a no-bike way."
+            } else if let via { self.pinsAhead.insert(via, at: 0) }
         }
+    }
+
+    /// "Nearest water" / "Nearest toilet" goes this far at most (bundled places, straight line).
+    static let nearestRadius = 3000.0
+
+    /// The closest bundled place of `category` within `nearestRadius` of `here`.
+    nonisolated static func nearest(_ category: String, to here: CLLocationCoordinate2D, in places: [Sight]) -> Sight? {
+        places.lazy.filter { $0.category == category }
+            .map { ($0, Geo.distance(here, $0.coordinate)) }
+            .filter { $0.1 <= nearestRadius }
+            .min { $0.1 < $1.1 }?.0
+    }
+
+    /// Mid-ride: add the nearest water point or toilet as the next stop and re-plan through it.
+    func rideToNearest(_ category: String, called what: String) {
+        guard let here = location ?? snapped else { rerouteFailure = "No GPS fix yet, so I can't find the nearest \(what)."; return }
+        guard let place = Self.nearest(category, to: here, in: Discovery.places) else {
+            rerouteFailed("No \(what) I know of within \(Int(Self.nearestRadius / 1000)) km."); return
+        }
+        announce("Nearest \(what): \(place.name), \(Int((Geo.distance(here, place.coordinate) / 10).rounded()) * 10) metres.")
+        reroute(avoiding: [], via: Coord(place.coordinate), failure: "Couldn't find a way to \(place.name)")
     }
 
     func dismissRerouteFailure() { rerouteFailure = nil }
@@ -943,6 +965,12 @@ final class RideRecorder {
         r.checkAlarms(at: south(-700 + 40 + 90), speed: 5)
         assert(r.alarm?.kind == .walk && r.alarm?.buttons.primary == "I'll walk my bike", "a walk stretch takes over")
         r.dismissAlarm()
+
+        // Nearest water: the closest of that kind, never one past the radius.
+        func place(_ category: String, north m: Double) -> Sight { Sight(name: "\(category) \(Int(m))", category: category, lat: 1.3 + m * metre, lon: 103.8) }
+        let places = [place("drinkingWater", north: 900), place("toilets", north: 100), place("drinkingWater", north: 400), place("drinkingWater", north: -3500)]
+        assert(nearest("drinkingWater", to: south(0), in: places)?.name == "drinkingWater 400", "the nearest water, not the nearest place")
+        assert(nearest("drinkingWater", to: south(8000), in: places) == nil, "nothing within 3 km")
 
         // Bundled hazards (plan 9): a busy crossing warns once and never takes over; a dismount point takes over.
         r.reset(); r.hazards = []; warned = []
