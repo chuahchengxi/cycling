@@ -111,6 +111,9 @@ nonisolated struct PCNGraph: Sendable {
     /// Extra cost on edges touching a closure / a no-cycling (walk) zone.
     static let closedExtraMeters: Double = 1500
     static let walkExtraMeters: Double = 100
+    /// Extra cost on crossing a busy road with no lights (Hazards.swift), so a signalled crossing
+    /// up to ~100 m away wins. ponytail: hand-set; tune on real rides.
+    static let crossingExtraMeters: Double = 120
     /// Near crowded or dismount places the rider's context asks to avoid, an edge costs this
     /// many times its length: per metre, so the cost doesn't grow with vertex density.
     /// Crossing a 150 m circle (~300 m of path) costs about +600 m.
@@ -123,15 +126,23 @@ nonisolated struct PCNGraph: Sendable {
     /// length (never a removal).
     /// ponytail: endpoint-only test; edges longer than ~50 m (max in seed 857 m) can miss a small
     /// circle. Split long edges at graph build if that shows up.
-    func penalised(closed: [NoGoCircle], walk: [NoGoCircle], avoid: [NoGoCircle] = []) -> PCNGraph {
-        guard !closed.isEmpty || !walk.isEmpty || !avoid.isEmpty else { return self }
+    func penalised(closed: [NoGoCircle], walk: [NoGoCircle], avoid: [NoGoCircle] = [], crossings: [NoGoCircle] = []) -> PCNGraph {
+        guard !closed.isEmpty || !walk.isEmpty || !avoid.isEmpty || !crossings.isEmpty else { return self }
         func inside(_ c: Coord, _ n: NoGoCircle) -> Bool {   // cheap latitude reject before the haversine
             abs(c.lat - n.coord.lat) * Self.metresPerDegree <= n.radiusMeters && Geo.distance(c.cl, n.coord.cl) <= n.radiusMeters
+        }
+        // ~1,000 crossings against every node: bucket them (~110 m cells) so each node checks a few.
+        func cell(_ c: Coord) -> Int64 { Int64((c.lat * 1000).rounded(.down)) << 32 | Int64((c.lon * 1000).rounded(.down)) & 0xffff_ffff }
+        let cells = Dictionary(grouping: crossings) { cell($0.coord) }
+        func near(_ c: Coord) -> [NoGoCircle] {
+            let la = Int64((c.lat * 1000).rounded(.down)), lo = Int64((c.lon * 1000).rounded(.down))
+            return (la - 1...la + 1).flatMap { a in (lo - 1...lo + 1).flatMap { b in cells[a << 32 | b & 0xffff_ffff] ?? [] } }
         }
         func extra(_ k: GridKey) -> Double {
             let c = coord[k]!
             if closed.contains(where: { inside(c, $0) }) { return Self.closedExtraMeters }
             if walk.contains(where: { inside(c, $0) }) { return Self.walkExtraMeters }
+            if near(c).contains(where: { inside(c, $0) }) { return Self.crossingExtraMeters }
             return 0
         }
         func avoided(_ k: GridKey) -> Bool { avoid.contains { inside(coord[k]!, $0) } }

@@ -57,6 +57,11 @@ nonisolated enum Hazards {
     }()
     static func bundled() -> [Hazard] { cached }
 
+    /// Every unsignalled crossing node (the middle of each road line), for routing's crossing extra.
+    static let crossingNodes: [Coord] = cached.filter { $0.kind == .crossing }.flatMap { $0.roads.compactMap { $0.count == 3 ? $0[1] : nil } }
+    /// The same as 10 m circles, for the connector graph's endpoint test.
+    static let crossingCircles: [NoGoCircle] = crossingNodes.map { NoGoCircle(coord: $0, radiusMeters: 10) }
+
     /// The hazards this line meets, in route order, with where along it and the point on it:
     /// a dismount point within `lateral` m, a crossing only where the line crosses its road
     /// (riding beside or along the road doesn't count). Thinned to one per kind per `spacing` m.
