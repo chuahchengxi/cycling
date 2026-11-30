@@ -33,7 +33,7 @@ struct ContentView: View {
     @Environment(\.modelContext) private var context
     @State private var trip = Trip()
     @State private var path = NavigationPath()
-    enum AppTab { case ride, routes }
+    enum AppTab { case ride, routes, stats }
     @State private var tab = AppTab.ride
     @Query private var obstacles: [Obstacle]
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
@@ -56,6 +56,13 @@ struct ContentView: View {
             }
             Tab("Routes", systemImage: "map", value: AppTab.routes) {
                 NavigationStack(path: $path) { RouteListView() }
+            }
+            // Statistics on the main bar, not a sheet buried under Routes.
+            Tab("Stats", systemImage: "chart.bar.xaxis", value: AppTab.stats) {
+                StatsView(embedded: true) { route in
+                    tab = .routes
+                    path.append(route)
+                }
             }
         }
         .tint(KitColor.accentStrong)

@@ -85,6 +85,7 @@ struct RouteDetailView: View {
         .ignoresSafeArea()
         // The map fills the screen; Back and the title float on their own glass (no bar blur).
         .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
+        .navigationBarBackButtonHidden(true)
         .overlay(alignment: .top) {
             VStack(spacing: 10) {
                 MapTopBar(title: route.name, onBack: { backPending = true; sheetShown = false },
@@ -105,9 +106,7 @@ struct RouteDetailView: View {
         .onAppear { if Demo.screen == "detail-ends" { showEnds = true } }
         .task { if Demo.screen == "detail-tap" { try? await Task.sleep(for: .seconds(2)); tapped = route.sights.first } }
         #endif
-        // Keep the title inline so the large title bar doesn't cover the map.
-        .navigationTitle(route.name)
-        .navigationBarTitleDisplayMode(.inline)
+        // The floating MapTopBar is the only bar here: the native one would draw a second title and Back.
         .onAppear {
             frameRoute()
             checkClosures()

@@ -77,7 +77,7 @@ struct NavigateView: View {
                                    detent = .fraction(0.5)
                                },
                                onSkip: { if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: false) }; recorder.passingSight = nil },
-                               onDismiss: { recorder.dismissRerouteFailure() },
+                               onDismiss: { recorder.dismissRerouteFailure(); recorder.dismissKitNote() },
                                onTimeout: { recorder.passingSight = nil })
                 .padding(.horizontal, 12)
             }
@@ -98,6 +98,15 @@ struct NavigateView: View {
             .ignoresSafeArea(edges: .bottom)
         }
         .onAppear(perform: begin)
+        // Kit's answer appears with Kit's face, is read to VoiceOver, then gives the banner back.
+        .onChange(of: recorder.kitNote) { _, note in
+            guard let note else { return }
+            UIAccessibility.post(notification: .announcement, argument: note)
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(BannerMessage.passingSeconds))
+                if recorder.kitNote == note { recorder.dismissKitNote() }
+            }
+        }
         // The watch follows the turn: each fix, the stage of the ride.
         .onChange(of: recorder.distanceAlong) { toWatch() }
         .onChange(of: recorder.phase) { toWatch() }
@@ -148,7 +157,8 @@ struct NavigateView: View {
                            walking: recorder.walkingThrough,
                            hazard: recorder.alarm == nil ? recorder.nearHazard : nil,   // the takeover replaces it
                            sunset: sunsetBanner,
-                           passing: recorder.passingSight)
+                           passing: recorder.passingSight,
+                           kit: recorder.kitNote)
     }
 
     /// A sight tapped on the map: its brief over a dim scrim; tap outside or close to dismiss.
@@ -478,7 +488,7 @@ struct PassBySightCard: View {
 
 /// The Kit message that slides into the guidance banner. One at a time, most urgent first.
 nonisolated struct BannerMessage: Equatable {
-    enum Kind: Equatable { case failure, blocked, walking, hazard, sunset, passing }
+    enum Kind: Equatable { case failure, blocked, walking, hazard, kit, sunset, passing }
     let kind: Kind
     let label: String
     let text: String
@@ -486,11 +496,11 @@ nonisolated struct BannerMessage: Equatable {
     var headline: String? = nil
     /// Replaces the instruction line.
     var subtitle: String? = nil
-    var mood: KitAvatar.Mood { kind == .passing || kind == .sunset ? .happy : .alarmed }
+    var mood: KitAvatar.Mood { kind == .passing || kind == .sunset || kind == .kit ? .happy : .alarmed }
     /// Pass-bys hide on their own after this long (the pixel bar shows time left); warnings stay.
     static let passingSeconds = 8.0
 
-    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, sunset: Bool = false, passing: Sight?) -> BannerMessage? {
+    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
         if let failure { return .init(kind: .failure, label: "Kit · no way round", text: failure) }
         if let blocked {
             return .init(kind: .blocked, label: "Kit · keeping you off the expressway",
@@ -506,6 +516,7 @@ nonisolated struct BannerMessage: Equatable {
             let note = hazard.note.isEmpty ? "Slow down and go carefully." : hazard.note
             return .init(kind: .hazard, label: "Kit · \(hazard.kind.rawValue) in \(Fmt.km(hazard.distance))", text: note)
         }
+        if let kit { return .init(kind: .kit, label: "Kit · found it", text: kit) }
         if sunset { return .init(kind: .sunset, label: "Kit · sunset", text: "Sunset: lights on, white at the front and red at the back.") }
         if let passing {
             return .init(kind: .passing, label: "Kit · coming up",
@@ -527,6 +538,7 @@ nonisolated struct BannerMessage: Equatable {
         assert(p?.kind == .passing && p?.mood == .happy && p?.text == "Red bridge", "pass-by: happy Kit, the place's name")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, sunset: true, passing: sight)?.kind == .sunset, "sunset beats a pass-by")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, sunset: true, passing: nil)?.kind == .hazard, "a hazard beats sunset")
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight, kit: "Nearest water: Tap, 40 metres.")?.kind == .kit, "Kit's answer beats a pass-by")
     }
 }
 
@@ -571,6 +583,8 @@ struct GuidanceBanner: View {
                         }
                     case .failure:
                         KitButton(title: "OK", icon: "kit-icon-check", style: .tertiary, action: onDismiss)
+                    case .kit:
+                        KitButton(title: "Got it", icon: "kit-icon-check", style: .tertiary, action: onDismiss)
                     default: EmptyView()
                     }
                 }

@@ -53,7 +53,6 @@ enum DifficultyFilter: String, CaseIterable, Identifiable {
 
 struct RouteListView: View {
     @Query(filter: #Predicate<Route> { !$0.isQuick }, sort: \Route.createdAt, order: .reverse) private var routes: [Route]
-    @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
 
     @State private var search = ""
     @State private var distance: DistanceFilter = .any
@@ -61,12 +60,6 @@ struct RouteListView: View {
     @State private var difficulty: DifficultyFilter = .any
 
     @State private var creating = false
-    /// A quick route to open once Statistics has closed.
-    @State private var pendingOpen: Route?
-    @State private var opened: Route?
-    @Environment(Trip.self) private var trip
-    @State private var showingStats = false
-    @AppStorage("statsSeenCount") private var statsSeen = 0
     @State private var showingMarks = false
     @State private var showingInterests = false
     @State private var showingSettings = false
@@ -105,27 +98,15 @@ struct RouteListView: View {
         .kitScreen()
         .navigationTitle("Routes")
         .navigationDestination(for: Route.self) { RouteDetailView(route: $0) }
-        .navigationDestination(item: $opened) { RouteDetailView(route: $0) }
-        // Ride over: back to Routes (ContentView resets the path; this push isn't on it).
-        .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .searchable(text: $search, placement: .toolbar, prompt: "Search...")
         .toolbar { toolbarItems }
         .sheet(isPresented: $creating) { CreateRouteFlow() }
         #if DEBUG
         .onAppear { if Demo.screen == "build" { creating = true } }
         #endif
-        .sheet(isPresented: $showingStats, onDismiss: openPending) {
-            StatsView { pendingOpen = $0; showingStats = false }
-        }
         .sheet(isPresented: $showingMarks) { MarksView() }
         .sheet(isPresented: $showingInterests) { InterestsSheet() }
         .sheet(isPresented: $showingSettings) { SettingsView() }
-    }
-
-    /// Opened from the main stack, so Start ride can present the ride over it.
-    private func openPending() {
-        opened = pendingOpen
-        pendingOpen = nil
     }
 
     // MARK: Pieces
@@ -158,19 +139,13 @@ struct RouteListView: View {
     @ToolbarContentBuilder
     private var toolbarItems: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
-            Button { showingStats = true; statsSeen = rides.count } label: {
-                Label("Statistics", systemImage: "chart.bar.xaxis")
-            }
-            // New rides since the stats were last opened; gone once looked at.
-            .badge(max(0, rides.count - statsSeen))
-            .onChange(of: rides.count) { _, n in if n < statsSeen { statsSeen = n } }   // a deleted ride never hides the next one
+            Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button { creating = true } label: { Label("Create route", systemImage: "plus") }
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                 Button { showingInterests = true } label: { Label("Your interests", systemImage: "heart") }
                 Button { showingMarks = true } label: { Label("Your marks", systemImage: "exclamationmark.triangle") }
             } label: { Label("More", systemImage: "ellipsis.circle") }

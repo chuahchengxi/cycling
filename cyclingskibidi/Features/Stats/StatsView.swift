@@ -14,8 +14,10 @@ struct StatsView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var quickRoutes: [Route]
-    /// Opens a quick route on the Routes screen (this sheet closes first).
+    /// Opens a quick route on the Routes screen (a sheet closes first; a tab just switches).
     var onOpenRoute: (Route) -> Void = { _ in }
+    /// As a main tab there is no sheet to dismiss, so the Done button is hidden.
+    var embedded = false
 
     @State private var window: Window = .month
     @State private var importing = false
@@ -58,7 +60,9 @@ struct StatsView: View {
             .navigationDestination(for: Ride.self) { RideDetailView(ride: $0) }
             .navigationTitle("Statistics")
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                if !embedded {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     Button(importing ? "Syncing…" : "Sync") { syncNow() }
                         .disabled(importing)

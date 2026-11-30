@@ -12,6 +12,7 @@ import SwiftUI
 nonisolated enum AppSettings {
     static let onboarded = "onboarded"
     static let warnBeep = "alarmWarnBeep"     // beep + buzz at 250 m, before an alarm takes over
+    static let dictation = "spokenDictation"  // Kit reads warnings and answers aloud; on by default
 
     /// Read outside a view (the recorder's warn callback). Missing = on.
     static func flag(_ key: String) -> Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
@@ -77,6 +78,7 @@ struct SettingsView: View {
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @AppStorage(AlertScheme.storageKey) private var scheme: AlertScheme = .kit
     @AppStorage(AppSettings.warnBeep) private var warnBeep = true
+    @AppStorage(AppSettings.dictation) private var dictation = true
     @AppStorage(AppSettings.onboarded) private var onboarded = true
     @AppStorage(RideStat.storageKey) private var rideStats = ""
 
@@ -142,10 +144,11 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("Beep and buzz before an alarm", isOn: $warnBeep)
+                    Toggle("Kit speaks (dictation)", isOn: $dictation)
                 } header: {
                     Text("Sounds")
                 } footer: {
-                    Text("The help alarm always rings, even on silent and through the loudspeaker. Other alarms flash, vibrate and speak their warning. Directions are on screen only.")
+                    Text("Turn Kit's voice off for silence: warnings and answers like the nearest water still appear on screen. The help alarm always rings, even on silent and through the loudspeaker. Directions are on screen only.")
                 }
 
                 Section {

@@ -92,9 +92,25 @@ nonisolated enum NoBike {
         return (hit, s.along, Geo.distance(line[s.index], line[s.index + 1]))
     }
 
+    /// Singapore's expressways have official short codes; the full names wrap or cut off in cards.
+    private static let shortNames: [String: String] = [
+        "Ayer Rajah Expressway": "AYE",
+        "Pan Island Expressway": "PIE", "Pan-Island Expressway": "PIE",
+        "Tampines Expressway": "TPE",
+        "Bukit Timah Expressway": "BKE",
+        "Central Expressway": "CTE",
+        "Kranji Expressway": "KJE",
+        "Seletar Expressway": "SLE",
+        "Kallang Paya Lebar Expressway": "KPE", "Kallang-Paya Lebar Expressway": "KPE",
+        "Marina Coastal Expressway": "MCE", "Marina Costal Expressway": "MCE",
+        "East Coast Parkway": "ECP"
+    ]
+    /// Display name for a no-bike way: an expressway code, or the OSM name unchanged.
+    static func shortName(_ name: String) -> String { shortNames[name] ?? name }
+
     /// The Kit card's line for a crossing (Figma v3 · 13), by what was crossed.
     static func cardText(_ d: (line: NoBikeLine?, along: Double, legLength: Double)) -> String {
-        let n = Int(d.legLength.rounded()), name = d.line?.name ?? ""
+        let n = Int(d.legLength.rounded()), name = shortName(d.line?.name ?? "")
         switch d.line?.kind {
         case "steps": return "No bike path for \(n) m, and there are steps on the way. Carry your bike, or move your end point."
         case "nobike": return "No bike path for \(n) m near \(name.isEmpty ? "a way" : name) where bikes aren't allowed. Walk the footpath, or move your end point."
@@ -155,6 +171,9 @@ nonisolated enum NoBike {
         assert(crossings(of: across, lines: kinked).count == 1, "a leg through a shared vertex is one crossing")
         assert(cardText((toy[0], 0, 120)).contains("Toy Expressway") && cardText((NoBikeLine(kind: "steps", name: "", pts: toy[0].pts), 0, 80)).contains("steps"),
                "the card names what was crossed")
+        assert(shortName("Ayer Rajah Expressway") == "AYE" && shortName("Pan-Island Expressway") == "PIE"
+               && shortName("Tampines Expressway") == "TPE" && shortName("Jalan Bahar") == "Jalan Bahar",
+               "expressways show their short codes; other ways keep their names")
         assert(crossings(inOffSegments: [], lines: toy).isEmpty)
 
         // Real data: the bundled lines know the Pan-Island Expressway, and a straight leg

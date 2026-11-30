@@ -60,6 +60,8 @@ final class RideRecorder {
     /// Set when the only reroute found needs a no-bike way (spec 6a): the old line is kept
     /// and the banner says so. Cleared when the rider rejoins or a good reroute applies.
     private(set) var rerouteBlockedReason: String?
+    /// Kit's answer to a direct question ("Nearest water"), shown with Kit's face in the guidance banner.
+    private(set) var kitNote: String?
 
     // No-bike ways (spec 6a)
     /// The no-bike entrance an off-route rider is closing on, for the full-screen alarm.
@@ -124,7 +126,7 @@ final class RideRecorder {
                         title: expressway ? "Expressway ahead: bikes not allowed" : "No bikes ahead",
                         detail: n.entrance.name.isEmpty
                             ? (expressway ? "This slip road joins an expressway." : "Bikes aren't allowed on this way.")
-                            : "This is the way onto \(n.entrance.name).",
+                            : "This is the way onto \(NoBike.shortName(n.entrance.name)).",
                         distance: n.distance, coordinate: Coord(n.entrance.coordinate))
     }
     /// "It's not there" spots, for the rest of this ride (reroutes included).
@@ -338,7 +340,7 @@ final class RideRecorder {
         track = []; distance = 0; movingSeconds = 0; speed = 0; maxSpeed = 0
         stepIndex = 0; distanceAlong = 0; offRoute = false; joinedRoute = false
         sights = []; passedSights.removeAll(); passingSight = nil
-        rerouteFailure = nil; rerouteBlockedReason = nil
+        rerouteFailure = nil; rerouteBlockedReason = nil; kitNote = nil
         noBikeAhead = nil; silencedNoBike = []; walkingThrough = nil; entranceLast = [:]; entranceAlarmed = []; noBikeLastFix = nil
         nearHazard = nil; warnedHazards.removeAll()
         obstacleAlarm = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []
@@ -787,11 +789,15 @@ final class RideRecorder {
         guard let place = Self.nearest(category, to: here, in: Discovery.places) else {
             rerouteFailed("No \(what) I know of within \(Int(Self.nearestRadius / 1000)) km."); return
         }
-        announce("Nearest \(what): \(place.name), \(Int((Geo.distance(here, place.coordinate) / 10).rounded()) * 10) metres.")
+        let answer = "Nearest \(what): \(place.name), \(Int((Geo.distance(here, place.coordinate) / 10).rounded()) * 10) metres."
+        kitNote = answer
+        announce(answer)
         reroute(avoiding: [], via: Coord(place.coordinate), failure: "Couldn't find a way to \(place.name)")
     }
 
     func dismissRerouteFailure() { rerouteFailure = nil }
+    /// Kit's answer has been read; let the banner go back to the route.
+    func dismissKitNote() { kitNote = nil }
     private func rerouteFailed(_ why: String) { rerouteFailure = why; announce(why) }
 
     /// Swap in a freshly planned route, resetting the navigation state that
@@ -830,10 +836,10 @@ final class RideRecorder {
     }
 
     /// Only safety warnings speak (no spoken directions: the rider reads the screen).
-    /// Speech still follows the silent switch.
+    /// Speech still follows the silent switch, and the rider can turn it off in Settings.
     nonisolated(unsafe) static var speechOff = false   // the launch self-checks stay quiet
     private func announce(_ text: String) {
-        guard !Self.speechOff, !text.isEmpty else { return }
+        guard !Self.speechOff, AppSettings.flag(AppSettings.dictation), !text.isEmpty else { return }
         speaker.say(text)
     }
 

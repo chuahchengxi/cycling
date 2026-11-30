@@ -226,7 +226,7 @@ struct KitAlarmedFigure: View {
 
 #Preview("Expressway") {
     KitAlarmView(alarm: KitAlarm(key: "x", kind: .noBikes(expressway: true), title: "Expressway ahead: bikes not allowed",
-                                 detail: "This is the way onto Ayer Rajah Expressway.", distance: 42, coordinate: Coord(lat: 1.29, lon: 103.78)),
+                                 detail: "This is the way onto AYE.", distance: 42, coordinate: Coord(lat: 1.29, lon: 103.78)),
                  onPrimary: {}, onSecondary: {}, onNotThere: {})
 }
 
