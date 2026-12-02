@@ -26,6 +26,9 @@ struct QuickRideView: View {
     @State private var drawing = false
     /// A route from the map builder, opened once its cover has gone.
     @State private var pendingOpen: Route?
+    @State private var showingInterests = false
+    @State private var showingMarks = false
+    @State private var showingSettings = false
 
     private var results: [Sight] {
         query.isEmpty ? [] : Discovery.search(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
@@ -53,6 +56,18 @@ struct QuickRideView: View {
         .kitScreen()
         .navigationTitle("Ride")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Where to?")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button { showingInterests = true } label: { Label("Your interests", systemImage: "heart") }
+                    Button { showingMarks = true } label: { Label("Your marks", systemImage: "exclamationmark.triangle") }
+                    Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                } label: { Label("More", systemImage: "ellipsis.circle") }
+            }
+        }
+        .sheet(isPresented: $showingInterests) { InterestsSheet() }
+        .sheet(isPresented: $showingMarks) { MarksView() }
+        .sheet(isPresented: $showingSettings) { SettingsView() }
         .navigationDestination(item: $opened) { RouteDetailView(route: $0) }
         // Ride over: back to this tab's start.
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
