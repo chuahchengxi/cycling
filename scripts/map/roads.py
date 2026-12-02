@@ -1,7 +1,7 @@
 """Bundled road network for offline routing: cyclable OSM ways in Singapore as a
 compact directed graph. Build time only; see extract.py for the input.
 
-    python -I scripts/map/roads.py layers.pickle
+    python -I scripts/map/roads.py layers.pickle [--datamall datamall/]
 
 Output cyclingskibidi/roads.bin, little-endian (must match RoadGraph.swift):
     "RDG2", n:u32, m:u32,
@@ -9,7 +9,13 @@ Output cyclingskibidi/roads.bin, little-endian (must match RoadGraph.swift):
     to:u32[m], len:u16[m] (half-metres), cls:u8[m], flags:u8[m]
 Classes: 0 cycleway, 1 path/footway, 2 minor road, 3 tertiary, 4 secondary,
 5 primary, 6 trunk. Expressways and steps are left out: no cycling there.
-Flags (EdgeFlags in the app): 1 footpath, 2 barrier, 4 narrow (< 1.2 m), 8 lit, 16 unlit.
+Flags (EdgeFlags in the app): 1 footpath, 2 barrier, 4 narrow (< 1.2 m), 8 lit, 16 unlit,
+32 LTA cycling path.
+
+With --datamall DIR (scripts/datamall/pull.py), paths (classes 0-1) are checked against LTA's
+CyclingPath and Footpath layers; the closer one decides. Along an LTA cycling path: flag 32,
+never a footpath. Along an LTA footpath: a footpath, unless OSM says it's a cycleway or
+signed for bicycles (park connectors aren't in LTA's cycling layer). Roads are left alone.
 
 Also writes cyclingskibidi/walk.bin, the same format: every way a person may walk
 (steps included), every edge both ways, flags 0. Read by RoadNetwork.walkGraph().
@@ -71,7 +77,52 @@ def walkable(tags):
     if tags.get("access") in ("private", "no") and tags.get("foot") not in ("yes", "designated", "permissive"): return False
     return True
 
-FOOTWAY, BARRIER, NARROW, LIT, UNLIT = 1, 2, 4, 8, 16
+FOOTWAY, BARRIER, NARROW, LIT, UNLIT, LTA_CYCLING = 1, 2, 4, 8, 16, 32
+MAYFOOT = 128         # build-time only: OSM doesn't say bicycles may use this path; never written
+LTA_TOL = 3.0         # ponytail: metres from an LTA line; tune with datamall/review/paths.geojson
+CYCLEWAY_TOL = 5.0    # an OSM cycleway is often drawn between LTA's cycling path and footpath lines
+
+def lta_flags(f, c, dc, df):
+    """Flags after LTA: dc/df the edge's mean distance to a cycling path/footpath it runs along, or None.
+    An OSM cycleway along an LTA cycling path is one, whatever footpath LTA draws beside it (a shared
+    corridor is two LTA lines, one OSM line). An OSM footway or path goes to the closer LTA line."""
+    if dc is not None and (c == 0 or df is None or dc <= df): return (f | LTA_CYCLING) & ~FOOTWAY
+    if df is not None and f & MAYFOOT: return f | FOOTWAY
+    return f
+
+def lta_paths(kept, edges, root):
+    """Applies lta_flags to every path edge. Prints counts and writes a review sample."""
+    import json, random
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import match, shp, svy21
+    def index(layer): return match.Index([part for g, _ in shp.read(shp.path(layer, root)) for part in g])
+    cyc, foot = index("CyclingPath"), index("Footpath")
+    xy = [svy21.from_wgs84(lat, lon)[::-1] for lon, lat in kept]
+    memo, out, km = {}, [], defaultdict(float)
+    for a, b, d, c, f in edges:
+        if c <= 1:
+            k = (min(a, b), max(a, b))
+            if k not in memo:
+                memo[k] = (match.along(cyc, xy[a], xy[b], CYCLEWAY_TOL if c == 0 else LTA_TOL), match.along(foot, xy[a], xy[b], LTA_TOL))
+            g = lta_flags(f, c, *memo[k])
+            if a < b:   # count each way once (km of path)
+                if f & FOOTWAY and not g & FOOTWAY: km["footpath -> LTA cycling"] += d / 2000
+                if g & FOOTWAY and not f & FOOTWAY: km["path -> LTA footpath"] += d / 2000
+                if g & LTA_CYCLING: km["LTA cycling, total"] += d / 2000
+            f = g
+        out.append((a, b, d, c, f))
+    for name, v in km.items(): print(f"  {name}: {v:.0f} km")
+    lta_km = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for g, _ in shp.read(shp.path("CyclingPath", root)) for part in g for p, q in zip(part, part[1:])) / 1000
+    print(f"  LTA cycling path: {lta_km:.0f} km in the layer, {km['LTA cycling, total'] / max(lta_km, 1):.0%} matched to OSM paths")
+    rnd, feats = random.Random(1), []
+    for name, test in (("lost footpath", lambda f, g: f & FOOTWAY and not g & FOOTWAY), ("gained footpath", lambda f, g: g & FOOTWAY and not f & FOOTWAY)):
+        hits = [(a, b) for (a, b, _, _, f), (_, _, _, _, g) in zip(edges, out) if a < b and test(f, g)]
+        for a, b in rnd.sample(hits, min(200, len(hits))):
+            feats.append({"type": "Feature", "properties": {"change": name},
+                          "geometry": {"type": "LineString", "coordinates": [list(kept[a]), list(kept[b])]}})
+    os.makedirs(os.path.join(root, "review"), exist_ok=True)
+    json.dump({"type": "FeatureCollection", "features": feats}, open(os.path.join(root, "review", "paths.geojson"), "w"))
+    return out
 
 def way_flags(tags):
     """Flags that hold for the whole way (barriers are per node, added per edge)."""
@@ -96,6 +147,13 @@ def check():
     assert way_flags({"highway": "cycleway", "width": "1.0 m", "lit": "yes"}) == NARROW | LIT
     assert way_flags({"highway": "path", "width": "2", "lit": "no"}) == UNLIT
     assert way_flags({"highway": "residential", "width": "wide"}) == 0, "an unreadable width is ignored"
+    # LTA: the closer layer decides; OSM's bicycle permission beats an LTA footpath.
+    assert lta_flags(FOOTWAY, 1, 0.5, None) == LTA_CYCLING, "an OSM footway along an LTA cycling path"
+    assert lta_flags(FOOTWAY | MAYFOOT, 1, 1.5, 0.4) == FOOTWAY | MAYFOOT, "a footway nearer the footpath beside it"
+    assert lta_flags(0, 0, 1.5, 0.4) == LTA_CYCLING, "a cycleway between LTA's two lines of a shared path"
+    assert lta_flags(MAYFOOT, 1, None, 0.5) == MAYFOOT | FOOTWAY, "an OSM path along an LTA footpath"
+    assert lta_flags(0, 0, None, 0.5) == 0, "an OSM cycleway or signed path stays rideable"
+    assert lta_flags(LIT, 1, None, None) == LIT
     assert walkable({"highway": "steps"})
     assert walkable({"highway": "footway", "bicycle": "no"})
     assert not walkable({"highway": "motorway"})
@@ -112,6 +170,7 @@ def check():
 def main():
     if sys.argv[1] == "--check": return check()
     L = pickle.load(open(sys.argv[1], "rb"))
+    dm = sys.argv[sys.argv.index("--datamall") + 1] if "--datamall" in sys.argv else None
     barriers = L["barriers"]
     ways = []
     for tags, pts, refs in L["roads"]:
@@ -119,11 +178,14 @@ def main():
         c = CLASS[tags["highway"]]
         ow = tags.get("oneway", "no")
         if c < 2 or tags.get("oneway:bicycle") == "no": ow = "no"
-        ways.append((c, ow, pts, refs, way_flags(tags)))
+        may_foot = MAYFOOT if c == 1 and tags.get("bicycle") not in ("yes", "designated") else 0
+        ways.append((c, ow, pts, refs, way_flags(tags) | may_foot))
 
     kept, edges, sizes = build_graph(ways, barriers)
+    if dm: edges = lta_paths(kept, edges, dm)
+    edges = sorted((a, b, d, c, f & ~MAYFOOT) for a, b, d, c, f in edges)   # the same order as without MAYFOOT
     write_graph(OUT, kept, edges)
-    for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT)):
+    for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT), ("LTA cycling", LTA_CYCLING)):
         print(f"  {name}: {sum(1 for e in edges if e[4] & bit)} edges")
     print(f"{len(kept)} nodes, {len(edges)} directed edges, {len(sizes)} components (largest {max(sizes)}), {os.path.getsize(OUT)} bytes")
 

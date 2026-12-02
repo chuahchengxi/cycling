@@ -85,6 +85,8 @@ nonisolated struct EdgeFlags: OptionSet, Sendable {
     static let narrow  = EdgeFlags(rawValue: 1 << 2)   // tagged narrower than 1.2 m
     static let lit     = EdgeFlags(rawValue: 1 << 3)
     static let unlit   = EdgeFlags(rawValue: 1 << 4)
+    /// On LTA's map of cycling paths (DataMall): never a footpath, whatever OSM says.
+    static let ltaCycling = EdgeFlags(rawValue: 1 << 5)
 }
 
 /// "What do you ride?" Sets the legal ways a route may use (LTA rules) and the pace.

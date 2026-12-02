@@ -69,14 +69,16 @@ Not used: `RoadHump` (3,779 lines, geometry only) is a road-surface detail for d
 - `svy21.to_wgs84(n, e) -> (lat, lon)` and `svy21.from_wgs84(lat, lon) -> (n, e)`: Transverse Mercator on WGS84 (a = 6378137, 1/f = 298.257223563), origin 1°22′00″N 103°50′00″E, k0 = 1.0, false northing 38744.572, false easting 28001.642.
 - `load(layer) -> list[(geometry in (lat, lon), attrs)]`: reads and converts in one step, and asserts the layer's expected fields exist (Review Focus 5).
 
-- [ ] **Step 1: Failing checks** (`python3 -I scripts/datamall/svy21.py --check`, `shp.py --check`):
+- [x] **Step 1: Failing checks** (`python3 -I scripts/datamall/svy21.py --check`, `shp.py --check`):
   - `to_wgs84(38744.572, 28001.642)` is within 1e-7° of (1.366666…, 103.833333…).
   - `from_wgs84(*to_wgs84(n, e))` round-trips within 1 mm at four corners of Singapore's SVY21 box (N 22,000–50,200, E 3,000–50,100).
   - `shp.read` on a tiny polyline and polygon built in the check (a struct-packed fixture, not a download) returns the right parts, rings and attributes.
-- [ ] **Step 2: Implement** `svy21.py`, `shp.py` and `pull.py`. The pull fails clearly on an unset key, on 401/403, and on a missing `Link`.
-- [ ] **Step 3: Pull.** The user runs it in their own terminal: `read -s LTA_ACCOUNT_KEY && export LTA_ACCOUNT_KEY && python3 -I scripts/datamall/pull.py`. Expected: ten folders, each with a `fetched.txt`. Then a cross-dataset check, `python3 -I scripts/datamall/shp.py --real`: every `TrainStationExit` named HILLVIEW lies within 150 m of `bikeparking.json`'s "HILLVIEW MRT A1" (that file is WGS84 from LTA, so a wrong conversion shows up as hundreds of metres or more). (Review Focus 4)
-- [ ] **Step 4: Licence.** Read DataMall's Terms of Use and Open Data Licence pages (`datamall.lta.gov.sg`). Record in `scripts/datamall/README.md` which licence covers the geospatial layers and the exact attribution wording. If it isn't the Singapore Open Data Licence, stop and tell the user before shipping any derived data.
-- [ ] **Step 5: Commit.** `git commit -m "feat(datamall): pull DataMall map layers, read SHP, convert SVY21"`.
+- [x] **Step 2: Implement** `svy21.py`, `shp.py` and `pull.py`. The pull fails clearly on an unset key, on 401/403, and on a missing `Link`.
+- [x] **Step 3: Pull.** The user runs it in their own terminal: `read -s LTA_ACCOUNT_KEY && export LTA_ACCOUNT_KEY && python3 -I scripts/datamall/pull.py`. Expected: ten folders, each with a `fetched.txt`. Then a cross-dataset check, `python3 -I scripts/datamall/shp.py --real`: every `TrainStationExit` named HILLVIEW lies within 150 m of `bikeparking.json`'s "HILLVIEW MRT A1" (that file is WGS84 from LTA, so a wrong conversion shows up as hundreds of metres or more). (Review Focus 4)
+- [x] **Step 4: Licence.** Read DataMall's Terms of Use and Open Data Licence pages (`datamall.lta.gov.sg`). Record in `scripts/datamall/README.md` which licence covers the geospatial layers and the exact attribution wording. If it isn't the Singapore Open Data Licence, stop and tell the user before shipping any derived data.
+- [x] **Step 5: Commit.** `git commit -m "feat(datamall): pull DataMall map layers, read SHP, convert SVY21"`.
+
+**As built (d212a10):** the pull uses the public static-data page by default (no key needed; layer IDs are matched to the page's dated zip names), and uses the API only when `LTA_ACCOUNT_KEY` is set. SVY21 matches LTA's own CyclingPath KML to 0.0 m. Every DataMall dataset is under the Singapore Open Data Licence v1.0, and the notice must include a **link** to the licence (README). The current bike-parking credit lacks the link, so Finish fixes it too.
 
 ### Task 1: Cycling paths and footpaths from LTA (roads.bin)
 
@@ -96,14 +98,16 @@ Not used: `RoadHump` (3,779 lines, geometry only) is a road-surface detail for d
   - Everything else keeps OSM's flags.
 - `BikeType.walks` is unchanged (it reads `.footway`). `.ltaCycling` is informational: the map and brief can say "LTA cycling path".
 
-- [ ] **Step 1: Failing checks** in `match.py --check` and `roads.py --check`:
+- [x] **Step 1: Failing checks** in `match.py --check` and `roads.py --check`:
   - A 40 m edge on a cycling path → along. The same edge 2 m to the side, parallel to it → **not** along at tol 1.5 m. Pick the tolerance that passes both with a 2 m-apart fixture (Review Focus 1), then set it.
   - An edge crossing the line at 90° → not along.
   - The flag rules above on fixture edges: an OSM footway along an LTA cycling path loses FOOTWAY; an OSM `path` along an LTA footpath gains it; a residential road along an LTA footpath (a pavement drawn as the road) doesn't.
-- [ ] **Step 2: Implement** the matching and wire it into `roads.py` behind `--datamall`. Without it, output is byte-identical to today.
-- [ ] **Step 3: Rebuild:** `.venv/bin/python -I scripts/map/roads.py layers.pickle --datamall datamall/`. Print the edges that lost FOOTWAY, the edges that gained it, the `.ltaCycling` edges, and the km of LTA cycling path that matched no OSM edge (gaps to report, not fix). Write `datamall/review/paths.geojson` with 200 random flips each way.
-- [ ] **Step 4: `RoadGraph.selfCheckLTAPaths()`:** a real LTA cycling-path stretch, picked in Step 3 and written into the check, routes for a PAB with no walked runs. The existing `Bike check: PAB Jurong East → Clementi` still passes. Footpath share: at least 1 edge on a known LTA footpath is `.footway`.
-- [ ] **Step 5: Build, run the self-checks, commit** the code, then `data: roads.bin with LTA cycling paths and footpaths <date>` with the counts.
+- [x] **Step 2: Implement** the matching and wire it into `roads.py` behind `--datamall`. Without it, output is byte-identical to today.
+- [x] **Step 3: Rebuild:** `.venv/bin/python -I scripts/map/roads.py layers.pickle --datamall datamall/`. Print the edges that lost FOOTWAY, the edges that gained it, the `.ltaCycling` edges, and the km of LTA cycling path that matched no OSM edge (gaps to report, not fix). Write `datamall/review/paths.geojson` with 200 random flips each way.
+- [x] **Step 4: `RoadGraph.selfCheckLTAPaths()`:** a real LTA cycling-path stretch, picked in Step 3 and written into the check, routes for a PAB with no walked runs. The existing `Bike check: PAB Jurong East → Clementi` still passes. Footpath share: at least 1 edge on a known LTA footpath is `.footway`.
+- [x] **Step 5: Build, run the self-checks, commit** the code, then `data: roads.bin with LTA cycling paths and footpaths <date>` with the counts.
+
+**As built:** "closer LTA line wins" held only for OSM footways and paths. 93 km of OSM cycleways lie between LTA's two lines of a shared corridor (cycling path and footpath, under 3 m each side), so for an OSM cycleway any LTA cycling path within 5 m confirms it. Only paths (classes 0-1) change; roads never do. OSM cycleways and paths signed for bicycles never become footpaths, so park connectors stay rideable. Result: 310 of LTA's 382 km matched (81%), 17 km of OSM footway became LTA cycling path, and 22 km of OSM path became footpath. Self-check: `RoadNetwork.selfCheckLTAPaths` (16,246 LTA cycling edges). roads.bin is byte-identical without `--datamall`.
 
 ### Task 2: Signalled crossings from LTA traffic lights (hazards.json)
 

@@ -416,6 +416,22 @@ enum RoadNetwork {
         print("Walk check: \(Int(len)) m Merlion → Raffles Place (\(Int(crow)) m crow), \(Int(Date.now.timeIntervalSince(t0) * 1000)) ms")
     }
 
+    /// Real edges roads.py changed from LTA's layers (datamall/review/paths.geojson).
+    static func selfCheckLTAPaths() async {
+        guard let g = await graph() else { return assertionFailure("roads.bin missing or unreadable") }
+        func flags(_ a: Coord, _ b: Coord) -> EdgeFlags? { g.node(at: a).flatMap { u in g.node(at: b).flatMap { g.edgeFlags(u, $0) } } }
+        // An OSM footway on LTA's cycling path (Rochor Canal): a PAB rides it.
+        let cyc = flags(Coord(lat: 1.312002, lon: 103.853208), Coord(lat: 1.311962, lon: 103.853259))
+        assert(cyc?.contains(.ltaCycling) == true && cyc?.contains(.footway) == false, "LTA cycling path edge: \(String(describing: cyc))")
+        assert(cyc.map { !BikeType.pab.walks($0) } == true, "a PAB rides an LTA cycling path")
+        // An OSM path on LTA's footpath (Punggol): a PAB pushes.
+        let foot = flags(Coord(lat: 1.39023, lon: 103.89647), Coord(lat: 1.390199, lon: 103.896404))
+        assert(foot?.contains(.footway) == true, "LTA footpath edge: \(String(describing: foot))")
+        let n = (0..<g.flags.count).filter { g.flags[$0].contains(.ltaCycling) }.count
+        assert(n > 5_000, "only \(n) LTA cycling edges: was roads.bin built with --datamall?")
+        print("LTA paths check: \(n) LTA cycling edges")
+    }
+
     static func selfCheck() async {
         guard let g = await graph() else { return assertionFailure("roads.bin missing or unreadable") }
         assert(g.nodeCount > 100_000, "road graph too small: \(g.nodeCount)")
