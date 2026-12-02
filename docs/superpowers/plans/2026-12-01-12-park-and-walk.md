@@ -66,7 +66,7 @@
 - [x] **Step 4: Implement `BikeParking.swift`.** Names are tidied in `decode` (`displayName`): postal-code ids → "Bike racks", `_YB` → "… (yellow box)", title case keeping codes and acronyms. Load is ~160 ms (debug), so call `bundled()` off the main actor (Task 3's async `choose` does). Load once like `Hazards.cached` (`Routing/Hazards.swift:52`). For `near`, a bounding-box prefilter, then `Geo.distance`. A linear scan is fine; mark it `// ponytail: linear scan, cell index if spots grow past ~20k`.
 - [x] **Step 5: Attribution (licence requirement).** In `CreditsView` (`MarksView.swift:116`), add `creditGroup("Bike parking")` with: "Contains information from Bicycle Parking accessed on {BikeParking.fetched} from LTA DataMall, which is made available under the terms of the Singapore Open Data Licence version 1.0."
 - [x] **Step 6: Build, run the self-checks.** Expected: `** BUILD SUCCEEDED **` and the app stays alive.
-- [ ] **Step 7: Commit.** `git add scripts/parking cyclingskibidi/bikeparking.json cyclingskibidi/Routing/BikeParking.swift cyclingskibidi/App/cyclingskibidiApp.swift cyclingskibidi/Features/Marks/MarksView.swift && git commit -m "feat(parking): bundle LTA DataMall bike parking"`. Before committing, check that `git diff --cached` contains no key.
+- [x] **Step 7: Commit.** `git add scripts/parking cyclingskibidi/bikeparking.json cyclingskibidi/Routing/BikeParking.swift cyclingskibidi/App/cyclingskibidiApp.swift cyclingskibidi/Features/Marks/MarksView.swift && git commit -m "feat(parking): bundle LTA DataMall bike parking"`. Before committing, check that `git diff --cached` contains no key.
 
 ### Task 2: Walking graph and walk routing
 
@@ -191,8 +191,9 @@
 **Interfaces:**
 - Consumes: `BikeParking.bundled()` from Task 1.
 
-- [ ] **Step 1: Write the self-check (failing).** Take the bundled spot nearest Hillview MRT (1.3627, 103.7674). `Discovery.search("bike parking", near:)` returns that spot's name exactly once.
-- [ ] **Step 2: Implement it.**
+- [x] **Step 1: Write the self-check (failing).** Take the bundled spot nearest Hillview MRT (1.3627, 103.7674). `Discovery.search("bike parking", near:)` returns that spot's name exactly once.
+- [x] **Step 2: Implement it.**
   - `Discovery` stops showing `places.json`'s `bikeParking` entries. Instead it adds one `Sight(category: "bikeParking")` per `BikeParking.bundled()` spot, named with its racks and cover, so the same spot never shows twice.
   - Build, run the self-checks.
-- [ ] **Step 3: Commit.** `git commit -m "feat(parking): LTA bike parking in search and on the map"`
+  - As built: racks and cover go in `Sight.address` ("30 racks · covered"), shown on Ride-tab parking results. Places grew 10k → 36k, so search text is now built once (`searchIndex`): 37 ms a search in debug, after a 157 ms first build. `RoutePlace.name` skips parking, or every end would read "Near Bike racks". `-demo:ride-search-parking` shows the results.
+- [x] **Step 3: Commit.** `git commit -m "feat(parking): LTA bike parking in search and on the map"`

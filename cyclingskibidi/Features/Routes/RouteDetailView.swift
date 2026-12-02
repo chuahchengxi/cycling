@@ -379,7 +379,9 @@ enum RoutePlace {
     }
 
     static func name(_ c: Coord) async -> String {
-        let near = Discovery.places.min { Geo.distance($0.coordinate, c.cl) < Geo.distance($1.coordinate, c.cl) }
+        // Not bike parking: 26k racks would make every end "Near Bike racks".
+        let near = Discovery.places.lazy.filter { $0.category != "bikeParking" }
+            .min { Geo.distance($0.coordinate, c.cl) < Geo.distance($1.coordinate, c.cl) }
         return near.map { "Near \($0.name)" } ?? String(format: "%.5f, %.5f", c.lat, c.lon)
     }
 }
