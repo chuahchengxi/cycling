@@ -106,6 +106,7 @@ struct RouteDetailView: View {
         .sensoryFeedback(.selection, trigger: showEnds)
         #if DEBUG
         .onAppear { if Demo.screen == "detail-ends" { showEnds = true } }
+        .task { if Demo.screen == "ride-park-go" { try? await Task.sleep(for: .seconds(2)); start() } }
         .task { if Demo.screen == "detail-tap" { try? await Task.sleep(for: .seconds(2)); tapped = route.sights.first } }
         #endif
         // The floating MapTopBar is the only bar here: the native one would draw a second title and Back.

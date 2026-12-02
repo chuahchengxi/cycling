@@ -195,6 +195,25 @@ final class RideRecorder {
     /// Called when the rider has left the route and a new line is needed.
     var onReroute: ((RoutePlan) -> Void)?
 
+    // MARK: Park and walk
+
+    enum Stage: Equatable { case riding, walking }
+    private(set) var stage: Stage = .riding
+    /// The walk on from the bike parking (`Route.walkLeg`), if this trip parks and walks.
+    private(set) var walkLeg: WalkLeg?
+    private(set) var arrived = false
+    private var parkAnnounced = false
+    /// Re-plans the walk when the rider strays off it; a seam for the checks.
+    var walkReplan: (Coord, Coord) async -> [Coord]? = { await RoadNetwork.walk($0, $1) }
+    /// The walk line changed (a walk re-plan), for the map.
+    var onWalkLine: (([Coord]) -> Void)?
+    static let parkRadius = 30.0, arriveRadius = 20.0
+    /// Riding, with a walk to come, and within `parkRadius` of the parking: show the park card.
+    var atParking: Bool {
+        guard stage == .riding, let walkLeg, let here = location else { return false }
+        return Geo.distance(here, walkLeg.parking.coord.cl) <= Self.parkRadius
+    }
+
     // MARK: - Lifecycle
 
     func load(route: Route) {
@@ -226,6 +245,65 @@ final class RideRecorder {
         obstacleAlarm = nil; warnedAlarms = []; shownAlarms = []
         refreshAlarmZones()
         sunsetNudged = false
+        walkLeg = route.walkLeg; stage = .riding; arrived = false; parkAnnounced = false
+    }
+
+    /// Locked up: follow the walk to the place. Ride stats stop here (`consume`), and the
+    /// ride-only checks (hazards, no-bike, alarms, picks, falls) don't run on foot.
+    func startWalking() {
+        guard stage == .riding, let leg = walkLeg else { return }
+        stage = .walking
+        endFall(stopMonitor: true)
+        useWalkLine(leg.polyline, steps: leg.steps)
+        pinsAhead = [leg.destination]
+        plannedDuration = leg.distance / (5000.0 / 3600)
+        rollingSpeed = 0
+        sights = []; passingSight = nil
+        nearHazard = nil; obstacleAlarm = nil; noBikeAhead = nil; walkingThrough = nil
+        footpaths = []; walkZones = []; alarmZones = []; lineHazards = []
+    }
+
+    private func useWalkLine(_ line: [Coord], steps: [StoredStep]) {
+        polyline = line.coordinates
+        cumulative = Geo.cumulative(polyline)
+        self.steps = steps
+        stepIndex = 0; distanceAlong = 0; searchIndex = 0
+        offRoute = false; offRouteStreak = 0; joinedRoute = false
+    }
+
+    private func followWalk(_ fix: CLLocationCoordinate2D) {
+        guard let leg = walkLeg else { return }
+        if !arrived, Geo.distance(fix, leg.destination.cl) <= Self.arriveRadius {
+            arrived = true
+            announce("You've arrived at \(leg.destinationName)")
+        }
+        guard polyline.count >= 2, let s = Geo.snap(fix, to: polyline, cumulative: cumulative) else { return }
+        searchIndex = s.index
+        distanceAlong = s.along
+        snapped = s.lateral < 40 ? s.coordinate : fix
+        course = s.course
+        advanceSteps(to: s.along)
+        if s.lateral > 40 {
+            // No joining grace: the walk starts where the rider locked up.
+            offRouteStreak += 1
+            if offRouteStreak >= 3, !offRoute, !arrived { offRoute = true; replanWalk(from: fix, to: leg.destination) }
+        } else {
+            offRouteStreak = 0
+            offRoute = false
+        }
+    }
+
+    /// Off the walk: a new walk to the place on walk.bin, never the bike router to the parking.
+    private func replanWalk(from fix: CLLocationCoordinate2D, to destination: Coord) {
+        guard !rerouting else { return }
+        rerouting = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.rerouting = false }
+            guard let line = await self.walkReplan(Coord(fix), destination), line.count > 1, self.stage == .walking else { return }
+            self.useWalkLine(line, steps: PCNRouting.steps(from: line, roads: await RoadNetwork.walkGraph()))
+            self.onWalkLine?(line)
+        }
     }
 
     func start() {
@@ -243,7 +321,7 @@ final class RideRecorder {
         lastFixAt = nil
         let sensitivity = loadProfile().fallSensitivity
         if let startSensors { startSensors(sensitivity) } else {
-            fallMonitor.start(sensitivity: sensitivity) { [weak self] in self?.fallDetected() }
+            if stage == .riding { fallMonitor.start(sensitivity: sensitivity) { [weak self] in self?.fallDetected() } }
             listen()
         }
     }
@@ -346,6 +424,7 @@ final class RideRecorder {
         obstacleAlarm = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []
         // A ride cannot inherit the previous ride's pace or distance.
         rollingSpeed = 0; lastRecorded = nil; offRouteStreak = 0
+        stage = .riding; walkLeg = nil; arrived = false; parkAnnounced = false
     }
 
     static let singapore = Coord(lat: 1.3521, lon: 103.8198)
@@ -417,6 +496,12 @@ final class RideRecorder {
 
         let raw = max(0, loc.speed)
         guard phase == .running else { return }   // a paused phone in a car must not set maxSpeed
+        if stage == .walking {   // walking isn't riding: no distance, max speed, moving time or track
+            speed = raw
+            rollingSpeed = rollingSpeed == 0 ? raw : rollingSpeed * 0.8 + raw * 0.2
+            followWalk(loc.coordinate)
+            return
+        }
         speed = raw
         maxSpeed = max(maxSpeed, raw)
         // Exponential average, so the ETA does not lurch at every traffic light.
@@ -493,6 +578,10 @@ final class RideRecorder {
         }
         checkNoBike(at: fix)
         checkAlarms(at: fix, speed: speed)
+        if atParking, !parkAnnounced, let leg = walkLeg {
+            parkAnnounced = true
+            announce("\(leg.parkLine). \(leg.walkLine)")
+        }
     }
 
     /// The banner always shows the turn the rider is riding towards, so the
@@ -1154,6 +1243,56 @@ final class RideRecorder {
     /// The bugs this guards: a reroute mid-ride kept the old route's ETA, and
     /// a reset between rides kept the old ride's rolling pace and last GPS
     /// fix — so a new ride could inherit a prior ride's pace or distance.
+    /// Park and walk (plan 12 Task 4): the park card, walking without ride stats, walk re-plans, arrival.
+    static func selfCheckWalk() async {
+        let m = 1 / PCNGraph.metresPerDegree
+        func at(_ north: Double, east: Double = 0) -> Coord { Coord(lat: 1.30 + north * m, lon: 103.80 + east * m) }
+        // Ride north 1 km to the parking, then walk 300 m on north to the place.
+        let parking = ParkingSpot(name: "Racks", lat: at(1000).lat, lon: at(1000).lon, racks: 8, sheltered: true)
+        let walk = (0...6).map { at(1000 + Double($0) * 50) }
+        let leg = WalkLeg(parking: parking, destination: at(1300), destinationName: "Cafe", polyline: walk,
+                          steps: PCNRouting.steps(from: walk), distance: 300)
+        var plan = RoutePlan(); plan.polyline = [at(0), at(1000)]; plan.walk = leg
+        let route = Route.make(name: "t", mode: .fast, waypoints: [at(0), at(1000)], plan: plan)
+
+        let r = RideRecorder()
+        r.startSensors = { _ in }; r.loadProfile = { RiderProfile() }; r.saveProfile = { _ in }
+        var t = Date.now
+        func fix(_ c: Coord, speed: Double = 4) {
+            t += 10
+            r.consume(CLLocation(coordinate: c.cl, altitude: 5, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: speed, timestamp: t))
+        }
+        r.load(route: route)
+        r.start()
+        for n in stride(from: 0.0, through: 950, by: 50) { fix(at(n)) }
+        assert(!r.atParking, "40+ m short of the parking: no card yet")
+        fix(at(975))
+        assert(r.atParking, "25 m from the parking: the card")
+        let (distance, moving, maxSpeed, track) = (r.distance, r.movingSeconds, r.maxSpeed, r.track.count)
+
+        var bikeRerouted = false, replanned: (Coord, Coord)?
+        r.onReroute = { _ in bikeRerouted = true }
+        r.walkReplan = { a, b in replanned = (a, b); return [a, b] }
+        r.startWalking()
+        assert(r.stage == .walking && !r.atParking && r.routeLength > 290, "walking follows the walk line")
+        // A marked hazard on the walk: ride warnings stay quiet on foot.
+        r.hazards = [Obstacle(kind: .pothole, at: at(1100).cl)]
+        for n in stride(from: 1000.0, through: 1200, by: 50) { fix(at(n), speed: 9) }
+        assert(r.distance == distance && r.movingSeconds == moving && r.maxSpeed == maxSpeed && r.track.count == track,
+               "walking adds nothing to the ride's stats")
+        assert(r.nearHazard == nil, "no hazard warnings while walking")
+        // Three fixes 100 m off the walk: a walk re-plan to the place, never a bike reroute. (Review Focus 4)
+        for _ in 0..<3 { fix(at(1200, east: 100)) }
+        try? await Task.sleep(for: .milliseconds(300))
+        assert(replanned?.1 == leg.destination && !bikeRerouted, "off the walk: walkReplan to the place, not the bike router")
+        assert(!r.arrived)
+        fix(at(1285))
+        assert(r.arrived, "15 m from the place: arrived")
+        r.reset()
+        assert(r.stage == .riding && !r.arrived && r.walkLeg == nil, "reset clears the walk")
+        print("RideRecorder walk check passed")
+    }
+
     static func selfCheckState() {
         let r = RideRecorder()
 

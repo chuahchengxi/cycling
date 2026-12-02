@@ -71,6 +71,7 @@ struct cyclingskibidiApp: App {
         Routing.selfCheck()
         RideRecorder.speechOff = true
         RideRecorder.selfCheckState()
+        Task { await RideRecorder.selfCheckWalk() }
         RideRecorder.selfCheckNoBike()
         RideRecorder.selfCheckAlarms()
         RideRecorder.selfCheckSunset()

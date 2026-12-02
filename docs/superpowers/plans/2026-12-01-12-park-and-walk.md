@@ -162,24 +162,25 @@
   - `func startWalking()`: the stage becomes `.walking`. It swaps `polyline`, `cumulative` and `steps` to the leg's, resets `stepIndex`, `distanceAlong`, `searchIndex` and `offRoute`, and clears `nearHazard`, `obstacleAlarm` and `passingSight`.
   - `RideRecorder.walkReplan: (Coord, Coord) async -> [Coord]?`, which defaults to `RoadNetwork.walk` and is a seam for the checks.
 
-- [ ] **Step 1: Write `RideRecorder.selfCheckWalk()` (failing), feeding fixes the way `selfCheckState` does.**
+- [x] **Step 1: Write `RideRecorder.selfCheckWalk()` (failing), feeding fixes the way `selfCheckState` does.**
   - Load a route with a 2-point ride line and a walk leg. A fix 25 m from the ride end → `atParking == true`; at 40 m → `false`.
   - After `startWalking()`, feed fixes 50 m apart along the walk. `distance`, `movingSeconds`, `maxSpeed` and the `track` count are unchanged from the moment walking started.
   - While walking, a fix 15 m from `walkLeg.destination` → `arrived == true`.
   - While walking, 3 off-route fixes → `walkReplan` is called with `(fix, walkLeg.destination)`, and the bike `Routing.plan` reroute is **not** called. Assert via a flag set in a stubbed `onReroute`. *(Review Focus 4.)*
   - While walking, hazard, no-bike, alarm and Kit-pick checks don't fire: put a bundled-style hazard on the walk line, and `nearHazard` stays nil.
   - `reset()` returns `stage` to `.riding` and sets `arrived` to `false`.
-- [ ] **Step 2: Implement it in `RideRecorder`.**
+- [x] **Step 2: Implement it in `RideRecorder`.**
   - In the fix handler, when `stage == .walking`, skip stat accrual and the ride-only checks.
   - Off-route while walking calls `walkReplan`. Its line replaces `polyline` and its steps come from `PCNRouting.steps`.
   - Arrival sets `arrived` and announces `"You've arrived at {destinationName}"` once.
   - Fall detection stops on `startWalking()` (`endFall(stopMonitor: true)`).
   - Build, run the self-checks. Expected: they pass.
-- [ ] **Step 3: Update `NavigateView`.**
+- [x] **Step 3: Update `NavigateView`.**
   - While `atParking`, show a KitBubble card: `"Park here: …"` / `"Lock up, then walk {n} min to {place}."`, with a primary `"Start walking"` → `recorder.startWalking()`. The voice says the card text once.
   - While walking, the banner shows the walking turn, and the stats row shows only distance to go and arrival.
   - On `arrived`, show `"You've arrived at {place}"` with a Done button that calls the existing `end()` (`NavigateView.swift:437`).
   - Build. Check it in the simulator with a simulated GPX along a quick route that has parking: the card shows, walking turns appear, and arrival ends the trip. The saved Ride's distance equals the ridden part only.
+  - As built: `-demo:ride-park-go` plans to Chinatown and starts the ride; moving the sim to the parking shows the card (checked). Walking, re-plan and arrival are covered by `selfCheckWalk()` feeding real `consume()` fixes, not by tapping through the sim. `atParking` measures to the parking spot itself (same as the ride end, and still right after a bike reroute).
 - [ ] **Step 4: Commit.** `git commit -m "feat(walk): walk turn-by-turn from the bike parking to the door"`
 
 ### Task 5: Bike parking in search and on the map

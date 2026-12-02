@@ -85,6 +85,8 @@ struct NavigateView: View {
                 sideButtons.padding(.bottom, geo.safeAreaInsets.bottom + Self.collapsedSheet + 12)
             }
             .overlay { tappedSightCard }
+            .overlay(alignment: .bottom) { parkCard.padding(.bottom, geo.safeAreaInsets.bottom + Self.collapsedSheet + 12) }
+            .overlay { arrivedCard }
             .overlay { kitAlarm }
             .overlay { fallOverlay }
             .overlay(alignment: .bottom) { if placing { placementBar } }
@@ -95,6 +97,8 @@ struct NavigateView: View {
             .animation(.default, value: recorder.alarm?.key)
             .animation(.default, value: recorder.walkingThrough)
             .animation(.default, value: recorder.fallPhase)
+            .animation(.default, value: recorder.atParking)
+            .animation(.default, value: recorder.arrived)
             .ignoresSafeArea(edges: .bottom)
         }
         .onAppear(perform: begin)
@@ -156,6 +160,37 @@ struct NavigateView: View {
                            sunset: sunsetBanner,
                            passing: recorder.passingSight,
                            kit: recorder.kitNote)
+    }
+
+    /// Park and walk: at the parking, where to lock up and the walk on (Kit, voice says it once).
+    @ViewBuilder
+    private var parkCard: some View {
+        if recorder.atParking, let leg = recorder.walkLeg, recorder.alarm == nil, recorder.fallPhase == .none {
+            KitBubble(label: "Kit · park here", text: "\(leg.parkLine)\n\(leg.walkLine)") {
+                KitButton(title: "Start walking", icon: "kit-icon-play", style: .primary) {
+                    recorder.startWalking()
+                    line = leg.polyline.coordinates
+                    detent = .height(190)
+                }
+            }
+            .padding(.horizontal, 16)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    /// At the door: the trip is done. Done saves the ride (ridden part only) as End ride does.
+    @ViewBuilder
+    private var arrivedCard: some View {
+        if recorder.arrived, let leg = recorder.walkLeg {
+            ZStack {
+                Color.black.opacity(0.25).ignoresSafeArea()
+                KitBubble(label: "Kit", text: "You've arrived at \(leg.destinationName)") {
+                    KitButton(title: "Done", icon: "kit-icon-check", style: .primary, action: end)
+                }
+                .padding(.horizontal, 20)
+            }
+            .transition(.opacity)
+        }
     }
 
     /// A sight tapped on the map: its brief over a dim scrim; tap outside or close to dismiss.
@@ -290,7 +325,8 @@ struct NavigateView: View {
     private var navSheet: some View {
         VStack(spacing: 0) {
             KitTimer(elapsed: recorder.movingSeconds,
-                     stats: RideStat.decode(rideStats).map { ($0.value(recorder), $0.caption) },
+                     // On foot only the walk's distance to go and arrival matter.
+                     stats: (recorder.stage == .walking ? [.toGo, .arrival] : RideStat.decode(rideStats)).map { ($0.value(recorder), $0.caption) },
                      progress: recorder.progress)
                 .padding(.horizontal, 16)
                 .padding(.top, 18)
@@ -392,6 +428,7 @@ struct NavigateView: View {
         guard trip.finished == nil, recorder.phase == .idle else { return }   // never restart a ride that's over
         line = route.polyline.coordinates
         recorder.onReroute = { plan in line = plan.polyline.coordinates }
+        recorder.onWalkLine = { line = $0.coordinates }
         recorder.onAlarmWarn = { _ in   // first warning: a tap and a short tone, no takeover yet
             guard AppSettings.flag(AppSettings.warnBeep) else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
