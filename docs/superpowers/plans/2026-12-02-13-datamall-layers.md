@@ -179,11 +179,13 @@ Not used: `RoadHump` (3,779 lines, geometry only) is a road-surface detail for d
 - For a destination of category `station`, `ParkAndWalk.choose` walks to the station's exit nearest the chosen parking. `destinationName` becomes "Hillview MRT Exit A".
 - Search finds "hillview exit a".
 
-- [ ] **Step 1: Failing checks:**
+- [x] **Step 1: Failing checks:**
   - Exit names are built from `stn_name` and `exit_code`: "HILLVIEW MRT STATION" + "Exit A" → "Hillview MRT Exit A".
   - `ParkAndWalk` with a stub station and two stub exits ends at the exit nearer the parking.
-- [ ] **Step 2: Implement; rebuild `places.json` with `--datamall`.** At least 600 exits. `Discovery.search("hillview exit a")` returns it.
-- [ ] **Step 3: Build, run the self-checks, check in the sim** (`-demo:ride-park` to an MRT): the brief says "walk to … Exit …". Commit the code, then the data.
+- [x] **Step 2: Implement; rebuild `places.json` with `--datamall`.** At least 600 exits. `Discovery.search("hillview exit a")` returns it.
+- [x] **Step 3: Build, run the self-checks, check in the sim** (`-demo:ride-park` to an MRT): the brief says "walk to … Exit …". Commit the code, then the data.
+
+**As built:** places.json isn't rebuilt. `scripts/datamall/exits.py` writes `stationexits.json` (604 exits, 188 stations, 55 KB), and `Discovery` appends the exits like LTA parking. Search shows exits only when the query says "exit", because otherwise "Chinatown" lists its own exits ahead of the station. For a station, `ParkAndWalk.choose(exits:)` walks each parking candidate to the exit nearest it and skips the "under 20 m means ride to it" rule: LTA's parking sits at exits (Chinatown MRT E is 3 m from Exit E), so that rule would have sent riders to the station's middle. Checked in the sim with `-demo:ride-park-full`, which now picks the station result: "Park here: Chinatown MRT E · 30 racks, then 1 min walk to Chinatown MRT Exit E".
 
 ### Task 6: Covered walks (walk.bin + the brief)
 

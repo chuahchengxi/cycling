@@ -101,6 +101,7 @@ nonisolated enum Discovery {
         places += BikeParking.bundled().map {
             Sight(name: $0.name, category: "bikeParking", lat: $0.lat, lon: $0.lon, address: parkingDetail($0))
         }
+        places += StationExits.bundled().map { Sight(name: $0.name, category: "stationExit", lat: $0.lat, lon: $0.lon) }
         return (places, facts)
     }()
 
@@ -228,9 +229,12 @@ nonisolated enum Discovery {
     static func search(_ query: String, near center: CLLocationCoordinate2D, within metres: Double = .infinity,
                        leisureOnly: Bool = false, in places: [Sight]? = nil, limit: Int = 20) -> [Sight] {
         let folded = searchWords(query).map(fold)
+        // 604 station exits would bury "Chinatown" (the station) under its own exits: only "… exit" finds them.
+        let exits = folded.contains("exit")
         return (places.map { $0.map(searchEntry) } ?? searchIndex)
             .compactMap { e -> (Sight, Bool, Double)? in
                 guard !leisureOnly || leisureCategories.contains(e.sight.category) else { return nil }
+                guard exits || e.sight.category != "stationExit" else { return nil }
                 guard folded.allSatisfy(e.hay.contains) else { return nil }
                 // Whole words rank first, so "park" isn't buried under "Bike parking".
                 return (e.sight, folded.allSatisfy(e.words.contains), Geo.distance(center, e.sight.coordinate))
@@ -271,6 +275,7 @@ nonisolated enum Discovery {
         case "hawker":  return "food court bib gourmand michelin"
         case "cafe":    return "coffee"
         case "station": return "mrt lrt train bus interchange"
+        case "stationExit": return "mrt lrt train station"
         case "toilets": return "toilet restroom loo washroom wc bathroom public"
         case "drinkingWater": return "water tap fountain refill bottle"
         case "shelter": return "shade rain"
@@ -303,6 +308,7 @@ nonisolated enum Discovery {
         case "viewpoint":           return ("binoculars.fill", "Viewpoint")
         case "worship":             return ("building.fill", "Place of worship")
         case "station":             return ("tram.fill", "Station")
+        case "stationExit":         return ("door.right.hand.open", "Station exit")
         case "mall":                return ("bag.fill", "Mall")
         case "bridge":              return ("road.lanes", "Bridge")
         case "waterway":            return ("water.waves", "River or canal")
@@ -361,6 +367,8 @@ nonisolated enum Discovery {
         assert(racks.filter { $0.name == "Hillview MRT A1" }.count == 1, "Hillview MRT A1 once: \(racks.map(\.name))")
         assert(racks.first { $0.name == "Hillview MRT A1" }?.address.contains("racks") == true, "racks shown under the name")
         assert(places.filter { $0.category == "bikeParking" }.count == BikeParking.bundled().count, "only LTA parking")
+        assert(search("hillview exit a", near: hillview).first?.name == "Hillview MRT Exit A", "MRT exits are searchable")
+        assert(!search("hillview", near: hillview).contains { $0.category == "stationExit" }, "exits only when asked for")
         assert(parkingDetail(ParkingSpot(name: "x", lat: 0, lon: 0, racks: 1, sheltered: true)) == "1 rack · covered")
         let t1 = Date.now
         _ = search("chinatown", near: hillview)

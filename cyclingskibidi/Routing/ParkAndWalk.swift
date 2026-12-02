@@ -30,6 +30,27 @@ struct WalkLeg: Codable, Sendable {
     var walkLine: String { "Lock up, then walk \(minutes) min to \(destinationName)." }
 }
 
+/// An MRT or LRT station exit (LTA DataMall, scripts/datamall/exits.py): "Hillview MRT Exit A".
+nonisolated struct StationExit: Sendable, Decodable, Equatable {
+    let name, station: String
+    let lat, lon: Double
+    var coord: Coord { Coord(lat: lat, lon: lon) }
+}
+
+nonisolated enum StationExits {
+    private struct File: Decodable { let exits: [StationExit] }
+    private static let cached: [StationExit] = Bundle.main.url(forResource: "stationexits", withExtension: "json")
+        .flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder().decode(File.self, from: $0).exits } ?? []
+    static func bundled() -> [StationExit] { cached }
+
+    /// Every exit of the station nearest `c` (its nearest exit within `within` m), or none.
+    static func of(stationAt c: Coord, within: Double = 300, in exits: [StationExit] = bundled()) -> [StationExit] {
+        guard let nearest = exits.min(by: { Geo.distance($0.coord.cl, c.cl) < Geo.distance($1.coord.cl, c.cl) }),
+              Geo.distance(nearest.coord.cl, c.cl) <= within else { return [] }
+        return exits.filter { $0.station == nearest.station }
+    }
+}
+
 enum ParkAndWalk {
     /// Parking counts only this close to the place, straight line.
     static let searchRadius = 400.0
@@ -42,26 +63,30 @@ enum ParkAndWalk {
     static let tieMetres = 10.0
 
     /// The parking with the shortest walk to `destination`, or nil to ride to the door.
+    /// For a station, `exits` are its exits: each parking walks to the exit nearest it.
     /// `walk` is passed in so the checks can stub it; the app passes `RoadNetwork.walk`.
-    static func choose(for destination: Coord, name: String, spots: [ParkingSpot]? = nil,
+    static func choose(for destination: Coord, name: String, exits: [StationExit] = [], spots: [ParkingSpot]? = nil,
                        walk: (Coord, Coord) async -> [Coord]?) async -> WalkLeg? {
         // The bundle's first load is ~100 ms: never on the main actor.
         let all: [ParkingSpot]
         if let spots { all = spots } else { all = await Task.detached { BikeParking.bundled() }.value }
         let candidates = BikeParking.near(destination, within: searchRadius, in: all).prefix(maxCandidates)
-        var best: (spot: ParkingSpot, line: [Coord], metres: Double)?
+        var best: (spot: ParkingSpot, line: [Coord], metres: Double, to: Coord, name: String)?
         for spot in candidates {
-            guard let line = await walk(spot.coord, destination) else { continue }
+            let exit = exits.min { Geo.distance($0.coord.cl, spot.coord.cl) < Geo.distance($1.coord.cl, spot.coord.cl) }
+            let to = exit?.coord ?? destination
+            guard let line = await walk(spot.coord, to) else { continue }
             let metres = Geo.cumulative(line.coordinates).last ?? 0
-            if metres < minWalk { return nil }
+            // At a station a few metres is still a walk, to the exit: never ride to the station's middle.
+            if metres < minWalk && exits.isEmpty { return nil }
             guard metres <= maxWalk else { continue }
-            if best == nil || better((spot, metres), than: (best!.spot, best!.metres)) { best = (spot, line, metres) }
+            if best == nil || better((spot, metres), than: (best!.spot, best!.metres)) { best = (spot, line, metres, to, exit?.name ?? name) }
         }
         guard let best else { return nil }
         var graph: RoadGraph?
         if spots == nil { graph = await RoadNetwork.walkGraph() }
         let steps = PCNRouting.steps(from: best.line, roads: graph)
-        return WalkLeg(parking: best.spot, destination: destination, destinationName: name,
+        return WalkLeg(parking: best.spot, destination: best.to, destinationName: best.name,
                        polyline: best.line, steps: steps, distance: best.metres)
     }
 
@@ -120,6 +145,18 @@ enum ParkAndWalk {
         assert(made.walkLeg?.parking.name == "covered", "the leg round-trips through walkLegData")
         made.apply(RoutePlan())
         assert(made.walkLeg?.parking.name == "covered", "apply leaves the walk leg alone")
+
+        // A station: each parking walks to the exit nearest it, and the leg names the exit.
+        let station = [spot("north", north: 200), spot("south", north: -150)]
+        let exits = [StationExit(name: "Toy MRT Exit A", station: "Toy MRT", lat: 1.30 + 190 * m, lon: 103.80),
+                     StationExit(name: "Toy MRT Exit B", station: "Toy MRT", lat: 1.30 - 60 * m, lon: 103.80)]
+        let toExit = await choose(for: dest, name: "Toy MRT", exits: exits, spots: station, walk: stub(spots: station))
+        assert(toExit?.parking.name == "north" && toExit?.destinationName == "Toy MRT Exit A" && toExit?.destination == exits[0].coord,
+               "the parking 10 m from exit A wins, a short walk still a walk: \(String(describing: toExit?.destinationName))")
+        assert(StationExits.of(stationAt: Coord(lat: 1.30 + 100 * m, lon: 103.80), in: exits).count == 2)
+        assert(StationExits.of(stationAt: Coord(lat: 1.31, lon: 103.80), in: exits).isEmpty, "1 km off is no station")
+        let hillview = StationExits.of(stationAt: Coord(lat: 1.3627, lon: 103.7674))
+        assert(hillview.map(\.name).sorted() == ["Hillview MRT Exit A", "Hillview MRT Exit B"], "stationexits.json: \(hillview.map(\.name))")
 
         // Real data: something sensible near a busy place (Chinatown MRT).
         let t0 = Date.now
