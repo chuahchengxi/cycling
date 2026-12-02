@@ -140,6 +140,9 @@ struct CreditsView: View {
                     creditGroup("Park connectors and closures") {
                         Text("Park connector routes and closure notices from NParks, matched to OpenStreetMap paths.")
                     }
+                    creditGroup("Bike parking") {
+                        Text("Contains information from Bicycle Parking accessed on \(BikeParking.fetched ?? "an unknown date") from LTA DataMall, which is made available under the terms of the Singapore Open Data Licence version 1.0.")
+                    }
                 }
                 .padding(20)
             }

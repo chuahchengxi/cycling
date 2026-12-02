@@ -78,7 +78,9 @@ nonisolated enum Discovery {
         }
         let notes = load("places_overlay", as: [String: PlaceNote].self) ?? [:]
         var places: [Sight] = [], facts: [String: PlaceFacts] = [:]
-        for p in load("places", as: [P].self) ?? [] {
+        // Bike parking comes from LTA DataMall (below), with names, racks and cover; OSM's is dropped
+        // so the same rack never shows twice.
+        for p in load("places", as: [P].self) ?? [] where p.category != "bikeParking" {
             var s = Sight(name: p.name, category: p.category, lat: p.lat, lon: p.lon, address: p.address ?? "")
             s.osmID = p.id
             places.append(s)
@@ -96,8 +98,17 @@ nonisolated enum Discovery {
             places.append(s)
             facts[id] = PlaceFacts(hours: nil, area: 0, shape: [], wiki: false, note: notes[id])
         }
+        places += BikeParking.bundled().map {
+            Sight(name: $0.name, category: "bikeParking", lat: $0.lat, lon: $0.lon, address: parkingDetail($0))
+        }
         return (places, facts)
     }()
+
+    /// "30 racks · covered" under a parking spot's name; empty when DataMall says neither.
+    nonisolated static func parkingDetail(_ p: ParkingSpot) -> String {
+        [p.racks.flatMap { $0 > 0 ? "\($0) rack\($0 == 1 ? "" : "s")" : nil }, p.sheltered == true ? "covered" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
 
     /// A place counts as on the route within this many metres of the line,
     /// measured to its nearest point (pin or outline). Spec values.
@@ -215,30 +226,35 @@ nonisolated enum Discovery {
     /// Places whose name or category matches every word of `query`, nearest `center` first.
     /// `leisureOnly` limits it to sights (the taste panel); place search uses everything.
     static func search(_ query: String, near center: CLLocationCoordinate2D, within metres: Double = .infinity,
-                       leisureOnly: Bool = false, in places: [Sight] = Discovery.places, limit: Int = 20) -> [Sight] {
-        let words = query.lowercased().split { !$0.isLetter && !$0.isNumber }.map { w in
-            w.count > 3 && w.hasSuffix("s") ? String(w.dropLast()) : String(w)   // "temples" finds "temple"
-        }
-        let fold = { (s: String) in s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
-        let folded = words.map(fold)
-        return places
-            .compactMap { p -> (Sight, Bool, Double)? in
-                guard !leisureOnly || leisureCategories.contains(p.category) else { return nil }
-                let f = facts[p.osmID ?? ""]
-                let note = f?.note
-                let researched = [note?.note ?? "", (note?.dishes ?? []).joined(separator: " "),
-                                  (note?.stalls ?? []).map(\.name).joined(separator: " "), note?.best_time ?? ""].joined(separator: " ")
-                let hay = fold(p.name + " " + icon(for: p.category).label + " " + keywords(p.category) + " " + researched)
-                guard folded.allSatisfy(hay.contains) else { return nil }
+                       leisureOnly: Bool = false, in places: [Sight]? = nil, limit: Int = 20) -> [Sight] {
+        let folded = searchWords(query).map(fold)
+        return (places.map { $0.map(searchEntry) } ?? searchIndex)
+            .compactMap { e -> (Sight, Bool, Double)? in
+                guard !leisureOnly || leisureCategories.contains(e.sight.category) else { return nil }
+                guard folded.allSatisfy(e.hay.contains) else { return nil }
                 // Whole words rank first, so "park" isn't buried under "Bike parking".
-                let hayWords = Set(hay.split { !$0.isLetter && !$0.isNumber }.map { w in
-                    w.count > 3 && w.hasSuffix("s") ? String(w.dropLast()) : String(w) })
-                return (p, folded.allSatisfy(hayWords.contains), Geo.distance(center, p.coordinate))
+                return (e.sight, folded.allSatisfy(e.words.contains), Geo.distance(center, e.sight.coordinate))
             }
             .filter { $0.2 <= metres }
             .sorted { ($0.1 ? 0 : 1, $0.2) < ($1.1 ? 0 : 1, $1.2) }
             .prefix(limit).map(\.0)
     }
+
+    private static func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+    /// Lower-cased words, plurals trimmed: "temples" finds "temple".
+    private static func searchWords(_ s: String) -> [String] {
+        s.lowercased().split { !$0.isLetter && !$0.isNumber }.map { w in w.count > 3 && w.hasSuffix("s") ? String(w.dropLast()) : String(w) }
+    }
+    /// What a place answers to: name, label, keywords and our research, folded once.
+    private static func searchEntry(_ p: Sight) -> (sight: Sight, hay: String, words: Set<String>) {
+        let note = facts[p.osmID ?? ""]?.note
+        let researched = [note?.note ?? "", (note?.dishes ?? []).joined(separator: " "),
+                          (note?.stalls ?? []).map(\.name).joined(separator: " "), note?.best_time ?? ""].joined(separator: " ")
+        let hay = fold(p.name + " " + icon(for: p.category).label + " " + keywords(p.category) + " " + researched)
+        return (p, hay, Set(searchWords(hay)))
+    }
+    /// Every bundled place's search text, built once (36k places with LTA parking: per keystroke was too slow).
+    private static let searchIndex = places.map(searchEntry)
 
     /// Lat/lon box round a line, padded by `pad` metres.
     private static func box(_ line: [CLLocationCoordinate2D], pad: Double) -> ((CLLocationCoordinate2D) -> Bool)? {
@@ -338,6 +354,17 @@ nonisolated enum Discovery {
         assert(icon(for: "MKPOICategoryPark").label == "Park", "old MapKit categories must still map")
         // Real data: the bundle knows Gardens by the Bay.
         assert(!search("gardens by the bay", near: line[0]).isEmpty, "Gardens by the Bay missing from places.json")
+        // Bike parking is LTA's: Hillview MRT A1 once, with its racks, and no OSM duplicates left.
+        let hillview = CLLocationCoordinate2D(latitude: 1.3627, longitude: 103.7674), t0 = Date.now
+        let racks = search("bike parking", near: hillview)
+        let ms = Int(Date.now.timeIntervalSince(t0) * 1000)
+        assert(racks.filter { $0.name == "Hillview MRT A1" }.count == 1, "Hillview MRT A1 once: \(racks.map(\.name))")
+        assert(racks.first { $0.name == "Hillview MRT A1" }?.address.contains("racks") == true, "racks shown under the name")
+        assert(places.filter { $0.category == "bikeParking" }.count == BikeParking.bundled().count, "only LTA parking")
+        assert(parkingDetail(ParkingSpot(name: "x", lat: 0, lon: 0, racks: 1, sheltered: true)) == "1 rack · covered")
+        let t1 = Date.now
+        _ = search("chinatown", near: hillview)
+        print("Discovery: \(places.count) places, first search \(ms) ms (builds the index), next \(Int(Date.now.timeIntervalSince(t1) * 1000)) ms")
 
         // Old saves (no osmID) still decode.
         let old = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Park","category":"park","lat":1.3,"lon":103.8,"offsetAlong":0,"address":"","phone":"","url":""}"#

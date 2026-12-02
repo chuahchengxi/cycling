@@ -15,6 +15,8 @@ nonisolated struct RoadGraph: Sendable {
         case fast
         /// Off-connector legs: paths and quiet streets first, big roads only when forced.
         case quiet
+        /// On foot (walk.bin): every class costs the same, distance is all that matters.
+        case walk
 
         /// Cost per metre by class: cycleway, path, minor, tertiary, secondary, primary, trunk.
         /// ponytail: hand-set weights; tune against real rides.
@@ -22,6 +24,7 @@ nonisolated struct RoadGraph: Sendable {
             switch self {
             case .fast:  return [1.0, 1.15, 1.0, 1.0, 1.0, 1.05, 1.2]
             case .quiet: return [1.0, 1.0, 1.15, 1.4, 1.7, 2.0, 3.0]
+            case .walk:  return [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
             }
         }
     }
@@ -372,6 +375,45 @@ enum RoadNetwork {
         cached = g
         building = nil
         return g
+    }
+
+    private static var walkCached: RoadGraph?
+    private static var walkBuilding: Task<RoadGraph?, Never>?
+
+    /// The bundled walking graph (walk.bin, ~14 MB): every way a person may walk, steps
+    /// included, both directions. Lazy and single-flight like `graph()`; no crossing marks.
+    static func walkGraph() async -> RoadGraph? {
+        if let walkCached { return walkCached }
+        if let walkBuilding { return await walkBuilding.value }
+        let task = Task.detached(priority: .userInitiated) { () -> RoadGraph? in
+            guard let url = Bundle.main.url(forResource: "walk", withExtension: "bin"),
+                  let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return nil }
+            return RoadGraph(data: data)
+        }
+        walkBuilding = task
+        let g = await task.value
+        walkCached = g
+        walkBuilding = nil
+        return g
+    }
+
+    /// A walking line from `a` to `b`, or nil if they aren't connected on foot.
+    static func walk(_ a: Coord, _ b: Coord) async -> [Coord]? {
+        guard let g = await walkGraph() else { return nil }
+        return await Task.detached(priority: .userInitiated) { g.route(a, b, profile: .walk) }.value
+    }
+
+    static func selfCheckWalk() async {
+        assert(RoadGraph.Profile.walk.factors.count == 7 && Set(RoadGraph.Profile.walk.factors) == [1.0], "walking has no class preference")
+        guard let g = await walkGraph() else { return assertionFailure("walk.bin missing or unreadable") }
+        if let roads = await graph() { assert(g.nodeCount > roads.nodeCount, "walk.bin should cover more ways than roads.bin") }
+        // Merlion → Raffles Place: a real walk, close to the crow-flies distance.
+        let a = Coord(lat: 1.2868, lon: 103.8545), b = Coord(lat: 1.2897, lon: 103.8501)
+        let crow = Geo.distance(a.cl, b.cl), t0 = Date.now
+        guard let r = await walk(a, b) else { return assertionFailure("no walk from the Merlion to Raffles Place") }
+        let len = Geo.cumulative(r.coordinates).last ?? 0
+        assert(len >= crow && len < crow * 1.6, "Merlion walk odd: \(Int(len)) m vs \(Int(crow)) m crow")
+        print("Walk check: \(Int(len)) m Merlion → Raffles Place (\(Int(crow)) m crow), \(Int(Date.now.timeIntervalSince(t0) * 1000)) ms")
     }
 
     static func selfCheck() async {

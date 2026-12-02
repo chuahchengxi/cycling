@@ -33,7 +33,7 @@ struct RouteDetailView: View {
     @State private var detailSight: Sight?
     @State private var detent: PresentationDetent = {
         #if DEBUG
-        if Demo.screen == "detail-full" { return .large }
+        if Demo.screen == "detail-full" || Demo.screen == "ride-park-full" { return .large }
         #endif
         return SheetView.collapsedDetent
     }()
@@ -76,7 +76,9 @@ struct RouteDetailView: View {
     }
 
     var body: some View {
-        OfflineMap(lines: [MapLine(coords: route.polyline.coordinates, color: .systemBlue, width: 6)],
+        OfflineMap(lines: [MapLine(coords: route.polyline.coordinates, color: .systemBlue, width: 6)]
+                   // Park and walk: the walk on from the parking, dashed like the PAB push stretches.
+                   + (route.walkLeg.map { [MapLine(coords: $0.polyline.coordinates, color: UIColor(KitColor.ink), width: 4, dashed: true)] } ?? []),
                    discs: closureHits.active.flatMap { c in
                        c.circles.map { MapDisc(center: .init(latitude: $0.lat, longitude: $0.lon), radius: $0.radiusM,
                                                color: .systemRed.withAlphaComponent(c.kind == .closure ? 0.3 : 0.15)) }
@@ -104,6 +106,7 @@ struct RouteDetailView: View {
         .sensoryFeedback(.selection, trigger: showEnds)
         #if DEBUG
         .onAppear { if Demo.screen == "detail-ends" { showEnds = true } }
+        .task { if Demo.screen == "ride-park-go" { try? await Task.sleep(for: .seconds(2)); start() } }
         .task { if Demo.screen == "detail-tap" { try? await Task.sleep(for: .seconds(2)); tapped = route.sights.first } }
         #endif
         // The floating MapTopBar is the only bar here: the native one would draw a second title and Back.
@@ -129,6 +132,7 @@ struct RouteDetailView: View {
         }) {
             SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
                       night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
+                      onRideToDoor: route.walkLeg == nil ? nil : { rideToDoor() },
                       currentDetent: $detent, onStart: {
                 // Saved routes are rechecked at ride start too: a closure may have begun since opening.
                 checkClosures()
@@ -194,7 +198,10 @@ struct RouteDetailView: View {
         if let start = route.polyline.first {
             pins.append(MapPin(id: "start", coordinate: start.cl, title: "Start", look: .marker(symbol: "flag.fill", tint: .systemGreen)))
         }
-        if let end = route.polyline.last {
+        if let leg = route.walkLeg {
+            pins.append(MapPin(id: "parking", coordinate: leg.parking.coord.cl, title: leg.parking.name, look: .marker(symbol: "parkingsign", tint: .systemBlue)))
+            pins.append(MapPin(id: "finish", coordinate: leg.destination.cl, title: leg.destinationName, look: .marker(symbol: "flag.checkered", tint: .systemRed)))
+        } else if let end = route.polyline.last {
             pins.append(MapPin(id: "finish", coordinate: end.cl, title: "Finish", look: .marker(symbol: "flag.checkered", tint: .systemRed)))
         }
         pins += nearby.map { o in
@@ -255,6 +262,14 @@ struct RouteDetailView: View {
             checkClosures()
             if blockingClosures.isEmpty { start() } else { replanFailed = true; confirmClosedStart = true }
         }
+    }
+
+    /// Drop the park-and-walk: the last pin moves from the parking to the place itself.
+    private func rideToDoor() {
+        guard let leg = route.walkLeg, let first = route.waypoints.first else { return }
+        route.waypointData = Blob.encode([first, leg.destination])
+        route.walkLegData = nil
+        replan()
     }
 
     /// Ride to a sight: it becomes a pin between the two pins it falls between, then re-plan.
@@ -335,7 +350,7 @@ struct RouteDetailView: View {
 
     /// Fit the whole route on screen with a little air around it.
     private func frameRoute() {
-        focus = .fit(route.polyline.coordinates, pad: 1.6)
+        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), pad: 1.6)
     }
 }
 
@@ -364,7 +379,9 @@ enum RoutePlace {
     }
 
     static func name(_ c: Coord) async -> String {
-        let near = Discovery.places.min { Geo.distance($0.coordinate, c.cl) < Geo.distance($1.coordinate, c.cl) }
+        // Not bike parking: 26k racks would make every end "Near Bike racks".
+        let near = Discovery.places.lazy.filter { $0.category != "bikeParking" }
+            .min { Geo.distance($0.coordinate, c.cl) < Geo.distance($1.coordinate, c.cl) }
         return near.map { "Near \($0.name)" } ?? String(format: "%.5f, %.5f", c.lat, c.lon)
     }
 }
