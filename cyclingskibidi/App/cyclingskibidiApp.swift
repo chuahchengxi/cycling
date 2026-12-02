@@ -55,6 +55,7 @@ struct cyclingskibidiApp: App {
         Providers.selfCheck()
         Closures.selfCheck()
         Hazards.selfCheck()
+        BikeParking.selfCheck()
         Sun.selfCheck()
         Task { await PCNDataset.selfCheck() }
         Task { await PCNRouting.selfCheck() }

@@ -8,3 +8,6 @@ xcuserdata/
 *.osm.pbf
 layers.pickle
 .venv/
+
+# LTA DataMall pull progress (scripts/parking/lta.py)
+scripts/parking/.cache/
