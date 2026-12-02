@@ -115,11 +115,13 @@ Not used: `RoadHump` (3,779 lines, geometry only) is a road-surface detail for d
 
 **Files:** Modify `scripts/map/hazards.py` (optional `--datamall`), `cyclingskibidi/hazards.json`.
 
-- [ ] **Step 1: Failing check** in `hazards.py --check`: a fixture crossing with an LTA signal point 12 m away is signalled and dropped, and one with the nearest signal 40 m away stays.
-- [ ] **Step 2: Implement:** a crossing node is signalled if any `TrafficLight` point lies within `SIGNAL_M` (the same constant OSM signals use). Use every `TYP_CD`, because the codes aren't documented (Review Focus 2). Print the count of each `TYP_CD` near dropped crossings into the commit message, so a later pass can narrow it to pedestrian aspects if one code clearly is.
-- [ ] **Step 3: `RoadCrossing`:** count how many of its 9,702 lines sit within 10 m of a remaining "no lights" crossing. Don't change behaviour, just report it. The layer doesn't say whether a crossing is a zebra or signalled.
-- [ ] **Step 4: Rebuild** (`hazards.py layers.pickle --datamall datamall/`) and print crossings before/after. Write `datamall/review/crossings.geojson` with every dropped crossing and its nearest signal. `Hazards.selfCheck()` still passes.
-- [ ] **Step 5: Commit** the code, then `data: hazards with LTA signals <date>` with the counts.
+- [x] **Step 1: Failing check** in `hazards.py --check`: a fixture crossing with an LTA signal point 12 m away is signalled and dropped, and one with the nearest signal 40 m away stays.
+- [x] **Step 2: Implement:** a crossing node is signalled if any `TrafficLight` point lies within `SIGNAL_M` (the same constant OSM signals use). Use every `TYP_CD`, because the codes aren't documented (Review Focus 2). Print the count of each `TYP_CD` near dropped crossings into the commit message, so a later pass can narrow it to pedestrian aspects if one code clearly is.
+- [x] **Step 3: `RoadCrossing`:** count how many of its 9,702 lines sit within 10 m of a remaining "no lights" crossing. Don't change behaviour, just report it. The layer doesn't say whether a crossing is a zebra or signalled.
+- [x] **Step 4: Rebuild** (`hazards.py layers.pickle --datamall datamall/`) and print crossings before/after. Write `datamall/review/crossings.geojson` with every dropped crossing and its nearest signal. `Hazards.selfCheck()` still passes.
+- [x] **Step 5: Commit** the code, then `data: hazards with LTA signals <date>` with the counts.
+
+**As built:** with every LTA signal counting, crossings fell from 746 to 174, and 255 of the crossings silenced were ones OSM tags as **zebra**, mostly on slip roads beside a signalled junction (Review Focus 2 was real). So an LTA signal counts only for a crossing OSM leaves untagged on a main carriageway; OSM's explicit tags and slip roads always keep the warning. Result: 746 → 646 (107 dropped; nearest types G 40, P 33, H 13, R 8, N 4…). 455 of the 646 left have an LTA RoadCrossing marking within 10 m (report only). hazards.json is byte-identical without `--datamall`.
 
 ### Task 3: Overhead bridges and underpasses (hazards.json)
 

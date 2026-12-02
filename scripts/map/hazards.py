@@ -1,7 +1,7 @@
 """Hazards every rider meets, bundled so the app knows them before anyone marks
 them: dismount points and busy crossings without lights. Build time only.
 
-    python -I scripts/map/hazards.py layers.pickle   # cyclingskibidi/hazards.json
+    python -I scripts/map/hazards.py layers.pickle [--datamall datamall/]   # cyclingskibidi/hazards.json
     python -I scripts/map/hazards.py --check         # self-checks, no data
 
 Output cyclingskibidi/hazards.json, sorted keys:
@@ -14,6 +14,10 @@ Output cyclingskibidi/hazards.json, sorted keys:
   the node, RoadM on), so the app warns only when a route actually crosses the road
   (Hazards.swift). Signalled when the node or a crossing way through it says so, or a
   highway=traffic_signals node is within SIGNAL_M.
+  With --datamall DIR, an LTA traffic signal head (DataMall TrafficLight) within SIGNAL_M
+  also counts, but only for a crossing OSM leaves untagged on a main carriageway: OSM tags
+  hundreds of slip-road zebras right by a signalled junction, and LTA's signal type codes
+  aren't documented, so LTA never overrides OSM's "no lights".
 Points within MERGE_M of each other merge into one. Clipped to Singapore,
 rounded to 6 dp and sorted, so the same input gives the same bytes.
 """
@@ -70,10 +74,11 @@ def merge(points):
 
 def crossings(ways, nodes):
     """(lon, lat, road name, road line) for each unsignalled crossing node on a big road."""
-    signals = {}
+    signals, lta = {}, {}
     tagged = {}
     for nid, t, lon, lat in nodes:
-        if t.get("highway") == "traffic_signals": signals.setdefault(bucket(lon, lat), []).append((lon, lat))
+        if t.get("highway") == "traffic_signals":
+            (lta if "lta_type" in t else signals).setdefault(bucket(lon, lat), []).append((lon, lat))
         if t.get("highway") == "crossing": tagged[nid] = t
     crossing_ways = {}   # node ref -> tags of the crossing ways through it
     for t, _, refs in ways:
@@ -88,6 +93,8 @@ def crossings(ways, nodes):
             if any(signalled(x) or x.get("crossing") == "no" for x in tags): continue
             lon, lat = pts[i]
             if any(metres(s, (lon, lat)) <= SIGNAL_M for s in near(signals, lon, lat)): continue
+            vague = not t["highway"].endswith("_link") and not any(x.get("crossing") or x.get("crossing_ref") for x in tags)
+            if vague and any(metres(s, (lon, lat)) <= SIGNAL_M for s in near(lta, lon, lat)): continue
             out.append((lon, lat, t.get("name", ""), [walk(pts, i, -1, ROAD_M), pts[i], walk(pts, i, 1, ROAD_M)]))
     return out
 
@@ -125,10 +132,47 @@ def build(ways, nodes, sg):
     out.sort(key=lambda e: (e["kind"], e["lat"], e["lon"], e["name"]))
     return {"points": out}
 
+def lta_signals(root):
+    """DataMall signal heads as highway=traffic_signals nodes; lta_type is LTA's TYP_CD."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import shp
+    return [(None, {"highway": "traffic_signals", "lta_type": a["TYP_CD"]}, lon, lat)
+            for (lat, lon), a in shp.load("TrafficLight", ["TYP_CD"], root)]
+
+def lta_report(before, after, signals, root):
+    """Counts what LTA's signals dropped (by LTA type) and how many crossings LTA's RoadCrossing
+    layer has near the ones left. Writes datamall/review/crossings.geojson. Changes nothing."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import shp
+    kept = {(p["lat"], p["lon"]) for p in after if p["kind"] == "crossing"}
+    dropped = [p for p in before if p["kind"] == "crossing" and (p["lat"], p["lon"]) not in kept]
+    index, types, feats = {}, {}, []
+    for s in signals: index.setdefault(bucket(s[2], s[3]), []).append(s)
+    for p in dropped:
+        d, s = min(((metres((s[2], s[3]), (p["lon"], p["lat"])), s) for s in near(index, p["lon"], p["lat"])),
+                   key=lambda t: t[0], default=(None, None))
+        if s is None: continue   # a merged group that only moved (a member was dropped)
+        types[s[1]["lta_type"]] = types.get(s[1]["lta_type"], 0) + 1
+        feats.append({"type": "Feature", "properties": {"name": p["name"], "signal_m": round(d, 1), "lta_type": s[1]["lta_type"]},
+                      "geometry": {"type": "LineString", "coordinates": [[p["lon"], p["lat"]], [s[2], s[3]]]}})
+    print(f"  LTA signals dropped {len(dropped)} crossings; nearest signal type: {dict(sorted(types.items(), key=lambda t: -t[1]))}")
+    marks = {}
+    for line, _ in shp.load("RoadCrossing", (), root):
+        for lat, lon in (pt for part in line for pt in part): marks.setdefault(bucket(lon, lat), []).append((lon, lat))
+    marked = sum(1 for la, lo in kept if any(metres(m, (lo, la)) <= 10 for m in near(marks, lo, la)))
+    print(f"  {marked} of {len(kept)} crossings left have an LTA road crossing marking within 10 m")
+    os.makedirs(os.path.join(root, "review"), exist_ok=True)
+    json.dump({"type": "FeatureCollection", "features": feats}, open(os.path.join(root, "review", "crossings.geojson"), "w"))
+
 def main():
     L = pickle.load(open(sys.argv[1], "rb"))
     if not L.get("sg") or "hazard_nodes" not in L: sys.exit("old pickle: re-run scripts/map/extract.py")
+    dm = sys.argv[sys.argv.index("--datamall") + 1] if "--datamall" in sys.argv else None
     data = build(L["roads"], L["hazard_nodes"], L["sg"])
+    if dm:
+        signals = lta_signals(dm)
+        before, data = data, build(L["roads"], L["hazard_nodes"] + signals, L["sg"])
+        lta_report(before["points"], data["points"], signals, dm)
     with open(OUT, "w") as f:
         json.dump(data, f, sort_keys=True, separators=(",", ":"))
         f.write("\n")
@@ -153,6 +197,15 @@ def check():
     assert build([road, lit_way], [(2, {"highway": "crossing"}, 103.02, 1.35)], sg)["points"] == []
     signal = (8, {"highway": "traffic_signals"}, 103.02 + 15 / 111195, 1.35)
     assert build([road], [plain, signal], sg)["points"] == []
+    # An LTA signal head 12 m away silences an untagged crossing on the main road, not 40 m away,
+    # never one OSM tags (a zebra by a signalled junction) and never on a slip road.
+    lta = lambda m: (None, {"highway": "traffic_signals", "lta_type": "N"}, 103.02, 1.35 + m / 111195)
+    untagged = (2, {"highway": "crossing"}, 103.02, 1.35)
+    assert build([road], [untagged, lta(12)], sg)["points"] == []
+    assert len(build([road], [untagged, lta(40)], sg)["points"]) == 1
+    assert len(build([road], [plain, lta(12)], sg)["points"]) == 1, "OSM says uncontrolled"
+    slip = ({"highway": "primary_link", "name": "x"}, road[1], road[2])
+    assert len(build([slip], [untagged, lta(12)], sg)["points"]) == 1, "a slip road by a junction"
     # An untagged node shared with a crossing way counts; a minor road doesn't.
     way = ({"highway": "footway", "footway": "crossing"}, [(103.02, 1.3499), (103.02, 1.35)], [9, 2])
     assert len(build([road, way], [], sg)["points"]) == 1
