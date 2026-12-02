@@ -141,14 +141,14 @@ Not used: `RoadHump` (3,779 lines, geometry only) is a road-surface detail for d
   - Lift: "Overhead bridge ahead: lift".
   - Underpass: the same three, with "Underpass".
 
-- [ ] **Step 1: Failing checks** (`hazards.py --check`, `Hazards.selfCheck`):
+- [x] **Step 1: Failing checks** (`hazards.py --check`, `Hazards.selfCheck`):
   - A square outline with a line running through it lengthwise → counted.
   - A line crossing under it at 90° and only 6 m inside → not counted.
   - `BCYL_WHL_R` "Y"/"y" → ramp; "No"/"N"/"" → no ramp.
   - The title for each case.
-- [ ] **Step 2: Implement** in the builder and the app. The brief's hazard list shows bridges with their line. During a ride, the takeover alarm warns once on approach, the way a dismount does.
-- [ ] **Step 3: Rebuild, then the real-data check:** at least 700 bridges, and at least 20 with a ramp.
-- [ ] **Step 4: Build, run the self-checks, commit** the code, then the data.
+- [x] **Step 2: Implement** in the builder and the app. The brief's hazard list shows bridges with their line. During a ride, the takeover alarm warns once on approach, the way a dismount does.
+- [x] **Step 3: Rebuild, then the real-data check:** at least 700 bridges, and at least 20 with a ramp.
+- [x] **Step 4: Build, run the self-checks, commit** the code, then the data.
 
 ### Task 4: School and silver zones (hazards.json)
 
@@ -156,14 +156,16 @@ Not used: `RoadHump` (3,779 lines, geometry only) is a road-surface detail for d
 
 **Files:** Modify `scripts/map/hazards.py` (kind `"zone"`, with `zone: "school" | "silver"` and `outline`), `Hazards.swift`.
 
-- [ ] **Step 1: Failing checks:**
+- [x] **Step 1: Failing checks:**
   - A route entering a fixture zone outline triggers one warning at the edge.
   - A route that only grazes it (under 20 m inside) doesn't.
   - Titles: "School zone: Tampines North Primary School. Slow down, children crossing." and "Silver zone: West Coast Drive. Slow down, elderly pedestrians."
   - `SITENAME` goes through the same title-casing as `BikeParking.displayName`.
-- [ ] **Step 2: Implement.** Warn at all hours. LTA doesn't publish zone hours, and slowing near a school at 9 pm costs little. Mark it `ponytail: school hours if LTA publishes them`.
-- [ ] **Step 3: Rebuild, then the real-data check:** at least 200 school zones and at least 45 silver zones. One named zone (Tampines North Primary School) is found near its school in `places.json`.
-- [ ] **Step 4: Build, run the self-checks, commit** the code, then the data.
+- [x] **Step 2: Implement.** Warn at all hours. LTA doesn't publish zone hours, and slowing near a school at 9 pm costs little. Mark it `ponytail: school hours if LTA publishes them`.
+- [x] **Step 3: Rebuild, then the real-data check:** at least 200 school zones and at least 45 silver zones. One named zone (Tampines North Primary School) is found near its school in `places.json`.
+- [x] **Step 4: Build, run the self-checks, commit** the code, then the data.
+
+**As built (Tasks 3 and 4 together):** one area mechanism in `Hazards.along`: an outline (rings, even-odd) counts once the route runs `minInside` m inside it (10 m bridges, 20 m zones), at the point it enters. Kinds `bridge`, `underpass`, `schoolZone` and `silverZone`, flat rather than a `zone` field. A stairs-only bridge or underpass takes over like a dismount (`Hazard.mustWalk`); a wheel ramp, a lift or a zone only warns and speaks, like a crossing. The brief line lists every kind. A check measured first that 355 of LTA's 696 overhead bridges have at least 10 m of rideable path over them in roads.bin, so the warning does fire. Outlines are simplified to 1 m, so hazards.json is 552 KB (144 KB before). `covered` was left out of hazards.json; Task 6 reads shelter from the layer directly.
 
 ### Task 5: MRT exits for park and walk (places + ParkAndWalk)
 

@@ -743,9 +743,10 @@ final class RideRecorder {
                                        distance: edge.d, coordinate: edge.c.coord, radius: edge.c.radiusMeters))
         }
         for x in lineHazards where x.along >= distanceAlong - Self.awayMetres && x.along - distanceAlong <= Self.alarmRearm * 2 {
-            let dismount = x.hazard.kind == .dismount
+            // Stairs take over like a dismount; ramps, lifts and zones only warn, like a crossing.
+            let dismount = x.hazard.mustWalk
             candidates.append(KitAlarm(key: x.hazard.key, kind: dismount ? .dismount : .crossing, title: x.hazard.title,
-                                       detail: dismount ? "Get off and walk your bike here." : "Slow down and look both ways.",
+                                       detail: x.hazard.rideDetail,
                                        distance: Geo.distance(fix, x.at.cl), coordinate: x.at, radius: dismount ? Self.dismountRadius : 0))
         }
         for c in candidates where c.distance > Self.alarmRearm { warnedAlarms.remove(c.key); shownAlarms.remove(c.key) }

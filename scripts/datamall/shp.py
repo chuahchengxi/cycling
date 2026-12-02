@@ -66,8 +66,8 @@ def load(layer, fields=(), root=ROOT):
     assert not missing, "%s lost fields %s (has %s)" % (layer, missing, sorted(have))
     return [(_ll(g), a) for g, a in recs]
 
-def _write(base, typ, shapes, field, values):
-    """Test fixture writer: one char field."""
+def _write(base, typ, shapes, rows):
+    """Test fixture writer: rows are dicts of text fields (20 chars each), the same keys in each."""
     recs = b""
     for k, s in enumerate(shapes):
         if typ == 1: body = struct.pack("<i2d", 1, *s)
@@ -79,15 +79,16 @@ def _write(base, typ, shapes, field, values):
         recs += struct.pack(">ii", k + 1, len(body) // 2) + body
     hdr = struct.pack(">i20xi", 9994, (100 + len(recs)) // 2) + struct.pack("<ii32x32x", 1000, typ)
     open(base + ".shp", "wb").write(hdr + recs)
-    fdesc = field.encode().ljust(11, b"\0") + b"C" + b"\0" * 4 + bytes([10]) + b"\0" * 15
-    dbf = struct.pack("<4xIHH20x", len(values), 32 + 32 + 1, 11) + fdesc + b"\x0D"
-    dbf += b"".join(b" " + v.encode().ljust(10) for v in values) + b"\x1A"
+    names = list(rows[0])
+    fdesc = b"".join(f.encode().ljust(11, b"\0") + b"C" + b"\0" * 4 + bytes([20]) + b"\0" * 15 for f in names)
+    dbf = struct.pack("<4xIHH20x", len(rows), 32 + 32 * len(names) + 1, 1 + 20 * len(names)) + fdesc + b"\x0D"
+    dbf += b"".join(b" " + b"".join(r[f].encode()[:20].ljust(20) for f in names) for r in rows) + b"\x1A"
     open(base + ".dbf", "wb").write(dbf)
 
 def check():
     with tempfile.TemporaryDirectory() as d:
         os.makedirs(os.path.join(d, "Lines", "sub"))
-        _write(os.path.join(d, "Lines", "sub", "x"), 3, [[[(28001.642, 38744.572), (28101.642, 38744.572)]], [[(1, 2), (3, 4)], [(5, 6), (7, 8), (9, 10)]]], "KIND", ["a", "bb"])
+        _write(os.path.join(d, "Lines", "sub", "x"), 3, [[[(28001.642, 38744.572), (28101.642, 38744.572)]], [[(1, 2), (3, 4)], [(5, 6), (7, 8), (9, 10)]]], [{"KIND": "a"}, {"KIND": "bb"}])
         recs = read(path("Lines", d))
         assert [a["KIND"] for _, a in recs] == ["a", "bb"]
         assert recs[1][0] == [[(1, 2), (3, 4)], [(5, 6), (7, 8), (9, 10)]]
@@ -97,7 +98,7 @@ def check():
         try: load("Lines", ["GONE"], d); raise SystemExit("missing field not caught")
         except AssertionError as e: assert "GONE" in str(e)
         os.makedirs(os.path.join(d, "Pts"))
-        _write(os.path.join(d, "Pts", "p"), 1, [(28001.642, 38744.572)], "NAME", ["here"])
+        _write(os.path.join(d, "Pts", "p"), 1, [(28001.642, 38744.572)], [{"NAME": "here"}])
         assert load("Pts", ["NAME"], d)[0][1]["NAME"] == "here"
     print("shp check passed")
 

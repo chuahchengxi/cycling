@@ -18,13 +18,17 @@ Output cyclingskibidi/hazards.json, sorted keys:
   also counts, but only for a crossing OSM leaves untagged on a main carriageway: OSM tags
   hundreds of slip-road zebras right by a signalled junction, and LTA's signal type codes
   aren't documented, so LTA never overrides OSM's "no lights".
+- With --datamall DIR, areas from LTA too, each with its outline (rings of [lat, lon]):
+  "bridge"/"underpass" (pedestrian overhead bridges and underpasses, with "ramp": a wheel
+  ramp on the stairs, "lift": a lift) and "schoolZone"/"silverZone" (named). The app warns
+  only when a route runs inside an outline (Hazards.swift), so a road under a bridge doesn't.
 Points within MERGE_M of each other merge into one. Clipped to Singapore,
 rounded to 6 dp and sorted, so the same input gives the same bytes.
 """
 import json, os, pickle, sys   # pickle: our own extract.py output, never downloaded
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from roads import CLASS, metres
+from roads import CLASS, metres, rdp
 from nobike import inside
 
 OUT = os.path.join(os.path.dirname(__file__), "../../cyclingskibidi/hazards.json")
@@ -139,6 +143,34 @@ def lta_signals(root):
     return [(None, {"highway": "traffic_signals", "lta_type": a["TYP_CD"]}, lon, lat)
             for (lat, lon), a in shp.load("TrafficLight", ["TYP_CD"], root)]
 
+def simplify(ring, tol=1.0):
+    """A ring (lat, lon) to OUTLINE_M, without its closing repeat. Split at the point farthest
+    from the start, since a closed ring's ends coincide and rdp needs a chord."""
+    ring = ring[:-1] if len(ring) > 1 and ring[0] == ring[-1] else ring
+    if len(ring) < 4: return ring
+    far = max(range(len(ring)), key=lambda i: metres(ring[0][::-1], ring[i][::-1]))
+    half = lambda pts: [pts[i] for i in rdp([p[::-1] for p in pts], tol)]
+    return half(ring[:far + 1])[:-1] + half(ring[far:] + ring[:1])[:-1]
+
+def lta_areas(root):
+    """Bridges, underpasses, school and silver zones from DataMall, as hazards.json points."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import shp
+    def point(kind, name, rings, **extra):
+        rings = [[[round(la, 6), round(lo, 6)] for la, lo in simplify(r)] for r in rings]
+        outer = rings[0]
+        return {"kind": kind, "name": name, "lat": round(sum(p[0] for p in outer) / len(outer), 6),
+                "lon": round(sum(p[1] for p in outer) / len(outer), 6), "outline": rings, **extra}
+    out = []
+    for rings, a in shp.load("PedestrainOverheadbridge_UnderPass", ["TYP_CD", "BCYL_WHL_R", "LIFT_IND"], root):
+        out.append(point("underpass" if a["TYP_CD"] == "PU" else "bridge", "", rings,
+                         ramp=a["BCYL_WHL_R"].upper() == "Y", lift=a["LIFT_IND"].upper() == "Y"))
+    for layer, kind in (("SchoolZone", "schoolZone"), ("SilverZone", "silverZone")):
+        for rings, a in shp.load(layer, ["SITENAME"], root):
+            name = a["SITENAME"].title() if a["SITENAME"].isupper() else a["SITENAME"]
+            out.append(point(kind, name, rings))
+    return out
+
 def lta_report(before, after, signals, root):
     """Counts what LTA's signals dropped (by LTA type) and how many crossings LTA's RoadCrossing
     layer has near the ones left. Writes datamall/review/crossings.geojson. Changes nothing."""
@@ -173,6 +205,7 @@ def main():
         signals = lta_signals(dm)
         before, data = data, build(L["roads"], L["hazard_nodes"] + signals, L["sg"])
         lta_report(before["points"], data["points"], signals, dm)
+        data["points"] = sorted(data["points"] + lta_areas(dm), key=lambda e: (e["kind"], e["lat"], e["lon"], e["name"]))
     with open(OUT, "w") as f:
         json.dump(data, f, sort_keys=True, separators=(",", ":"))
         f.write("\n")
@@ -233,6 +266,23 @@ def check():
     nameless = ({"highway": "primary_link"}, [(103.0201, 1.3505), (103.0201, 1.3510)], [20, 21])
     n = build([road, nameless], [(20, {"highway": "crossing"}, 103.0201, 1.3505)], sg)["points"]
     assert len(n) == 1 and n[0]["name"] == "Jurong East Street 21", "a slip road takes the road it leaves"
+
+    # LTA areas: a closed ring loses its repeated last point; ramp/lift from LTA's Y/N.
+    import tempfile
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import shp as S
+    with tempfile.TemporaryDirectory() as d:
+        sq = [(28000, 38740), (28030, 38740), (28030, 38744), (28000, 38744), (28000, 38740)]
+        for layer, typ in (("PedestrainOverheadbridge_UnderPass", "PO"), ("SchoolZone", None), ("SilverZone", None)):
+            os.makedirs(os.path.join(d, layer))
+            row = {"TYP_CD": typ, "BCYL_WHL_R": "y", "LIFT_IND": ""} if typ else {"SITENAME": "WEST COAST DRIVE"}
+            S._write(os.path.join(d, layer, "x"), 5, [[sq]], [row])
+        areas = lta_areas(d)
+    br = next(p for p in areas if p["kind"] == "bridge")
+    assert len(br["outline"]) == 1 and len(br["outline"][0]) == 4 and br["ramp"] and not br["lift"], br
+    wobbly = [(1.3, 103.8), (1.3, 103.8001), (1.3 + 1e-6, 103.8002), (1.3, 103.8003), (1.3003, 103.8003), (1.3003, 103.8), (1.3, 103.8)]
+    assert simplify(wobbly) == [(1.3, 103.8), (1.3, 103.8003), (1.3003, 103.8003), (1.3003, 103.8)], simplify(wobbly)
+    assert {p["name"] for p in areas if p["kind"] == "silverZone"} == {"West Coast Drive"}
 
     a = json.dumps(build([road, far2, bridge], [plain, twin], sg), sort_keys=True)
     b = json.dumps(build([bridge, far2, road], [twin, plain], sg), sort_keys=True)

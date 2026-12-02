@@ -348,7 +348,7 @@ struct SheetView: View {
             if showHazards {
                 ForEach(Array(hazards.enumerated()), id: \.offset) { _, h in
                     Label("\(h.hazard.title) · \(Fmt.km(h.along))",
-                          systemImage: h.hazard.kind == .dismount ? "figure.walk" : "exclamationmark.triangle")
+                          systemImage: h.hazard.mustWalk ? "figure.walk" : "exclamationmark.triangle")
                         .font(.subheadline.weight(.semibold))
                 }
             }
