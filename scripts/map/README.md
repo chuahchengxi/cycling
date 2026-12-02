@@ -7,7 +7,7 @@ These scripts rebuild it from OpenStreetMap (run on a Mac with a connection):
 python3 -m venv .venv && .venv/bin/pip install osmium shapely numpy pillow
 curl -A pcn-map-build -o sg.osm.pbf https://download.bbbike.org/osm/bbbike/Singapore/Singapore.osm.pbf
 .venv/bin/python -I scripts/map/extract.py sg.osm.pbf layers.pickle   # ~25 s
-.venv/bin/python -I scripts/map/roads.py layers.pickle                # cyclingskibidi/roads.bin, ~10 s
+.venv/bin/python -I scripts/map/roads.py layers.pickle                # cyclingskibidi/roads.bin + walk.bin, ~20 s
 .venv/bin/python -I scripts/map/nobike.py layers.pickle               # cyclingskibidi/nobike.json, ~2 s
 .venv/bin/python -I scripts/map/nobike.py --check                     # its self-checks, no data needed
 .venv/bin/python -I scripts/map/hazards.py layers.pickle              # cyclingskibidi/hazards.json, ~2 s
@@ -18,6 +18,7 @@ curl -A pcn-map-build -o sg.osm.pbf https://download.bbbike.org/osm/bbbike/Singa
 ```
 
 - `roads.bin` (~11 MB): cyclable ways as a directed graph, read by `RoadGraph.swift`.
+- `walk.bin` (~14 MB): every way a person may walk (steps included, both directions), same format, read by `RoadNetwork.walkGraph()` for the walk from bike parking to the door.
 - `nobike.json` (~1.6 MB): expressways, steps and `bicycle=no` ways, plus the points where they meet rideable roads, read by `NoBike.swift` for the safety checks.
 - `hazards.json` (~170 KB, ODbL): dismount points (`bicycle=dismount`) and unsignalled crossings of primary, trunk and secondary roads, with the road line around each so the app warns only when a route crosses it. Read by `Hazards.swift`.
 - `places.json` (~1.5 MB, ODbL): named places in Singapore (the extract also covers Johor; build.py clips at the OSM Singapore–Malaysia boundary), plus toilets, water, shelters and bike amenities within 1 km of a park connector, read by `Discovery.swift`. `places_overlay.json` is our own research (`scripts/places/overlay.src.json`), keyed by OSM ID.

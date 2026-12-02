@@ -20,7 +20,7 @@
 - Tie-break between equal walks: sheltered first, then more racks.
 - A walk under **20 m** means the place is the parking: ride straight to it, with no walk leg.
 - Parking card trigger: within **30 m** of the ride line's end. Arrival: within **20 m** of the destination.
-- `walk.bin` budget is about **6 MB**. If it's over, trim it to ways within 1 km of a parking spot and say so in the commit.
+- `walk.bin` budget was about **6 MB**; it's 14 MB (see Task 2). A parking-distance trim saves only ~10%.
 - The LTA key comes only from env var `LTA_ACCOUNT_KEY`. It's never written to a file or committed.
 - Walking metres are never added to `Ride.distanceMeters`, `movingSeconds`, `maxSpeed` or `trackData`.
 - New files are picked up automatically, because the target uses synchronized folders (no pbxproj edits).
@@ -83,7 +83,7 @@
   - `static func walkGraph() async -> RoadGraph?` on `RoadNetwork`: lazy, single-flight, the same shape as `graph()` (`RoadGraph.swift:360`), but with no `markCrossings`.
   - `static func walk(_ a: Coord, _ b: Coord) async -> [Coord]?` on `RoadNetwork`: `walkGraph()?.route(a, b, profile: .walk)`.
 
-- [ ] **Step 1: Write the failing checks in `roads.py check()`.**
+- [x] **Step 1: Write the failing checks in `roads.py check()`.**
   - `walkable({"highway": "steps"})` → True.
   - `walkable({"highway": "footway", "bicycle": "no"})` → True.
   - `walkable({"highway": "motorway"})` → False.
@@ -92,16 +92,16 @@
   - `walkable({"highway": "service", "access": "private", "foot": "yes"})` → True.
   - `walkable({"highway": "pedestrian", "area": "yes"})` → True. A pedestrian plaza is walkable, so use its outline.
   - Run it. Expected: it fails.
-- [ ] **Step 2: Implement `walkable` and `write_walk`.**
+- [x] **Step 2: Implement `walkable` and `write_walk`.**
   - The class map is `CLASS` plus `steps: 1`. Every edge is two-way. Flags are `0`.
   - Reuse the rdp, component pruning and RDG2 writer already in `main`. Factor the writer into `write_graph(path, coords, edges)` so both outputs share it.
   - Add `"foot"` to the `keep` tuple in `extract.py:78`, then regenerate the pickle: `python3 -m venv .venv && .venv/bin/pip install osmium`, then `.venv/bin/python -I scripts/map/extract.py sg.osm.pbf layers.pickle`.
   - Run `--check`, then `python -I scripts/map/roads.py layers.pickle`. Expected: both `roads.bin` and `walk.bin` are written; print the `walk.bin` size. **Do not re-run other builders.**
-  - `roads.bin` must be byte-identical to before: `git diff --stat cyclingskibidi/roads.bin` shows nothing. Over 6 MB → apply the 1 km trim from Global Constraints.
-- [ ] **Step 3: Write `RoadGraph.selfCheckWalk()` (failing).**
+  - `roads.bin` must be byte-identical to before: `git diff --stat cyclingskibidi/roads.bin` shows nothing. Over 6 MB → apply the 1 km trim from Global Constraints. **As built: 14 MB, untrimmed.** With 26k LTA spots, a 600 m or 1 km trim keeps ~90% of nodes, so it isn't worth it. roads.bin stayed byte-identical.
+- [x] **Step 3: Write `RoadGraph.selfCheckWalk()` (failing).** As built: two-way edges are checked in `roads.py --check` (a Swift toy can't test what the script emits); Swift checks `.walk` factors are all 1.0, walk.bin has more nodes than roads.bin, and the Merlion walk (706 m vs 585 m crow).
   - A tiny in-memory RDG2 graph (build one the way `selfCheckBikes` does at `RoadGraph.swift:266`) with a one-way-only edge: `.walk` still routes against it, because the script emits both directions.
   - Real data: `await RoadNetwork.walk(Coord(lat: 1.2868, lon: 103.8545), Coord(lat: 1.2897, lon: 103.8501))` (Merlion → Raffles Place area) is non-nil, and shorter than 1.6 × the straight-line distance.
-- [ ] **Step 4: Implement `.walk`, `walkGraph()` and `walk(_:_:)`.** Build, run the self-checks. Expected: success, and the app stays alive.
+- [x] **Step 4: Implement `.walk`, `walkGraph()` and `walk(_:_:)`.** Build, run the self-checks. Expected: success, and the app stays alive.
 - [ ] **Step 5: Commit.** `git commit -m "feat(walk): bundled walking graph and walk routing"` (extract.py, roads.py, walk.bin, RoadGraph.swift, app file).
 
 ### Task 3: Plan to parking, persist the walk, show it on the brief

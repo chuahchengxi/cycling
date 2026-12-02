@@ -60,6 +60,7 @@ struct cyclingskibidiApp: App {
         Task { await PCNDataset.selfCheck() }
         Task { await PCNRouting.selfCheck() }
         Task { await RoadNetwork.selfCheck() }
+        Task { await RoadNetwork.selfCheckWalk() }
         RoadGraph.selfCheckBikes()
         RoadGraph.selfCheckCrossings()
         RoadGraph.selfCheckLit()
