@@ -102,7 +102,7 @@
   - A tiny in-memory RDG2 graph (build one the way `selfCheckBikes` does at `RoadGraph.swift:266`) with a one-way-only edge: `.walk` still routes against it, because the script emits both directions.
   - Real data: `await RoadNetwork.walk(Coord(lat: 1.2868, lon: 103.8545), Coord(lat: 1.2897, lon: 103.8501))` (Merlion → Raffles Place area) is non-nil, and shorter than 1.6 × the straight-line distance.
 - [x] **Step 4: Implement `.walk`, `walkGraph()` and `walk(_:_:)`.** Build, run the self-checks. Expected: success, and the app stays alive.
-- [ ] **Step 5: Commit.** `git commit -m "feat(walk): bundled walking graph and walk routing"` (extract.py, roads.py, walk.bin, RoadGraph.swift, app file).
+- [x] **Step 5: Commit.** `git commit -m "feat(walk): bundled walking graph and walk routing"` (extract.py, roads.py, walk.bin, RoadGraph.swift, app file).
 
 ### Task 3: Plan to parking, persist the walk, show it on the brief
 
@@ -143,7 +143,7 @@
   - A `"Ride to the door instead"` button re-plans with waypoints `[waypoints.first, walkLeg.destination]` and sets `walkLegData = nil`.
   - Build, then check it in the simulator: search a place with parking nearby (e.g. "Chinatown"), and confirm the row, the dashed line, and that the toggle removes both.
   - As built: `-demo:ride-park` / `-demo:ride-park-full` plan a trip to Chinatown on launch (set the sim location first). Checked: "Park here: Chinatown MRT E · 30 racks, then 1 min walk". `WalkLeg` isn't Equatable (`StoredStep` isn't), so the checks compare fields. Equal walks = within 10 m.
-- [ ] **Step 5: Commit.** `git commit -m "feat(parking): ride to the nearest bike parking and show the walk"`
+- [x] **Step 5: Commit.** `git commit -m "feat(parking): ride to the nearest bike parking and show the walk"`
 
 ### Task 4: Walking stage in navigation
 
@@ -181,7 +181,7 @@
   - On `arrived`, show `"You've arrived at {place}"` with a Done button that calls the existing `end()` (`NavigateView.swift:437`).
   - Build. Check it in the simulator with a simulated GPX along a quick route that has parking: the card shows, walking turns appear, and arrival ends the trip. The saved Ride's distance equals the ridden part only.
   - As built: `-demo:ride-park-go` plans to Chinatown and starts the ride; moving the sim to the parking shows the card (checked). Walking, re-plan and arrival are covered by `selfCheckWalk()` feeding real `consume()` fixes, not by tapping through the sim. `atParking` measures to the parking spot itself (same as the ride end, and still right after a bike reroute).
-- [ ] **Step 4: Commit.** `git commit -m "feat(walk): walk turn-by-turn from the bike parking to the door"`
+- [x] **Step 4: Commit.** `git commit -m "feat(walk): walk turn-by-turn from the bike parking to the door"`
 
 ### Task 5: Bike parking in search and on the map
 
