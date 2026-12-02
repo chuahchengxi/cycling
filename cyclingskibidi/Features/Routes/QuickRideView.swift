@@ -66,6 +66,8 @@ struct QuickRideView: View {
         .task { here = await Here.coordinate() }
         #if DEBUG
         .onAppear { if Demo.screen == "ride-search" { query = "park" } }
+        // -demo:ride-park[-full]: plan a park-and-walk trip to Chinatown (set the sim's location first).
+        .onAppear { if Demo.screen?.hasPrefix("ride-park") == true, let s = Discovery.search("Chinatown", near: .init(latitude: 1.2847, longitude: 103.8443)).first { go(to: s) } }
         #endif
     }
 
@@ -175,10 +177,13 @@ struct QuickRideView: View {
                 return
             }
             here = from
-            let waypoints = [Coord(from), Coord(place.coordinate)]
+            // Park and walk: ride to the parking with the shortest walk, if there is one near.
+            let leg = await ParkAndWalk.choose(for: Coord(place.coordinate), name: place.name, walk: RoadNetwork.walk)
+            let waypoints = [Coord(from), leg?.parking.coord ?? Coord(place.coordinate)]
             let profile = RiderProfile.decode(profileRaw) ?? RiderProfile()
             do {
-                let plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today, bike: profile.bike)
+                var plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today, bike: profile.bike)
+                plan.walk = leg
                 guard plan.polyline.count > 1 else { error = "No way there by bike."; return }
                 let route = Route.make(name: "To \(place.name)", mode: mode, waypoints: waypoints, plan: plan)
                 route.isQuick = true

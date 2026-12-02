@@ -399,7 +399,8 @@ enum RoadNetwork {
 
     /// A walking line from `a` to `b`, or nil if they aren't connected on foot.
     static func walk(_ a: Coord, _ b: Coord) async -> [Coord]? {
-        await walkGraph()?.route(a, b, profile: .walk)
+        guard let g = await walkGraph() else { return nil }
+        return await Task.detached(priority: .userInitiated) { g.route(a, b, profile: .walk) }.value
     }
 
     static func selfCheckWalk() async {

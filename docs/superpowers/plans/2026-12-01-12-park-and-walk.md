@@ -121,7 +121,7 @@
   - `enum ParkAndWalk { static let searchRadius = 400.0, maxWalk = 500.0, maxCandidates = 8; static func choose(for destination: Coord, name: String, spots: [ParkingSpot] = BikeParking.bundled(), walk: (Coord, Coord) async -> [Coord]?) async -> WalkLeg? }`. Pass `walk` in so tests can stub it. Production passes `RoadNetwork.walk`.
   - `RoutePlan.walk: WalkLeg?`. `Route.walkLeg` decodes `walkLegData` (nil → nil).
 
-- [ ] **Step 1: Write `ParkAndWalk.selfCheck()` (failing), with a stub `walk` that returns `[a, b]` scaled by a per-spot factor.**
+- [x] **Step 1: Write `ParkAndWalk.selfCheck()` (failing), with a stub `walk` that returns `[a, b]` scaled by a per-spot factor.**
   - With spots at 100 m (unsheltered, 10 racks), 100 m (sheltered, 4 racks) and 300 m, the result is the sheltered 100 m spot. The tie goes to shelter.
   - A spot 350 m straight-line whose stubbed walk is 900 m (river): with nothing else around → `nil`. *(Review Focus 2.)*
   - A spot 2 m from the destination → `nil` (walk under 20 m means ride to it). *(Review Focus 1.)*
@@ -129,19 +129,20 @@
   - A `Route` with `walkLegData == nil` → `walkLeg == nil`. *(Review Focus 5.)*
   - After `route.apply(otherPlan)`, `route.walkLeg` is unchanged. *(Review Focus 3.)*
   - `WalkLeg.minutes` for 400 m → 5.
-- [ ] **Step 2: Implement `ParkAndWalk.choose`, `WalkLeg`, `RoutePlan.walk`, `Route.walkLegData`/`walkLeg`, and `Route.make`** writing `walkLegData = plan.walk.map(Blob.encode)`.
+- [x] **Step 2: Implement `ParkAndWalk.choose`, `WalkLeg`, `RoutePlan.walk`, `Route.walkLegData`/`walkLeg`, and `Route.make`** writing `walkLegData = plan.walk.map(Blob.encode)`.
   - Rank by walk distance, then sheltered, then racks.
   - Steps come from `PCNRouting.steps(from: line, roads: walkGraph)`.
   - Build, run the self-checks. Expected: they pass.
-- [ ] **Step 3: Wire `QuickRideView.go(to:)`.**
+- [x] **Step 3: Wire `QuickRideView.go(to:)`.**
   - Call `ParkAndWalk.choose` first. If there's a leg, waypoints = `[here, leg.parking.coord]`, `plan.walk = leg`, and the route name stays `"To \(place.name)"`.
   - If `nil`, keep today's path unchanged.
   - Build.
-- [ ] **Step 4: Update the brief.**
+- [x] **Step 4: Update the brief.**
   - When `route.walkLeg` is set, SheetView shows a row: `"Park here: {name} · {racks} racks · covered"`, then `"then {minutes} min walk to {destinationName}"`.
   - The map draws `walkLeg.polyline` as a dashed line, the same style the PAB `walkSegments` use, if there is one, otherwise a dashed `MKPolyline` overlay.
   - A `"Ride to the door instead"` button re-plans with waypoints `[waypoints.first, walkLeg.destination]` and sets `walkLegData = nil`.
   - Build, then check it in the simulator: search a place with parking nearby (e.g. "Chinatown"), and confirm the row, the dashed line, and that the toggle removes both.
+  - As built: `-demo:ride-park` / `-demo:ride-park-full` plan a trip to Chinatown on launch (set the sim location first). Checked: "Park here: Chinatown MRT E · 30 racks, then 1 min walk". `WalkLeg` isn't Equatable (`StoredStep` isn't), so the checks compare fields. Equal walks = within 10 m.
 - [ ] **Step 5: Commit.** `git commit -m "feat(parking): ride to the nearest bike parking and show the walk"`
 
 ### Task 4: Walking stage in navigation
