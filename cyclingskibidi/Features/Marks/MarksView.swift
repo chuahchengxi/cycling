@@ -140,6 +140,12 @@ struct CreditsView: View {
                     creditGroup("Park connectors and closures") {
                         Text("Park connector routes and closure notices from NParks, matched to OpenStreetMap paths.")
                     }
+                    creditGroup("LTA map layers") {
+                        let date = Bundle.main.url(forResource: "datamall-date", withExtension: "txt")
+                            .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Text("Contains information from Cycling Path, Footpath, Covered Link Way, Traffic Light, Pedestrian Overhead Bridge / Underpass, School Zone, Silver Zone and Train Station Exit accessed on \(date ?? "an unknown date") from LTA DataMall, which is made available under the terms of the Singapore Open Data Licence version 1.0.")
+                        Link("Singapore Open Data Licence", destination: URL(string: "https://datamall.lta.gov.sg/content/datamall/en/SingaporeOpenDataLicence.html")!)
+                    }
                     creditGroup("Bike parking") {
                         Text("Contains information from Bicycle Parking accessed on \(BikeParking.fetched ?? "an unknown date") from LTA DataMall, which is made available under the terms of the Singapore Open Data Licence version 1.0.")
                     }
