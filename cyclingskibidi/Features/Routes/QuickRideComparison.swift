@@ -1,0 +1,132 @@
+import SwiftUI
+
+struct QuickRideRequest: Identifiable {
+    let id = UUID()
+    let place: Sight
+    let preferred: RideMode
+    let profileRaw: String
+}
+
+struct QuickRideComparison: View {
+    let request: QuickRideRequest
+    let onChoose: ([Coord], RideMode, RoutePlan) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var waypoints: [Coord] = []
+    @State private var walk: WalkLeg?
+    @State private var plans: [RideMode: RoutePlan] = [:]
+    @State private var failures: [RideMode: String] = [:]
+    @State private var selected: RideMode?
+    @State private var locationError = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(request.place.name).font(.title2.bold())
+                    if locationError {
+                        KitBubble(label: "Kit · Location", text: "Check location access and try again so the ride can start where you are.", mood: .alarmed)
+                    } else {
+                        if let walk {
+                            KitBubble(label: "Park and walk", text: "\(walk.parkLine)\n\(walk.walkLine)")
+                        }
+                        KitHeader("Ride from your location")
+                        ForEach(RideMode.allCases) { mode in
+                            option(mode)
+                        }
+                        if let selected, let plan = plans[selected] {
+                            KitButton(title: "Preview \(selected.rawValue) ride", style: .primary) {
+                                onChoose(waypoints, selected, plan)
+                            }
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .kitScreen()
+            .navigationTitle("Compare routes")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .task { await compare() }
+    }
+
+    private func option(_ mode: RideMode) -> some View {
+        let chosen = selected == mode
+        return Button { selected = mode } label: {
+            HStack(spacing: 12) {
+                Image(mode.kitIcon).renderingMode(.template).resizable().frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(mode.rawValue).font(.headline)
+                    if let plan = plans[mode] {
+                        Text("\(Fmt.duration(plan.expected)) · \(Fmt.km(plan.distance)) · \(Int(plan.ascent.rounded())) m climb")
+                            .font(.subheadline)
+                        if !plan.noBikeCrossings.isEmpty {
+                            Label("Check crossings", systemImage: "exclamationmark.triangle").font(.footnote)
+                        }
+                    } else if let failure = failures[mode] {
+                        Text(failure).font(.footnote)
+                    } else {
+                        Text("Planning…").font(.footnote)
+                    }
+                }
+                Spacer(minLength: 0)
+                if plans[mode] != nil {
+                    Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                        .accessibilityHidden(true)
+                } else if failures[mode] == nil {
+                    ProgressView()
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .foregroundStyle(KitColor.ink)
+            .kitCard(padding: 14)
+        }
+        .buttonStyle(.kitPress)
+        .disabled(plans[mode] == nil)
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    // Each sheet owns one request. Detached searches inside Routing can outlive
+    // dismissal, so check cancellation before publishing or starting another mode.
+    private func compare() async {
+        let origin = await Here.coordinate()
+        guard !Task.isCancelled else { return }
+        guard let origin else { locationError = true; return }
+
+        let place = request.place
+        let destination = Coord(place.coordinate)
+        let exits = place.category == "station" ? StationExits.of(stationAt: destination) : []
+        let leg = await ParkAndWalk.choose(for: destination, name: place.name, exits: exits, walk: RoadNetwork.walk)
+        guard !Task.isCancelled else { return }
+        walk = leg
+        waypoints = [Coord(origin), leg?.parking.coord ?? destination]
+        let profile = RiderProfile.decode(request.profileRaw) ?? RiderProfile()
+        let start = Date.now
+        let modes = [request.preferred] + RideMode.allCases.filter { $0 != request.preferred }
+        for mode in modes {
+            guard !Task.isCancelled else { return }
+            do {
+                var plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today,
+                                                  start: start, scenic: mode == .leisure ? Route.defaultScenic : 0,
+                                                  bike: profile.bike)
+                guard !Task.isCancelled else { return }
+                guard plan.polyline.count > 1 else {
+                    failures[mode] = "No way there by bike."
+                    continue
+                }
+                plan.walk = leg
+                plans[mode] = plan
+                if selected == nil { selected = mode }
+            } catch {
+                guard !Task.isCancelled else { return }
+                failures[mode] = error.localizedDescription
+            }
+        }
+    }
+}

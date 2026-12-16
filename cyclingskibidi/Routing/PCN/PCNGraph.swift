@@ -2,11 +2,9 @@
 //  PCNGraph.swift
 //  cyclingskibidi
 //
-//  The Park Connector Network as a routable graph. Each connector vertex is
-//  quantised to a small grid cell; the cell is the node id, which both merges
-//  the tiny coordinate mismatches at real junctions and doubles as the spatial
-//  index for "nearest connector to this point." A* over it lives in the
-//  PCNGraph+AStar extension.
+//  The Park Connector Network as a routable graph.
+//  The grid indexes vertices. Ground distance determines which ones merge.
+//  A* lives in the PCNGraph+AStar extension.
 //
 
 import Foundation
@@ -42,15 +40,17 @@ nonisolated struct PCNGraph: Sendable {
     }
 
     init(named lines: [(name: String?, line: [Coord])], snapTolerance: Double = PCNGraph.defaultSnapTolerance) {
-        self.cell = snapTolerance / PCNGraph.metresPerDegree
+        // A cell diagonal is shorter than the tolerance, so one representative
+        // always fits. Two rings cover the tolerance on both axes in Singapore.
+        self.cell = snapTolerance / (1.5 * PCNGraph.metresPerDegree)
         for (label, line) in lines {
             var prev: GridKey?
             for v in line {
-                let k = Self.key(v, cell: cell)
+                let k = nearest(to: v, within: snapTolerance) ?? Self.key(v, cell: cell)
                 if coord[k] == nil { coord[k] = v }
                 if let label, name[k] == nil { name[k] = label }
                 if let p = prev, p != k {
-                    addEdge(p, k, weight: Geo.distance(coord[p]!.cl, v.cl))
+                    addEdge(p, k, weight: Geo.distance(coord[p]!.cl, coord[k]!.cl))
                 }
                 prev = k
             }
@@ -84,7 +84,7 @@ nonisolated struct PCNGraph: Sendable {
     /// small ring of neighbours (covers points just off the network).
     /// ponytail: ringCells=2 search radius — too small misses a node just across a
     /// cell boundary, too large wastes the scan. Tune alongside snapTolerance on-device.
-    func nearest(to c: Coord, ringCells: Int = 2) -> GridKey? {
+    func nearest(to c: Coord, ringCells: Int = 2, within limit: Double = .infinity) -> GridKey? {
         guard !coord.isEmpty else { return nil }
         let centre = Self.key(c, cell: cell)
         var best: GridKey?
@@ -94,12 +94,12 @@ nonisolated struct PCNGraph: Sendable {
                 let k = GridKey(la: centre.la + dla, lo: centre.lo + dlo)
                 guard let nc = coord[k] else { continue }
                 let d = Geo.distance(c.cl, nc.cl)
-                if d < bestD { bestD = d; best = k }
+                if d <= limit, d < bestD { bestD = d; best = k }
             }
         }
         // Fall back to a full scan only if the ring found nothing (point far from
         // the network — rare, and the gap router will bridge it anyway).
-        if best == nil {
+        if best == nil, limit.isInfinite {
             for (k, nc) in coord {
                 let d = Geo.distance(c.cl, nc.cl)
                 if d < bestD { bestD = d; best = k }
@@ -121,11 +121,7 @@ nonisolated struct PCNGraph: Sendable {
     /// A detour round a closure is taken only up to this ratio of the open route.
     static let maxDetourRatio: Double = 1.3
 
-    /// A copy with closure and walk-zone costs added to every edge with an endpoint inside a circle,
-    /// and an edge with an endpoint inside an `avoid` circle costing `avoidCostFactor` times its
-    /// length (never a removal).
-    /// ponytail: endpoint-only test; edges longer than ~50 m (max in seed 857 m) can miss a small
-    /// circle. Split long edges at graph build if that shows up.
+    /// Check the entire edge for closures. Other preferences use endpoint costs.
     func penalised(closed: [NoGoCircle], walk: [NoGoCircle], avoid: [NoGoCircle] = [], crossings: [NoGoCircle] = []) -> PCNGraph {
         guard !closed.isEmpty || !walk.isEmpty || !avoid.isEmpty || !crossings.isEmpty else { return self }
         func inside(_ c: Coord, _ n: NoGoCircle) -> Bool {   // cheap latitude reject before the haversine
@@ -140,18 +136,34 @@ nonisolated struct PCNGraph: Sendable {
         }
         func extra(_ k: GridKey) -> Double {
             let c = coord[k]!
-            if closed.contains(where: { inside(c, $0) }) { return Self.closedExtraMeters }
             if walk.contains(where: { inside(c, $0) }) { return Self.walkExtraMeters }
             if near(c).contains(where: { inside(c, $0) }) { return Self.crossingExtraMeters }
             return 0
         }
         func avoided(_ k: GridKey) -> Bool { avoid.contains { inside(coord[k]!, $0) } }
+        // Index closures by latitude band so each edge only tests nearby circles.
+        func band(_ latitude: Double) -> Int { Int(floor(latitude * 1000)) }
+        var closures: [Int: [NoGoCircle]] = [:]
+        for zone in closed {
+            let pad = zone.radiusMeters / Self.metresPerDegree
+            for row in band(zone.coord.lat - pad)...band(zone.coord.lat + pad) {
+                closures[row, default: []].append(zone)
+            }
+        }
+        func blocked(_ a: Coord, _ b: Coord) -> Bool {
+            for row in band(min(a.lat, b.lat))...band(max(a.lat, b.lat)) {
+                if closures[row]?.contains(where: { $0.intersects(a, b) }) == true { return true }
+            }
+            return false
+        }
         let extras = coord.keys.reduce(into: [GridKey: Double]()) { if case let e = extra($1), e > 0 { $0[$1] = e } }
         let avoids = avoid.isEmpty ? [] : Set(coord.keys.filter(avoided))
         var g = self
         for (a, list) in adj {
             g.adj[a] = list.map { (b, w) in
-                (b, w * (avoids.contains(a) || avoids.contains(b) ? Self.avoidCostFactor : 1) + max(extras[a] ?? 0, extras[b] ?? 0))
+                let isClosed = !closed.isEmpty && blocked(coord[a]!, coord[b]!)
+                let penalty = isClosed ? Self.closedExtraMeters : max(extras[a] ?? 0, extras[b] ?? 0)
+                return (b, w * (avoids.contains(a) || avoids.contains(b) ? Self.avoidCostFactor : 1) + penalty)
             }
         }
         return g
@@ -234,6 +246,14 @@ extension PCNGraph {
 
     static func selfCheck() {
         let g = fixture()
+        // Straddle a 6 m cell boundary, then span opposite corners of one cell.
+        func point(_ x: Double, _ y: Double) -> Coord {
+            Coord(lat: y / metresPerDegree, lon: x / metresPerDegree)
+        }
+        let joined = PCNGraph(polylines: [[point(-20, 0), point(2.4, 0)], [point(3.6, 0), point(20, 0)]])
+        assert(joined.path(from: point(-20, 0), to: point(20, 0))?.count == 3, "nearby ends must connect")
+        let separate = PCNGraph(polylines: [[point(-2.9, -2.9)], [point(2.9, 2.9)]])
+        assert(separate.nodeCount == 2, "diagonal exceeds the snap tolerance")
         // Three distinct vertices, but the shared junction is one node -> 3 nodes.
         assert(g.nodeCount == 3, "junction not merged: \(g.nodeCount) nodes")
         // The junction node has degree 2 (one edge to each leg's far end).

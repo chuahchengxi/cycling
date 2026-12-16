@@ -12,6 +12,17 @@ import Foundation
 nonisolated struct NoGoCircle: Sendable {
     var coord: Coord
     var radiusMeters: Double
+
+    /// Closest point on the segment in a local frame centred on the circle.
+    func intersects(_ a: Coord, _ b: Coord) -> Bool {
+        let pad = radiusMeters / PCNGraph.metresPerDegree
+        guard coord.lat >= min(a.lat, b.lat) - pad, coord.lat <= max(a.lat, b.lat) + pad else { return false }
+        let p = Geo.project(a.cl, origin: coord.cl), q = Geo.project(b.cl, origin: coord.cl)
+        let dx = q.x - p.x, dy = q.y - p.y
+        let length2 = dx * dx + dy * dy
+        let t = length2 > 0 ? min(1, max(0, -(p.x * dx + p.y * dy) / length2)) : 0
+        return hypot(p.x + t * dx, p.y + t * dy) <= radiusMeters
+    }
 }
 
 nonisolated struct Closure: Codable, Sendable, Identifiable {

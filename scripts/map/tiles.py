@@ -24,6 +24,7 @@ parser.add_argument("layers")
 parser.add_argument("zooms", nargs="?", default="11-16")
 parser.add_argument("--datamall", help="cached CyclingPath and CoveredLinkWay directory")
 parser.add_argument("--preview")
+parser.add_argument("--vectors", action="store_true", help="build close-zoom vectors.pack instead of PNGs")
 args = parser.parse_args()
 PREVIEW = args.preview
 a, b = map(int, args.zooms.split("-"))
@@ -178,6 +179,14 @@ pcn = [LineString([(c[0], c[1]) for c in f["geometry"]["coordinates"]])
 pcn_tree = STRtree(pcn)
 labels = [(k, n, lo, la) for k, n, lo, la in L["labels"]]
 labels += [("park", n, p.representative_point().x, p.representative_point().y) for n, p in named_parks]
+if args.vectors:
+    if not args.datamall: parser.error("--vectors needs --datamall for cycling and shelter geometry")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from vectors import build
+    build(ROOT, tile_range(16), px, lonlat, LIGHT, DARK, land, trees, line_trees, LINE,
+          (pcn_tree, pcn), road_trees, ROAD, covered_index, cycling_index, labels, L["roads"])
+    sys.exit(0)
+
 fonts = {}
 
 def font(size, bold):

@@ -21,7 +21,7 @@ enum PCNRouting {
     /// same network without them (nil = `graph`); `fallbacks` are tried in order when `graph`
     /// gives nothing usable (a half-strength scenic graph, then closures only, ...). Per waypoint pair the penalised path
     /// is used when it avoids every `closed` circle within `maxDetourRatio` of the
-    /// open path; otherwise the open path is ridden and each run of closed vertices
+    /// open path; otherwise the open path is ridden and each run of closed edges
     /// becomes an off-connector `gap` leg round it. Runs off the main actor.
     @concurrent nonisolated static func stitched(
         waypoints: [Coord],
@@ -34,7 +34,9 @@ enum PCNRouting {
     ) async -> (poly: [Coord], offSegments: [[Coord]], offMeters: Double) {
         guard waypoints.count >= 2 else { return ([], [], 0) }
         let base = base ?? graph
-        func isClosed(_ c: Coord) -> Bool { closed.contains { Geo.distance(c.cl, $0.coord.cl) <= $0.radiusMeters } }
+        func blocked(_ a: Coord, _ b: Coord) -> Bool { closed.contains { $0.intersects(a, b) } }
+
+        func isClosed(_ c: Coord) -> Bool { blocked(c, c) }
 
         var poly: [Coord] = []
         var offSegments: [[Coord]] = []
@@ -64,7 +66,8 @@ enum PCNRouting {
             // turn (so a scenic bend or a crowd to avoid never breaks the cap or forces road gap legs).
             if !closed.isEmpty || !avoid.isEmpty || !fallbacks.isEmpty {
                 for g in [graph] + fallbacks {
-                    guard let p = g.path(from: entry, to: exit), !p.contains(where: isClosed),
+                    guard let p = g.path(from: entry, to: exit), !isClosed(entryC),
+                          !zip(p, p.dropFirst()).contains(where: blocked),
                           base.pathLength(p) <= PCNGraph.maxDetourRatio * base.pathLength(open) else { continue }
                     onPCN = p
                     break
@@ -75,20 +78,22 @@ enum PCNRouting {
             if Geo.distance(a.cl, entryC.cl) > gapEpsilon, !isClosed(entryC) { append(await gap(a, entryC), off: true) }
             else { append([a], off: false) }
             // entry -> exit along the PCN, each closed run swapped for a gap leg round it.
-            var k = 0
-            while k < onPCN.count {
-                guard isClosed(onPCN[k]) else {
-                    var j = k
-                    while j < onPCN.count, !isClosed(onPCN[j]) { j += 1 }
-                    append(Array(onPCN[k..<j]), off: false); k = j; continue
+            var previous: Int?
+            for k in onPCN.indices where !isClosed(onPCN[k]) {
+                if let previous {
+                    if k > previous + 1 || blocked(onPCN[previous], onPCN[k]) {
+                        append(await gap(onPCN[previous], onPCN[k]), off: true)
+                    }
+                } else if k > 0 {
+                    append(await gap(a, onPCN[k]), off: true)
                 }
-                var j = k
-                while j < onPCN.count, isClosed(onPCN[j]) { j += 1 }
-                let from = poly.last ?? a, to = j < onPCN.count ? onPCN[j] : b
-                append(await gap(from, to), off: true); k = j
+                append([onPCN[k]], off: false)
+                previous = k
             }
-            // exit node -> destination (gap). A closed exit node already gapped to `b` above.
-            if isClosed(exitC) { continue }
+            if isClosed(exitC) {
+                append(await gap(poly.last ?? a, b), off: true)
+                continue
+            }
             if Geo.distance(exitC.cl, b.cl) > gapEpsilon { append(await gap(exitC, b), off: true) }
             else { append([b], off: false) }
         }
@@ -245,6 +250,13 @@ extension PCNRouting {
         // 2. Short open detour (square, other side ~444 m vs 444 m): detour wins, no gap leg.
         let other = Coord(lat: 1.302, lon: 103.800)
         let sq = PCNGraph(polylines: [[west, corner, north], [west, other, north]])
+        // Both endpoints are open. The midpoint must still trigger a detour or a road gap.
+        let middle = [NoGoCircle(coord: Coord(lat: 1.300, lon: 103.801), radiusMeters: 40)]
+        let gapRoute = await stitched(waypoints: [west, north], graph: g1, closed: middle, gap: { [$0, $1] })
+        assert(gapRoute.offSegments == [[west, corner]], "bridge only the blocked edge")
+        let detour = await stitched(waypoints: [west, north], graph: sq.penalised(closed: middle, walk: []),
+                                    base: sq, closed: middle, gap: { [$0, $1] })
+        assert(detour.poly == [west, other, north] && detour.offSegments.isEmpty)
         let r2 = await stitched(waypoints: [west, north], graph: sq.penalised(closed: [shut], walk: []), base: sq,
                                 closed: [shut], gap: { [$0, $1] })
         assert(r2.offSegments.isEmpty && !r2.poly.contains(where: inside), "should take the open side")

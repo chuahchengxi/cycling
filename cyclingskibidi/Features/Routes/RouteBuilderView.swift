@@ -22,7 +22,9 @@ struct RouteBuilderView: View {
     /// The mode CreateRouteFlow sent us in, kept as the map builder's starting
     /// point; the segmented control below can then move it to any of the three.
     @State private var mode: RideMode
-    @State private var focus: MapFocus? = .user()
+    @State private var focus: MapFocus?
+    @State private var movedMap = false
+    @State private var framingLoop = false
     @State private var mapRegion: MKCoordinateRegion?
     @State private var waypoints: [Coord] = []
     @State private var plan = RoutePlan()
@@ -121,7 +123,17 @@ struct RouteBuilderView: View {
     private var map: some View {
         OfflineMap(lines: mapLines, pins: mapPins, focus: focus, showsUser: true, showsUserButton: true,
                    onTap: { coord in tapped = nil; waypoints.append(Coord(coord)); replan() },
-                   onRegionChange: { mapRegion = $0 })
+                   onRegionChange: { mapRegion = $0 },
+                   onUserMove: { movedMap = true; framingLoop = false })
+            .task {
+                guard focus == nil, !movedMap, waypoints.isEmpty,
+                      let here = await Here.coordinate(), !Task.isCancelled,
+                      !movedMap, focus == nil, waypoints.isEmpty,
+                      CLLocationCoordinate2DIsValid(here),
+                      abs(here.latitude - TilePack.coverage.center.latitude) <= TilePack.coverage.span.latitudeDelta / 2,
+                      abs(here.longitude - TilePack.coverage.center.longitude) <= TilePack.coverage.span.longitudeDelta / 2 else { return }
+                focus = .region(MapFocus.nearby(here))
+            }
             .ignoresSafeArea()
     }
 
@@ -220,6 +232,10 @@ struct RouteBuilderView: View {
         .onChange(of: topHeight, initial: true) { old, _ in
             // Anything but a size the rider dragged to follows the content: it opens collapsed.
             if detent != .medium && detent != .large { detent = collapsed }
+            if framingLoop && !planning && !plan.polyline.isEmpty {
+                frameLoop()
+                framingLoop = false
+            }
         }
         .presentationBackgroundInteraction(.enabled)
         .presentationDragIndicator(.visible)
@@ -367,10 +383,8 @@ struct RouteBuilderView: View {
 
     private func clearAll() {
         waypoints = []
-        plan = RoutePlan()
-        generation += 1
-        sights = nil
-        sightsLoading = false
+        direct = nil
+        replan()
     }
 
     @ViewBuilder
@@ -411,7 +425,7 @@ struct RouteBuilderView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var canSave: Bool { !plan.polyline.isEmpty && !planning && !(mode != .fast && sightsLoading) }
+    private var canSave: Bool { plan.polyline.count >= 2 && !planning && !(mode != .fast && sightsLoading) }
 
     private var difficulty: Difficulty {
         .rated(distanceMeters: plan.distance, ascentMeters: plan.ascent)
@@ -504,17 +518,17 @@ struct RouteBuilderView: View {
         query = ""
     }
 
+    private func frameLoop() {
+        let points = plan.polyline.isEmpty ? waypoints : plan.polyline
+        focus = .fit(points.coordinates, sheetHeight: max(240, topHeight + 26))
+    }
+
     private func use(_ loop: PresetLoop) {
+        plan = RoutePlan()
         waypoints = loop.waypoints
         detent = collapsed   // the sheet gets out of the way of the loop
-        // Whole loop in view; extra padding since the panel covers the lower part of the map.
-        // The panel covers the lower half of the map: centre the loop in the half above it.
-        let lats = loop.waypoints.map(\.lat), lons = loop.waypoints.map(\.lon)
-        if let la0 = lats.min(), let la1 = lats.max(), let lo0 = lons.min(), let lo1 = lons.max() {
-            let span = max(la1 - la0, lo1 - lo0, 0.01) * 1.6
-            focus = .region(.init(center: .init(latitude: (la0 + la1) / 2 - span * 0.9, longitude: (lo0 + lo1) / 2),
-                                  span: .init(latitudeDelta: span * 2.6, longitudeDelta: span)))
-        }
+        framingLoop = true
+        frameLoop()
         sights = nil
         sightsLoading = false
         direct = nil
@@ -534,9 +548,17 @@ struct RouteBuilderView: View {
         planTask?.cancel()
         generation += 1
         let gen = generation
-        guard waypoints.count >= 2 else { plan = RoutePlan(); planning = false; sights = nil; sightsLoading = false; return }
+        error = nil
+        sights = nil
+        sightsLoading = false
+        tapped = nil
+        guard waypoints.count >= 2 else {
+            plan = RoutePlan()
+            planning = false
+            framingLoop = false
+            return
+        }
         planning = true
-        if mode == .fast { sights = nil; sightsLoading = false }
         let currentMode = mode
         let profile = RiderProfile.decode(profileRaw) ?? RiderProfile()
         let currentWaypoints = waypoints
@@ -555,6 +577,7 @@ struct RouteBuilderView: View {
                 }
                 plan = fresh
                 planning = false
+                if framingLoop { frameLoop() }
                 if currentMode != .fast, !fresh.polyline.isEmpty {
                     sights = nil
                     sightsLoading = true
@@ -574,6 +597,9 @@ struct RouteBuilderView: View {
                 }
             } catch {
                 guard gen == generation else { return }
+                // Never save an earlier line paired with the new pins after a failure.
+                plan = RoutePlan()
+                framingLoop = false
                 self.error = error.localizedDescription
                 planning = false
             }

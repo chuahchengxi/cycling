@@ -214,7 +214,8 @@ enum Routing {
             if abs(sc.distance - d.distance) > 1 || sc.polyline.count != d.polyline.count { bent += 1 }
             sums.append("\(Int(d.distance))→\(Int(sc.distance))")
         }
-        print("Scenic real: bent \(bent)/4 trips \(sums)\(bent == 0 ? " — check the scenic data" : "")")
+        assert(bent > 0, "Scenic did not change any real trip: \(sums)")
+        print("Scenic real: bent \(bent)/4 trips \(sums)")
     }
 
     /// Stretch a short profile back over every vertex, linearly.
@@ -359,9 +360,15 @@ extension Routing {
         let je = Coord(lat: 1.3331, lon: 103.7422), cl = Coord(lat: 1.3151, lon: 103.7652)
         let pab = try? await plan(through: [je, cl], mode: .moderate, bike: .pab)
         assert((pab?.polyline.count ?? 0) > 2 && pab?.bike == .pab, "a PAB must get a route Jurong East → Clementi")
-        let walked = pab?.walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) } ?? 0
-        print("Bike check: PAB Jurong East → Clementi \(Int(pab?.distance ?? 0)) m, \(pab?.walkSegments.count ?? 0) footpath stretches to push, \(Int(walked)) m")
-        let saved = Route.make(name: "PAB", mode: .moderate, waypoints: [je, cl], plan: pab ?? RoutePlan())
+
+        // The first road leg of this QA route includes a 13 m footpath.
+        let pins = [Coord(lat: 1.3205657895, lon: 103.9128584543), Coord(lat: 1.2835948268, lon: 103.8205073937)]
+        guard let shortWalk = try? await plan(through: pins, mode: .moderate, bike: .pab) else {
+            return assertionFailure("PAB footpath route failed")
+        }
+        let walked = shortWalk.walkSegments.map { Geo.cumulative($0.coordinates).last ?? 0 }
+        assert(walked.contains { $0 > 0 && $0 < 15 }, "missing short footpath: \(walked)")
+        let saved = Route.make(name: "PAB", mode: .moderate, waypoints: pins, plan: shortWalk)
         assert(saved.walkClosures.count == saved.walkSegments.count && saved.walkClosures.allSatisfy { $0.kind == .noCycling && !$0.circles.isEmpty },
                "each walked stretch becomes one walk-your-bike zone")
 

@@ -69,6 +69,7 @@ struct SheetView: View {
                         heatHint
                         climb
                         elevationGraph
+                        RoutePathBreakdown(route: route)
                         if !noBike.crossings.isEmpty || !noBike.walk.isEmpty { noBikeList }
                         if let line = Hazards.briefLine(hazards.map(\.hazard)) { hazardList(line) }
                         if closures.active.contains(where: { $0.kind == .closure }) || !closures.expired.isEmpty { closureList }

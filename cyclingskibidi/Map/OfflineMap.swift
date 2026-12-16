@@ -57,24 +57,31 @@ struct CalloutTail: Shape {
 /// Where the camera should go. A new value (new `token`) is applied once; the
 /// rider is free to pan afterwards.
 struct MapFocus: Equatable {
-    enum Kind { case user(heading: Bool), region(MKCoordinateRegion), camera(MKMapCamera) }
+    enum Kind { case region(MKCoordinateRegion), camera(MKMapCamera), bounds(MKMapRect, CGFloat) }
     var kind: Kind
     var token = UUID()
     static func == (a: MapFocus, b: MapFocus) -> Bool { a.token == b.token }
 
-    static func user(heading: Bool = false) -> MapFocus { MapFocus(kind: .user(heading: heading)) }
+    static func nearby(_ center: CLLocationCoordinate2D) -> MKCoordinateRegion {
+        MKCoordinateRegion(center: center, latitudinalMeters: 1200, longitudinalMeters: 1200)
+    }
+
     static func region(_ r: MKCoordinateRegion) -> MapFocus { MapFocus(kind: .region(r)) }
     /// A tilted camera looking along `heading` (the ride view).
     static func camera(center: CLLocationCoordinate2D, heading: Double, distance: Double, pitch: Double) -> MapFocus {
         MapFocus(kind: .camera(MKMapCamera(lookingAtCenter: center, fromDistance: distance, pitch: pitch, heading: heading)))
     }
-    /// Frame a line with a little air round it.
-    static func fit(_ coords: [CLLocationCoordinate2D], pad: Double = 1.4, minSpan: Double = 0.005) -> MapFocus? {
-        guard let la0 = coords.map(\.latitude).min(), let la1 = coords.map(\.latitude).max(),
-              let lo0 = coords.map(\.longitude).min(), let lo1 = coords.map(\.longitude).max() else { return nil }
-        return .region(MKCoordinateRegion(
-            center: .init(latitude: (la0 + la1) / 2, longitude: (lo0 + lo1) / 2),
-            span: .init(latitudeDelta: max((la1 - la0) * pad, minSpan), longitudeDelta: max((lo1 - lo0) * pad, minSpan))))
+    /// Fit the route in the space above the collapsed sheet, including short trips.
+    static func fit(_ coords: [CLLocationCoordinate2D], sheetHeight: CGFloat) -> MapFocus? {
+        guard let first = coords.first else { return nil }
+        let point = MKMapPoint(first)
+        let radius = 125 * MKMapPointsPerMeterAtLatitude(first.latitude)
+        var rect = MKMapRect(x: point.x, y: point.y, width: 1, height: 1)
+        for coord in coords.dropFirst() {
+            rect = rect.union(MKMapRect(origin: MKMapPoint(coord), size: .init(width: 1, height: 1)))
+        }
+        rect = rect.insetBy(dx: min(0, rect.width / 2 - radius), dy: min(0, rect.height / 2 - radius))
+        return MapFocus(kind: .bounds(rect, sheetHeight))
     }
 }
 
@@ -99,6 +106,7 @@ struct OfflineMap: UIViewRepresentable {
     var onRegionChange: ((MKCoordinateRegion) -> Void)?
     /// The rider panned, zoomed or rotated the map by hand.
     var onUserMove: (() -> Void)?
+    var onMoveFinished: (() -> Void)?
     /// After sunset on a ride: the dark tiles, as in dark mode.
     var night = false
 
@@ -115,9 +123,10 @@ struct OfflineMap: UIViewRepresentable {
         map.isRotateEnabled = true
         map.cameraBoundary = MKMapView.CameraBoundary(coordinateRegion: TilePack.coverage)
         map.cameraZoomRange = MKMapView.CameraZoomRange(minCenterCoordinateDistance: 150, maxCenterCoordinateDistance: 90_000)
-        map.setRegion(initialRegion ?? TilePack.coverage, animated: false)
+        let fallback = MapFocus.nearby(.init(latitude: 1.293, longitude: 103.852))
+        map.setRegion(initialRegion ?? fallback, animated: false)
         map.isUserInteractionEnabled = interactive
-        map.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:))))
+        context.coordinator.observeGestures(on: map)
         let coordinator = context.coordinator
         map.registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (map: MKMapView, _) in
             coordinator.applyTheme(map)
@@ -176,28 +185,78 @@ struct OfflineMap: UIViewRepresentable {
         c.sync(pins: pins, on: map)
         if let focus, focus != c.applied {
             c.applied = focus
-            switch focus.kind {
-            case .user(let heading): map.setUserTrackingMode(heading ? .followWithHeading : .follow, animated: true)
-            case .camera(let cam):
-                map.setCamera(cam, animated: c.hasAppeared)
-            case .region(let r):
-                // Before the first layout the map has no size and would fit the region to nothing.
-                if map.bounds.isEmpty {
-                    DispatchQueue.main.async { map.setRegion(map.regionThatFits(r), animated: false) }
-                } else {
-                    map.setRegion(map.regionThatFits(r), animated: c.hasAppeared)
+            if map.bounds.isEmpty {
+                DispatchQueue.main.async { [weak map, weak c] in
+                    guard let map, let c, c.applied == focus else { return }
+                    c.move(map, to: focus, animated: false)
                 }
+            } else {
+                c.move(map, to: focus, animated: c.hasAppeared)
             }
         }
         c.hasAppeared = true
     }
 
-    final class Coordinator: NSObject, MKMapViewDelegate {
+    final class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var parent: OfflineMap?
         var applied: MapFocus?
         var hasAppeared = false
+
+        func move(_ map: MKMapView, to focus: MapFocus, animated: Bool) {
+            let animate = animated && !UIAccessibility.isReduceMotionEnabled
+            if map.userTrackingMode != .none { map.setUserTrackingMode(.none, animated: false) }
+            switch focus.kind {
+            case .camera(let camera):
+                map.setCamera(camera, animated: animate)
+            case .region(let region):
+                map.setRegion(region, animated: animate)
+            case .bounds(let rect, let sheet):
+                let height = map.bounds.height
+                let top = min(map.safeAreaInsets.top + 100, height * 0.28)
+                let bottom = min(sheet + map.safeAreaInsets.bottom + 36, height * 0.52)
+                map.setVisibleMapRect(rect, edgePadding: UIEdgeInsets(top: top, left: 38, bottom: bottom, right: 38), animated: animate)
+            }
+        }
+
+        // Observe gestures alongside MapKit without depending on its private view hierarchy.
+        func observeGestures(on map: MKMapView) {
+            let doubleTap = UITapGestureRecognizer()
+            doubleTap.numberOfTapsRequired = 2
+            let zoomOut = UITapGestureRecognizer()
+            zoomOut.numberOfTouchesRequired = 2
+            for gesture in [UIPanGestureRecognizer(), UIPinchGestureRecognizer(), UIRotationGestureRecognizer(), doubleTap, zoomOut] as [UIGestureRecognizer] {
+                gesture.cancelsTouchesInView = false
+                gesture.delegate = self
+                gesture.addTarget(self, action: #selector(moved(_:)))
+                map.addGestureRecognizer(gesture)
+            }
+            if parent?.onTap != nil {
+                let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+                tap.require(toFail: doubleTap)
+                map.addGestureRecognizer(tap)
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+
+        private var activeGestures = Set<ObjectIdentifier>()
+
+        @objc private func moved(_ gesture: UIGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                activeGestures.insert(ObjectIdentifier(gesture))
+                parent?.onUserMove?()
+            case .ended, .cancelled:
+                if gesture is UITapGestureRecognizer { parent?.onUserMove?() }
+                activeGestures.remove(ObjectIdentifier(gesture))
+                if activeGestures.isEmpty { parent?.onMoveFinished?() }
+            default: break
+            }
+        }
+
         let location = CLLocationManager()
         private var overlaySignature = ""
+        private var drawnLines: [MapLine] = []
         private var annotations: [String: PinAnnotation] = [:]
 
         func sync(lines: [MapLine], discs: [MapDisc], on map: MKMapView) {
@@ -205,7 +264,11 @@ struct OfflineMap: UIViewRepresentable {
             func key(_ c: CLLocationCoordinate2D?) -> String { c.map { "\($0.latitude),\($0.longitude)" } ?? "-" }
             let sig = lines.map { "\($0.coords.count)|\(key($0.coords.first))|\(key($0.coords.last))|\($0.color)|\($0.width)|\($0.dashed)" }.joined(separator: ";")
                 + "#" + discs.map { "\(key($0.center))|\($0.radius)|\($0.color)" }.joined(separator: ";")
-            guard sig != overlaySignature else { return }
+            // A reroute can replace interior vertices without changing the endpoints or count.
+            if sig == overlaySignature && zip(lines, drawnLines).allSatisfy({ current, old in
+                current.coords.elementsEqual(old.coords) { $0.latitude == $1.latitude && $0.longitude == $1.longitude }
+            }) { return }
+            drawnLines = lines
             overlaySignature = sig
             map.removeOverlays(map.overlays.filter { !($0 is MKTileOverlay) })
             for l in lines where l.coords.count > 1 {
@@ -227,6 +290,14 @@ struct OfflineMap: UIViewRepresentable {
             }
             for pin in pins {
                 if let a = annotations[pin.id] {
+                    if case .marker(let symbol, let tint) = pin.look,
+                       case .marker(let oldSymbol, let oldTint) = a.pin.look,
+                       symbol != oldSymbol || tint != oldTint || pin.title != a.pin.title,
+                       let marker = map.view(for: a) as? MKMarkerAnnotationView {
+                        marker.glyphImage = UIImage(systemName: symbol)
+                        marker.markerTintColor = tint
+                        marker.accessibilityLabel = pin.title
+                    }
                     a.pin = pin
                     if a.coordinate.latitude != pin.coordinate.latitude || a.coordinate.longitude != pin.coordinate.longitude {
                         a.coordinate = pin.coordinate
@@ -324,18 +395,12 @@ struct OfflineMap: UIViewRepresentable {
         func mapView(_ map: MKMapView, didAdd views: [MKAnnotationView]) {
             guard let v = views.first(where: { ($0.annotation as? PinAnnotation)?.pin.callout == true }) else { return }
             let safe = map.bounds.inset(by: map.safeAreaInsets).insetBy(dx: 8, dy: 8)
-            let f = v.frame
+            let f = v.convert(v.bounds, to: map)
             let dx = f.minX < safe.minX ? f.minX - safe.minX : f.maxX > safe.maxX ? f.maxX - safe.maxX : 0
-            let dy = f.minY < safe.minY ? f.minY - safe.minY : 0
+            let dy = f.minY < safe.minY ? f.minY - safe.minY : f.maxY > safe.maxY ? f.maxY - safe.maxY : 0
             guard dx != 0 || dy != 0 else { return }
             let mid = CGPoint(x: map.bounds.midX + dx, y: map.bounds.midY + dy)
             map.setCenter(map.convert(mid, toCoordinateFrom: map), animated: true)
-        }
-
-        func mapView(_ map: MKMapView, regionWillChangeAnimated animated: Bool) {
-            // A gesture, not our own camera moves: the map's own recognizers are mid-touch.
-            let byHand = map.subviews.first?.gestureRecognizers?.contains { $0.state == .began || $0.state == .changed } ?? false
-            if byHand { parent?.onUserMove?() }
         }
 
         func mapView(_ map: MKMapView, regionDidChangeAnimated animated: Bool) {
@@ -399,6 +464,7 @@ nonisolated final class TilePack: @unchecked Sendable {
 
     /// PNG bytes for a tile; the sea tile outside coverage; nil above the shallowest zoom.
     func tile(z: Int, x: Int, y: Int, dark: Bool = false) -> Data? {
+        if z >= Self.maxZ, let png = VectorMap.shared.tile(z: z, x: x, y: y, dark: dark) { return png }
         if z > Self.maxZ { return deeper(z: z, x: x, y: y, dark: dark) }
         guard let e = index[Self.key(z, x, y)] ?? index[Self.key(0, 0, 0)] else { return nil }   // else the sea
         let png = data.subdata(in: e.offset..<e.offset + e.length)
@@ -486,13 +552,19 @@ nonisolated final class TilePack: @unchecked Sendable {
         let mid = shot?.point(.init(latitude: 1.29, longitude: 103.85))
         assert(mid.map { abs($0.x - 150) < 1 && abs($0.y - 75) < 1 } ?? false, "the centre lands mid-picture")
         assert(!p.isEmpty, "tiles.pack missing from the bundle")
-        // Central Singapore at z14 is bundled; a deeper zoom is scaled from z16; far away is sea.
+        // Central Singapore at z14 is bundled; deeper zooms redraw vectors; far away is sea.
         let n = 1 << 14
         let x = Int((103.85 + 180) / 360 * Double(n))
         let y = Int((1 - asinh(tan(1.29 * .pi / 180)) / .pi) / 2 * Double(n))
         assert(p.index[key(14, x, y)] != nil, "central Singapore tile missing at z14")
         assert(p.tile(z: 14, x: x, y: y).flatMap(UIImage.init(data:)) != nil, "tile bytes aren't a PNG")
-        assert(p.tile(z: 18, x: x << 4, y: y << 4).flatMap(UIImage.init(data:))?.size.width == 256, "overzoom tile wrong")
+        for zoom in 16...20 {
+            let shift = zoom - 14
+            let day = VectorMap.shared.tile(z: zoom, x: x << shift, y: y << shift, dark: false)
+            let night = VectorMap.shared.tile(z: zoom, x: x << shift, y: y << shift, dark: true)
+            assert(day.flatMap(UIImage.init(data:))?.cgImage?.width == 512 && day != night && night != nil,
+                   "missing day or night vector geometry at zoom \(zoom)")
+        }
         assert(p.tile(z: 14, x: 0, y: 0) != nil, "outside coverage must fall back to the sea tile")
         // Night: the sea turns dark, a busy tile still decodes, and the CRC matches a known value.
         assert(crc32(Data("IEND".utf8)) == 0xAE426082, "crc32 wrong")

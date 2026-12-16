@@ -90,12 +90,19 @@ struct MarksView: View {
 /// One mark on the map: close in and tilted a little, so the spot and the path around it read at a glance.
 struct MarkMapView: View {
     let mark: Obstacle
+    @State private var focus: MapFocus
+
+    init(mark: Obstacle) {
+        self.mark = mark
+        _focus = State(initialValue: .camera(center: mark.coordinate, heading: 0, distance: 650, pitch: 25))
+    }
+
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         OfflineMap(pins: [MapPin(id: mark.pinID, coordinate: mark.coordinate, title: mark.kind.rawValue,
                                  look: .view(AnyView(ObstacleBadge(kind: mark.kind))))],
-                   focus: .camera(center: mark.coordinate, heading: 0, distance: 400, pitch: 30),
+                   focus: focus,
                    showsUser: true)
             .ignoresSafeArea()
             .toolbarVisibility(.hidden, for: .navigationBar)

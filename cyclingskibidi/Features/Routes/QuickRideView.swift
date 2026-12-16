@@ -2,7 +2,7 @@
 //  QuickRideView.swift
 //  cyclingskibidi
 //
-//  The first tab: say where to and ride. Plans from where you are and opens the
+//  The first tab: say where to and ride. Compare rides from here and open the
 //  brief; the route stays a quick route (not in Routes) unless Save on the brief keeps it.
 //
 
@@ -19,12 +19,10 @@ struct QuickRideView: View {
     @State private var query = ""
     @State private var mode: RideMode = .moderate
     @State private var here: CLLocationCoordinate2D?
-    /// The place being planned to, while it plans.
-    @State private var planning: String?
-    @State private var error: String?
+    @State private var request: QuickRideRequest?
     @State private var opened: Route?
     @State private var drawing = false
-    /// A route from the map builder, opened once its cover has gone.
+    /// Open the brief once the builder or comparison has closed.
     @State private var pendingOpen: Route?
     @State private var showingInterests = false
     @State private var showingMarks = false
@@ -72,10 +70,25 @@ struct QuickRideView: View {
         // Ride over: back to this tab's start.
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .sensoryFeedback(.selection, trigger: mode)
-        .overlay { if let planning { planningCard(planning).transition(.opacity.combined(with: .scale(scale: 0.95))) } }
-        .animation(.snappy, value: planning)
-        .alert("Couldn't plan that", isPresented: .constant(error != nil)) { Button("OK") { error = nil } } message: { Text(error ?? "") }
-        .fullScreenCover(isPresented: $drawing, onDismiss: { opened = pendingOpen; pendingOpen = nil }) {
+        .onChange(of: profileRaw) { request = nil }
+        .onChange(of: query) { request = nil }
+        .onDisappear { request = nil }
+        .sheet(item: $request, onDismiss: openPending) { ride in
+            QuickRideComparison(request: ride) { waypoints, selected, plan in
+                guard request?.id == ride.id, profileRaw == ride.profileRaw else { return }
+                let route = Route.make(name: "To \(ride.place.name)", mode: selected, waypoints: waypoints, plan: plan)
+                route.isQuick = true
+                if selected == .leisure { route.scenicRaw = Route.defaultScenic }
+                context.insert(route)
+                try? context.save()
+                mode = selected
+                pendingOpen = route
+                request = nil
+                query = ""
+            }
+            .id(ride.id)
+        }
+        .fullScreenCover(isPresented: $drawing, onDismiss: openPending) {
             RouteBuilderView(mode: mode, onSaved: { drawing = false }, onQuick: { pendingOpen = $0; drawing = false })
         }
         .task { here = await Here.coordinate() }
@@ -128,7 +141,6 @@ struct QuickRideView: View {
                 .animation(.snappy.delay(reduceMotion ? 0 : Double(min(i, 8)) * 0.03), value: results.map(\.id))
             }
         }
-        .disabled(planning != nil)
     }
 
     private func modeTile(_ m: RideMode) -> some View {
@@ -171,49 +183,14 @@ struct QuickRideView: View {
         .kitCard(padding: 12)
     }
 
-    /// Kit at work: a pixel bar that fills and starts again while the route plans.
-    private func planningCard(_ place: String) -> some View {
-        ZStack {
-            KitColor.ink.opacity(0.25).ignoresSafeArea()
-            KitBubble(label: "Kit · Planning", text: "Finding a way to \(place)…") {
-                TimelineView(.animation) { t in
-                    KitSegmentBar(progress: t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2) / 1.2, segments: 16)
-                }
-                .accessibilityHidden(true)
-            }
-            .padding(32)
-        }
+    private func go(to place: Sight) {
+        request = QuickRideRequest(place: place, preferred: mode, profileRaw: profileRaw)
     }
 
-    private func go(to place: Sight) {
-        planning = place.name
-        Task {
-            defer { planning = nil }
-            guard let from = await Here.coordinate() else {
-                error = "Allow Location for this app so the route can start where you are."
-                return
-            }
-            here = from
-            // Park and walk: ride to the parking with the shortest walk, if there is one near.
-            // To a station: walk to its exit nearest the parking.
-            let exits = place.category == "station" ? StationExits.of(stationAt: Coord(place.coordinate)) : []
-            let leg = await ParkAndWalk.choose(for: Coord(place.coordinate), name: place.name, exits: exits, walk: RoadNetwork.walk)
-            let waypoints = [Coord(from), leg?.parking.coord ?? Coord(place.coordinate)]
-            let profile = RiderProfile.decode(profileRaw) ?? RiderProfile()
-            do {
-                var plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today, bike: profile.bike)
-                plan.walk = leg
-                guard plan.polyline.count > 1 else { error = "No way there by bike."; return }
-                let route = Route.make(name: "To \(place.name)", mode: mode, waypoints: waypoints, plan: plan)
-                route.isQuick = true
-                context.insert(route)
-                try? context.save()
-                query = ""
-                opened = route
-            } catch {
-                self.error = error.localizedDescription
-            }
-        }
+    private func openPending() {
+        guard let pendingOpen else { return }
+        opened = pendingOpen
+        self.pendingOpen = nil
     }
 }
 

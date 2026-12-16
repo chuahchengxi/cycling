@@ -6,11 +6,11 @@ compact directed graph. Build time only; see extract.py for the input.
 Output cyclingskibidi/roads.bin, little-endian (must match RoadGraph.swift):
     "RDG2", n:u32, m:u32,
     lat:i32[n] lon:i32[n] (degrees * 1e6), first:u32[n+1] (CSR row starts),
-    to:u32[m], len:u16[m] (half-metres), cls:u8[m], flags:u8[m]
+    to:u32[m], len:u16[m] (half-metres), cls:u8[m], flags:u8[m], optional "SRF1" surface:u8[m]
 Classes: 0 cycleway, 1 path/footway, 2 minor road, 3 tertiary, 4 secondary,
 5 primary, 6 trunk. Expressways and steps are left out: no cycling there.
 Flags (EdgeFlags in the app): 1 footpath, 2 barrier, 4 narrow (< 1.2 m), 8 lit, 16 unlit,
-32 LTA cycling path.
+32 LTA cycling path, 64 covered path.
 
 With --datamall DIR (scripts/datamall/pull.py), paths (classes 0-1) are checked against LTA's
 CyclingPath and Footpath layers; the closer one decides. Along an LTA cycling path: flag 32,
@@ -124,14 +124,15 @@ def lta_paths(kept, edges, root):
     json.dump({"type": "FeatureCollection", "features": feats}, open(os.path.join(root, "review", "paths.geojson"), "w"))
     return out
 
-COVERED = 32  # walk.bin only; roads.bin uses the same bit for LTA_CYCLING
+WALK_COVERED = 32  # walk.bin has no cycling classification
+ROAD_COVERED = 64
 
 def outline(parts):
     import shapely
     # Build all rings together so holes and separate islands survive.
     return shapely.build_area(shapely.MultiLineString(parts))
 
-def covered_walks(kept, edges, root):
+def mark_covered(kept, edges, root, bit):
     import shapely
     import numpy as np
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
@@ -150,9 +151,11 @@ def covered_walks(kept, edges, root):
         hits, _ = tree.query(shapely.points(mid[:, 1], mid[:, 0]), predicate="within")
         for i in np.unique(hits):
             u, v, d, c, f = batch[i]
-            edges[start + i] = (u, v, d, c, f | COVERED)
+            # A sheltered footbridge does not shelter the street below it.
+            if bit == ROAD_COVERED and c > 1: continue
+            edges[start + i] = (u, v, d, c, f | bit)
             count += 1
-    print(f"  LTA covered: {count} directed walk edges from {len(roofs)} outlines")
+    print(f"  LTA covered: {count} directed edges from {len(roofs)} outlines")
 
 def way_flags(tags):
     """Flags that hold for the whole way (barriers are per node, added per edge)."""
@@ -200,6 +203,15 @@ def check():
     assert sorted((a, b) for a, b, *_ in edges) == [(0, 1), (1, 0)]
     print("roads.py checks pass")
 
+# Keep material in the upper bits during the graph build and split it off at export.
+# 0 is unmapped. Codes match RouteSurface in RoutePathBreakdown.swift.
+SURFACE = {
+    "asphalt": 1, "concrete": 2, "concrete:plates": 2, "concrete:lanes": 2,
+    "paving_stones": 3, "bricks": 3, "tiles": 3, "sett": 3, "cobblestone": 3,
+    "paved": 4, "wood": 5, "gravel": 6, "fine_gravel": 6, "compacted": 6,
+    "dirt": 7, "earth": 7, "ground": 7, "sand": 7, "mud": 7, "grass": 7, "unpaved": 7,
+}
+
 def main():
     if sys.argv[1] == "--check": return check()
     L = pickle.load(open(sys.argv[1], "rb"))
@@ -212,12 +224,16 @@ def main():
         ow = tags.get("oneway", "no")
         if c < 2 or tags.get("oneway:bicycle") == "no": ow = "no"
         may_foot = MAYFOOT if c == 1 and tags.get("bicycle") not in ("yes", "designated") else 0
-        ways.append((c, ow, pts, refs, way_flags(tags) | may_foot))
+        ways.append((c, ow, pts, refs, way_flags(tags) | may_foot | (SURFACE.get(tags.get("surface"), 0) << 8)))
 
     kept, edges, sizes = build_graph(ways, barriers)
-    if dm: edges = lta_paths(kept, edges, dm)
+    if dm:
+        edges = lta_paths(kept, edges, dm)
     edges = sorted((a, b, d, c, f & ~MAYFOOT) for a, b, d, c, f in edges)   # the same order as without MAYFOOT
-    write_graph(OUT, kept, edges)
+    if dm: mark_covered(kept, edges, dm, ROAD_COVERED)
+    surfaces = bytes(f >> 8 for *_, f in edges)
+    print(f"  Mapped surfaces: {len(surfaces)-surfaces.count(0)} directed edges")
+    write_graph(OUT, kept, edges, surfaces)
     for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT), ("LTA cycling", LTA_CYCLING)):
         print(f"  {name}: {sum(1 for e in edges if e[4] & bit)} edges")
     print(f"{len(kept)} nodes, {len(edges)} directed edges, {len(sizes)} components (largest {max(sizes)}), {os.path.getsize(OUT)} bytes")
@@ -225,7 +241,7 @@ def main():
     walk = [(1 if tags["highway"] == "steps" else CLASS[tags["highway"]], "no", pts, refs, 0)
             for tags, pts, refs in L["roads"] if walkable(tags)]
     kept, edges, sizes = build_graph(walk, set())
-    if dm: covered_walks(kept, edges, dm)
+    if dm: mark_covered(kept, edges, dm, WALK_COVERED)
     write_graph(WALK_OUT, kept, edges)
     print(f"walk: {len(kept)} nodes, {len(edges)} directed edges, {os.path.getsize(WALK_OUT)} bytes")
 
@@ -276,7 +292,7 @@ def build_graph(ways, barriers, min_component=MIN_COMPONENT):
     edges = sorted((remap[a], remap[b], d, c, f) for a, b, d, c, f in edges if alive[a] and alive[b])
     return kept, edges, sizes
 
-def write_graph(path, kept, edges):
+def write_graph(path, kept, edges, surfaces=None):
     n, m = len(kept), len(edges)
     first = [0] * (n + 1)
     for a, *_ in edges: first[a + 1] += 1
@@ -289,7 +305,8 @@ def write_graph(path, kept, edges):
         f.write(struct.pack(f"<{m}I", *[e[1] for e in edges]))
         f.write(struct.pack(f"<{m}H", *[e[2] for e in edges]))
         f.write(struct.pack(f"<{m}B", *[e[3] for e in edges]))
-        f.write(struct.pack(f"<{m}B", *[e[4] for e in edges]))
+        f.write(bytes(e[4] & 255 for e in edges))
+        if surfaces is not None: f.write(b"SRF1" + surfaces)
 
 if __name__ == "__main__":
     main()

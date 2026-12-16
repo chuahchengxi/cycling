@@ -23,9 +23,13 @@ struct NavigateView: View {
     @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
 
-    @State private var focus: MapFocus? = .user(heading: true)
+    @State private var focus: MapFocus?
     /// The camera rides along (tilted, ahead of you, zoom by speed) until the rider pans; Recenter resumes.
     @State private var following = true
+    @State private var recenterAt: Date?
+    @State private var lastCameraPosition: CLLocationCoordinate2D?
+    @AppStorage(AppSettings.autoRecenter) private var autoRecenter = true
+    @AppStorage(AppSettings.batterySaver) private var batterySaver = false
     /// Which figures the ride box shows (Settings → During a ride).
     @AppStorage(RideStat.storageKey) private var rideStats = ""
     @State private var detent: PresentationDetent = .height(190)
@@ -64,10 +68,12 @@ struct NavigateView: View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
                 map
-                GuidanceBanner(step: recorder.currentStep,
+                VStack(alignment: .leading, spacing: 8) {
+                    GuidanceBanner(step: recorder.currentStep,
                                distance: recorder.distanceToManeuver,
                                offRoute: recorder.offRoute,
                                rerouting: recorder.rerouting,
+                               approachingRoute: recorder.approachingRoute,
                                message: bannerMessage,
                                onStop: {
                                    if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: true) }
@@ -79,6 +85,12 @@ struct NavigateView: View {
                                onSkip: { if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: false) }; recorder.passingSight = nil },
                                onDismiss: { recorder.dismissRerouteFailure(); recorder.dismissKitNote() },
                                onTimeout: { recorder.passingSight = nil })
+                    RideStatusView(recorder: recorder, batterySaver: batterySaver)
+                    if bannerMessage == nil && !placing && !recorder.autoPaused && !recorder.approachingRoute {
+                        UpcomingClimbView(recorder: recorder)
+                            .environment(\.climbRouteLine, line)
+                    }
+                }
                 .padding(.horizontal, 12)
             }
             .overlay(alignment: .bottomTrailing) {
@@ -121,6 +133,11 @@ struct NavigateView: View {
         // The countdown's deadline lives on the recorder; the view just ticks it.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
             recorder.tickFall()
+            if autoRecenter, !following, let deadline = recenterAt, Date.now >= deadline,
+               recorder.phase == .running, !placing, pending == nil, tappedSight == nil,
+               recorder.alarm == nil, recorder.fallPhase == .none, detent == .height(190) {
+                recenter()
+            }
         }
         // Every marked hazard warns on approach, whatever route is being ridden.
         .onChange(of: obstacles, initial: true) { recorder.hazards = obstacles.filter(\.isActive) }
@@ -217,6 +234,7 @@ struct NavigateView: View {
                              if case .noBikes = alarm.kind {
                                  recorder.dismissAlarm()
                                  following = false
+                                 recenterAt = nil
                                  focus = .region(MKCoordinateRegion(center: alarm.coordinate.cl, latitudinalMeters: 400, longitudinalMeters: 400))
                              } else { recorder.alarmSecondary() }
                          },
@@ -260,8 +278,12 @@ struct NavigateView: View {
         OfflineMap(lines: [MapLine(coords: line, color: .systemBlue, width: 7)],
                    pins: mapPins, focus: focus, showsUser: true,
                    onTap: { coord in if placing { place(at: coord) } },
-                   onUserMove: { following = false }, night: recorder.isDark)
-            .onChange(of: recorder.snapped.map { "\($0.latitude),\($0.longitude)" }) { follow() }
+                   onUserMove: { following = false; recenterAt = nil },
+                   onMoveFinished: { recenterAt = Date.now.addingTimeInterval(12) },
+                   night: recorder.isDark)
+            .onChange(of: recorder.snapped.map { Coord($0) }) { _, point in
+                if point != nil { follow(force: false) }
+            }
     }
 
     private var mapPins: [MapPin] {
@@ -295,8 +317,7 @@ struct NavigateView: View {
                 showSheet = false
             }
             KitIconButton(icon: "kit-icon-locate", label: "Recenter map", size: 52) {
-                following = true
-                if recorder.snapped == nil { focus = .user(heading: true) } else { follow() }
+                recenter()
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -396,10 +417,30 @@ struct NavigateView: View {
 
     // MARK: Actions
 
+    private func recenter() {
+        following = true
+        recenterAt = nil
+        follow()
+    }
+
     /// Point the ride camera at the rider's next stretch.
-    private func follow() {
-        guard following, let at = recorder.snapped else { return }
-        let cam = Self.rideCamera(at: at, course: recorder.course, speed: recorder.speed, toTurn: recorder.distanceToManeuver)
+    private func follow(force: Bool = true) {
+        guard following, !placing else { return }
+        guard let at = recorder.snapped else {
+            // Keep the departure visible while GPS is warming up or unavailable.
+            guard let start = line.first else { return }
+            let next = line.first { Geo.distance(start, $0) >= 12 }
+            let heading = next.map { Geo.bearing(from: start, to: $0) } ?? 0
+            focus = .camera(center: start, heading: batterySaver ? 0 : heading, distance: 950, pitch: batterySaver ? 0 : 20)
+            return
+        }
+        if batterySaver {
+            if !force, let previous = lastCameraPosition, Geo.distance(previous, at) < 25 { return }
+            lastCameraPosition = at
+            focus = .camera(center: at, heading: 0, distance: 950, pitch: 0)
+            return
+        }
+        let cam = Self.rideCamera(at: at, course: recorder.course, speed: recorder.rollingSpeed, toTurn: recorder.distanceToManeuver)
         focus = .camera(center: cam.center, heading: recorder.course, distance: cam.distance, pitch: cam.pitch)
     }
 
@@ -407,12 +448,14 @@ struct NavigateView: View {
     /// rider sits low on screen with the way forward above them.
     nonisolated static func rideCamera(at p: CLLocationCoordinate2D, course: Double, speed: Double, toTurn: Double)
         -> (center: CLLocationCoordinate2D, distance: Double, pitch: Double) {
-        let near = toTurn > 0 && toTurn < 120
-        let distance = near ? 350 : min(max(450 + speed * 60, 450), 1000)   // ~700 m at 15 km/h
-        let ahead = distance * 0.2, b = course * .pi / 180
+        // Ease in over the approach instead of jumping at a single GPS threshold.
+        let approach = toTurn > 0 ? min(1, max(0, (180 - toTurn) / 100)) : 0
+        let cruise = min(max(740 + speed * 48, 740), 1250)
+        let distance = cruise + (610 - cruise) * approach
+        let ahead = distance * 0.085, b = course * .pi / 180
         let center = CLLocationCoordinate2D(latitude: p.latitude + ahead * cos(b) / 111_320,
                                             longitude: p.longitude + ahead * sin(b) / (111_320 * cos(p.latitude * .pi / 180)))
-        return (center, distance, near ? 35 : 50)
+        return (center, distance, 42 - 12 * approach)
     }
 
     static func selfCheckCamera() {
@@ -420,6 +463,9 @@ struct NavigateView: View {
         let slow = rideCamera(at: p, course: 0, speed: 2, toTurn: 500), fast = rideCamera(at: p, course: 0, speed: 8, toTurn: 500)
         assert(fast.distance > slow.distance, "faster shows more road")
         assert(rideCamera(at: p, course: 0, speed: 8, toTurn: 80).distance < fast.distance, "a close turn zooms in")
+        let before = rideCamera(at: p, course: 0, speed: 8, toTurn: 121)
+        let after = rideCamera(at: p, course: 0, speed: 8, toTurn: 119)
+        assert(abs(before.distance - after.distance) < 14, "GPS jitter must not jump the zoom")
         assert(slow.center.latitude > p.latitude, "looks ahead northward at course 0")
         assert(rideCamera(at: p, course: 90, speed: 2, toTurn: 500).center.longitude > p.longitude, "looks ahead east at course 90")
     }
@@ -427,6 +473,7 @@ struct NavigateView: View {
     private func begin() {
         guard trip.finished == nil, recorder.phase == .idle else { return }   // never restart a ride that's over
         line = route.polyline.coordinates
+        follow()
         recorder.onReroute = { plan in line = plan.polyline.coordinates }
         recorder.onWalkLine = { line = $0.coordinates }
         recorder.onAlarmWarn = { _ in   // first warning: a tap and a short tone, no takeover yet
@@ -575,6 +622,7 @@ struct GuidanceBanner: View {
     let distance: Double
     let offRoute: Bool
     let rerouting: Bool
+    var approachingRoute = false
     var message: BannerMessage? = nil
     var onStop: () -> Void = {}
     var onSkip: () -> Void = {}
@@ -585,6 +633,7 @@ struct GuidanceBanner: View {
         if let h = message?.headline { return h }
         if rerouting { return "Recalculating…" }
         if offRoute { return "Off route" }
+        if approachingRoute { return "Join the route" }
         return Fmt.km(distance)
     }
 
@@ -597,7 +646,7 @@ struct GuidanceBanner: View {
                 Spacer(minLength: 0)
             }
             .foregroundStyle((rerouting || offRoute) && message?.headline == nil ? Color.orange : Color.primary)
-            Text(message?.subtitle ?? step?.instruction ?? "Follow the route")
+            Text(message?.subtitle ?? (approachingRoute ? "Directions begin on the blue line." : step?.instruction ?? "Follow the route"))
                 .font(.body.weight(.medium))
             if let message {
                 KitBubble(label: message.label, text: message.text, mood: message.mood) {
@@ -629,7 +678,9 @@ struct GuidanceBanner: View {
     /// The pixel turn arrow for right and left turns (mirrored); SF Symbols for the rest.
     @ViewBuilder private var turnIcon: some View {
         let m = step?.maneuver
-        if message?.kind == .walking || message?.kind == .blocked || rerouting || offRoute {
+        if approachingRoute && message == nil {
+            Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").font(.title2)
+        } else if message?.kind == .walking || message?.kind == .blocked || rerouting || offRoute {
             Image("kit-icon-turn-right").renderingMode(.template).resizable().frame(width: 32, height: 32)
                 .scaleEffect(x: message?.kind == .walking ? 1 : -1)
         } else if m == .right || m == .slightRight || m == .sharpRight {

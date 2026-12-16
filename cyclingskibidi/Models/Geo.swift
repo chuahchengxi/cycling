@@ -252,7 +252,8 @@ enum Geo {
                      to poly: [CLLocationCoordinate2D],
                      cumulative cum: [Double],
                      from: Int = 0,
-                     window: Int = .max) -> Snap? {
+                     window: Int = .max,
+                     progress: Double? = nil) -> Snap? {
         guard poly.count >= 2, cum.count == poly.count else { return nil }
         let lower = Swift.max(0, Swift.min(from, poly.count - 2))
         let upper = window == .max ? poly.count - 1
@@ -268,13 +269,24 @@ enum Geo {
             let t = len2 > 0 ? Swift.max(0, Swift.min(1, (ap.x * ab.x + ap.y * ab.y) / len2)) : 0
             let cx = ab.x * t, cy = ab.y * t
             let lateral = ((ap.x - cx) * (ap.x - cx) + (ap.y - cy) * (ap.y - cy)).squareRoot()
-            if best == nil || lateral < best!.lateral {
-                let segLen = len2.squareRoot()
+            let along = cum[i] + (cum[i + 1] - cum[i]) * t
+            if let best, cum[best.index + 1] > cum[best.index] || len2 == 0 {
+                if let progress, abs(lateral - best.lateral) < 0.05 {
+                    // Overlapping outbound and return legs. Prefer continuity, allowing
+                    // a few metres either side of a turnaround between GPS samples.
+                    let back = progress - best.along
+                    let forward = along - progress
+                    let nearer = abs(forward) < abs(back)
+                    let returning = back > 1 && forward >= 0 && forward <= back + 12
+                    if !nearer && !returning { continue }
+                } else if lateral >= best.lateral { continue }
+            }
+            if len2 > 0 || best == nil {
                 let coord = CLLocationCoordinate2D(
                     latitude: a.latitude + (b.latitude - a.latitude) * t,
                     longitude: a.longitude + (b.longitude - a.longitude) * t)
                 best = Snap(index: i, t: t, coordinate: coord, lateral: lateral,
-                            along: cum[i] + segLen * t, course: bearing(from: a, to: b))
+                            along: along, course: bearing(from: a, to: b))
             }
         }
         return best

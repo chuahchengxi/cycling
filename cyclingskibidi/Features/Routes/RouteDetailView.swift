@@ -235,7 +235,8 @@ struct RouteDetailView: View {
     }
 
     /// Re-plan the saved route through its waypoints; routing now bends round active closures.
-    private func replan(thenStart: Bool = false, forBike: Bool = false, lit: Bool = false) {
+    private func replan(thenStart: Bool = false, forBike: Bool = false, lit: Bool = false,
+                        pins: [Coord]? = nil, dropWalk: Bool = false) {
         guard !replanning else { return }
         replanning = true
         let bike = profile.bike
@@ -243,12 +244,15 @@ struct RouteDetailView: View {
             defer { replanning = false }
             let plan: RoutePlan?
             do {
-                plan = try await Routing.plan(through: route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike, lit: lit)
+                plan = try await Routing.plan(through: pins ?? route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike, lit: lit)
             } catch {
                 plan = nil
                 bikeNote = error.localizedDescription   // no legal way for this bike: say so, keep the old line
             }
             if let plan, plan.polyline.count > 1 {
+                // Commit edits only once their replacement geometry is available.
+                if let pins { route.waypointData = Blob.encode(pins) }
+                if dropWalk { route.walkLegData = nil }
                 route.apply(plan)   // new line, turns and climb chart together
                 if forBike { bikeNote = "Re-planned for your \(bike.phrase)." }
                 if lit { litNote = plan.lit ? "I've moved it onto lit ways." : "A lit way would be over 30 % longer, so I kept this one." }
@@ -266,10 +270,10 @@ struct RouteDetailView: View {
 
     /// Drop the park-and-walk: the last pin moves from the parking to the place itself.
     private func rideToDoor() {
-        guard let leg = route.walkLeg, let first = route.waypoints.first else { return }
-        route.waypointData = Blob.encode([first, leg.destination])
-        route.walkLegData = nil
-        replan()
+        var pins = route.waypoints
+        guard let leg = route.walkLeg, pins.count >= 2 else { return }
+        pins[pins.count - 1] = leg.destination
+        replan(pins: pins, dropWalk: true)
     }
 
     /// Ride to a sight: it becomes a pin between the two pins it falls between, then re-plan.
@@ -285,8 +289,7 @@ struct RouteDetailView: View {
         }
         var updated = pins
         updated.insert(Coord(sight.coordinate), at: Self.stopIndex(along: sight.offsetAlong, pinAlongs: alongs))
-        route.waypointData = Blob.encode(updated)
-        replan()
+        replan(pins: updated)
     }
 
     /// Drop a sight: a pin placed on it goes (never the start or finish), else it leaves the picks.
@@ -296,8 +299,7 @@ struct RouteDetailView: View {
             i == 0 || i == pins.count - 1 || Geo.distance(p.cl, sight.coordinate) > Self.pinRadius
         }.map(\.element)
         if kept.count < pins.count {
-            route.waypointData = Blob.encode(kept)
-            replan()
+            replan(pins: kept)
         } else {
             let left = route.sights.filter { $0.id != sight.id }
             route.sightData = left.isEmpty ? nil : Blob.encode(left)
@@ -312,12 +314,13 @@ struct RouteDetailView: View {
     /// Where a stop `along` metres into the ride goes among pins at `pinAlongs`: after the
     /// last pin before it, never before the start or after the finish.
     nonisolated static func stopIndex(along: Double, pinAlongs: [Double]) -> Int {
-        let after = pinAlongs.dropFirst().dropLast().firstIndex { $0 > along } ?? pinAlongs.count - 1
+        let after = pinAlongs.dropFirst().dropLast().firstIndex { $0 >= along } ?? pinAlongs.count - 1
         return max(1, min(after, pinAlongs.count - 1))
     }
 
     static func selfCheck() {
         assert(stopIndex(along: 500, pinAlongs: [0, 1000]) == 1, "between start and finish")
+        assert(stopIndex(along: 1000, pinAlongs: [0, 1000, 2000]) == 1, "insert before an equal offset")
         assert(stopIndex(along: 1500, pinAlongs: [0, 1000, 2000]) == 2, "after the middle pin")
         assert(stopIndex(along: 200, pinAlongs: [0, 1000, 2000]) == 1, "before the middle pin")
         assert(stopIndex(along: 9000, pinAlongs: [0, 1000, 2000]) == 2, "never after the finish")
@@ -350,7 +353,7 @@ struct RouteDetailView: View {
 
     /// Fit the whole route on screen with a little air around it.
     private func frameRoute() {
-        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), pad: 1.6)
+        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: night == nil ? 160 : 320)
     }
 }
 

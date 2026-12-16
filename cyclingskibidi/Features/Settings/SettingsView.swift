@@ -10,6 +10,10 @@ import SwiftUI
 
 /// AppStorage keys outside the rider profile.
 nonisolated enum AppSettings {
+    static let autoPause = "autoPause"
+    static let autoRecenter = "autoRecenter"
+    static let batterySaver = "rideBatterySaver"
+    static let turnHaptics = "turnHaptics"
     static let onboarded = "onboarded"
     static let warnBeep = "alarmWarnBeep"     // beep + buzz at 250 m, before an alarm takes over
     static let dictation = "spokenDictation"  // Kit reads warnings and answers aloud; on by default
@@ -82,6 +86,11 @@ struct SettingsView: View {
     @AppStorage(AppSettings.onboarded) private var onboarded = true
     @AppStorage(RideStat.storageKey) private var rideStats = ""
 
+    @AppStorage(AppSettings.autoPause) private var autoPause = false
+    @AppStorage(AppSettings.autoRecenter) private var autoRecenter = true
+    @AppStorage(AppSettings.batterySaver) private var batterySaver = false
+    @AppStorage(AppSettings.turnHaptics) private var turnHaptics = true
+
     @State private var showInterests = false
     @State private var showCredits = false
     @State private var confirmForget = false
@@ -107,6 +116,18 @@ struct SettingsView: View {
                     Picker("What you ride", selection: profile.bike) {
                         ForEach(BikeType.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
+                }
+
+                ShelterPreferenceView()
+                Section {
+                    Toggle("Auto-pause at stops", isOn: $autoPause)
+                    Toggle("Recenter after 12 seconds", isOn: $autoRecenter)
+                    Toggle("Turn vibrations", isOn: $turnHaptics)
+                    Toggle("Battery saver", isOn: $batterySaver)
+                } header: {
+                    Text("Navigation")
+                } footer: {
+                    Text("One tap for left, two for right, three for a U-turn. Battery saver uses a flat, north-up map and moves the camera less often. GPS recording and alerts stay active.")
                 }
 
                 Section {

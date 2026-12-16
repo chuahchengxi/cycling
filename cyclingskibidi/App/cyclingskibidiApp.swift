@@ -57,12 +57,6 @@ struct cyclingskibidiApp: App {
         Hazards.selfCheck()
         BikeParking.selfCheck()
         Sun.selfCheck()
-        Task { await PCNDataset.selfCheck() }
-        Task { await PCNRouting.selfCheck() }
-        Task { await RoadNetwork.selfCheck() }
-        Task { await RoadNetwork.selfCheckWalk() }
-        Task { await RoadNetwork.selfCheckLTAPaths() }
-        Task { await ParkAndWalk.selfCheck() }
         RoadGraph.selfCheckBikes()
         RoadGraph.selfCheckCrossings()
         RoadGraph.selfCheckLit()
@@ -72,7 +66,6 @@ struct cyclingskibidiApp: App {
         Routing.selfCheck()
         RideRecorder.speechOff = true
         RideRecorder.selfCheckState()
-        Task { await RideRecorder.selfCheckWalk() }
         RideRecorder.selfCheckNoBike()
         RideRecorder.selfCheckAlarms()
         RideRecorder.selfCheckSunset()
@@ -86,7 +79,6 @@ struct cyclingskibidiApp: App {
         AlarmSound.selfCheck()
         RiderProfile.selfCheck()
         Kit.selfCheck()
-        Task { await KitModel.selfCheck() }
         KitLearning.selfCheck()
         RestStops.selfCheck()
         HeatHint.selfCheck()
@@ -101,10 +93,24 @@ struct cyclingskibidiApp: App {
         KitChart.selfCheck()
         KitFont.selfCheck()
         NoBike.selfCheck()
-        Task { await Routing.selfCheckNoBike() }
-        Task { await RestStops.selfCheckReal() }
-        Task { await Routing.selfCheckScenic() }
-        Task { await PresetLoops.selfCheck() }
+        let checks = [
+            Task { await PCNDataset.selfCheck() },
+            Task { await PCNRouting.selfCheck() },
+            Task { await RoadNetwork.selfCheck() },
+            Task { await RoadNetwork.selfCheckWalk() },
+            Task { await RoadNetwork.selfCheckLTAPaths() },
+            Task { await ParkAndWalk.selfCheck() },
+            Task { await RideRecorder.selfCheckWalk() },
+            Task { await KitModel.selfCheck() },
+            Task { await Routing.selfCheckNoBike() },
+            Task { await RestStops.selfCheckReal() },
+            Task { await Routing.selfCheckScenic() },
+            Task { await PresetLoops.selfCheck() },
+        ]
+        Task {
+            for check in checks { await check.value }
+            print("SELFCHECK all done")
+        }
         print("SELFCHECK sync done")
     }
     #endif

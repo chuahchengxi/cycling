@@ -24,6 +24,7 @@ final class RideRecorder {
 
     // Ride state
     private(set) var phase: Phase = .idle
+    private(set) var autoPaused = false
     private(set) var distance: Double = 0
     private(set) var movingSeconds: Double = 0
     private(set) var speed: Double = 0
@@ -179,14 +180,21 @@ final class RideRecorder {
     // Internals
     private var task: Task<Void, Never>?
     private var startedAt = Date.now
+    private var recordingSince = Date.distantPast
     private var lastFixAt: Date?
+    private var latestGPS: CLLocation?
+    private var motionSince: Date?
+    private static let gpsTimeout: TimeInterval = 10
+    private static let goodAccuracy = 20.0
     private var lastRecorded: CLLocation?
     private var searchIndex = 0
     private var offRouteStreak = 0
     /// True once the rider has snapped onto the line at least once. Until then
     /// there is no route to be "off" — so no recalculating at the start.
     private var joinedRoute = false
-    private var rollingSpeed: Double = 0
+    var approachingRoute: Bool { stage == .riding && snapped != nil && !joinedRoute }
+    var onRidingLine: Bool { stage == .riding && joinedRoute && offRouteStreak == 0 && !offRoute }
+    private(set) var rollingSpeed: Double = 0
     private var passedSights: Set<UUID> = []
     /// Hazards already announced on this approach; re-armed once the rider is clear.
     private var warnedHazards: Set<String> = []
@@ -225,10 +233,7 @@ final class RideRecorder {
         pinsAhead = route.waypoints.count >= 2 ? Array(route.waypoints.dropFirst()) : route.polyline.last.map { [$0] } ?? []
         mode = route.mode
         scenic = route.mode == .leisure ? route.scenic : 0
-        stepIndex = 0
-        searchIndex = 0
-        distanceAlong = 0
-        joinedRoute = false
+        resetProgress()
         sights = route.sights
         Task { [weak self] in
             let entrances = await Task.detached { NoBike.entrances }.value   // 1.7 MB decode stays off main
@@ -253,6 +258,7 @@ final class RideRecorder {
     func startWalking() {
         guard stage == .riding, let leg = walkLeg else { return }
         stage = .walking
+        clearAutoPause()
         endFall(stopMonitor: true)
         useWalkLine(leg.polyline, steps: leg.steps)
         pinsAhead = [leg.destination]
@@ -267,8 +273,16 @@ final class RideRecorder {
         polyline = line.coordinates
         cumulative = Geo.cumulative(polyline)
         self.steps = steps
+        resetProgress()
+    }
+
+    private func resetProgress() {
+        snapped = nil
+        course = 0
+        distanceToManeuver = 0
         stepIndex = 0; distanceAlong = 0; searchIndex = 0
         offRoute = false; offRouteStreak = 0; joinedRoute = false
+        advanceSteps(to: 0)
     }
 
     private func followWalk(_ fix: CLLocationCoordinate2D) {
@@ -277,13 +291,8 @@ final class RideRecorder {
             arrived = true
             announce("You've arrived at \(leg.destinationName)")
         }
-        guard polyline.count >= 2, let s = Geo.snap(fix, to: polyline, cumulative: cumulative) else { return }
-        searchIndex = s.index
-        distanceAlong = s.along
-        snapped = s.lateral < 40 ? s.coordinate : fix
-        course = s.course
-        advanceSteps(to: s.along)
-        if s.lateral > 40 {
+        guard polyline.count >= 2, let s = Geo.snap(fix, to: polyline, cumulative: cumulative, progress: distanceAlong) else { return }
+        if !updateProgress(s, fix: fix) {
             // No joining grace: the walk starts where the rider locked up.
             offRouteStreak += 1
             if offRouteStreak >= 3, !offRoute, !arrived { offRoute = true; replanWalk(from: fix, to: leg.destination) }
@@ -308,9 +317,10 @@ final class RideRecorder {
 
     func start() {
         guard phase != .running else { return }
+        recordingSince = Date.now
         let fresh = phase == .idle
         if fresh {
-            startedAt = .now
+            startedAt = recordingSince
             track = []
             distance = 0
             movingSeconds = 0
@@ -318,6 +328,7 @@ final class RideRecorder {
             isDark = darkNow(at: polyline.first.map { Coord($0) } ?? Self.singapore)
         }
         phase = .running
+        latestGPS = nil
         lastFixAt = nil
         let sensitivity = loadProfile().fallSensitivity
         if let startSensors { startSensors(sensitivity) } else {
@@ -329,7 +340,12 @@ final class RideRecorder {
     func pause() {
         guard phase == .running else { return }
         phase = .paused
+        clearAutoPause()
+        speed = 0
         lastFixAt = nil
+        lastRecorded = nil
+        offRouteStreak = 0
+        noBikeLastFix = nil
         endFall(stopMonitor: true)
     }
 
@@ -379,6 +395,7 @@ final class RideRecorder {
     func finish() -> Ride {
         task?.cancel(); task = nil
         phase = .finished
+        clearAutoPause()
         endFall(stopMonitor: true)
         speaker.stop()
 
@@ -414,9 +431,14 @@ final class RideRecorder {
     func reset() {
         task?.cancel(); task = nil
         phase = .idle
+        clearAutoPause()
+        latestGPS = nil
         endFall(stopMonitor: true)
         track = []; distance = 0; movingSeconds = 0; speed = 0; maxSpeed = 0
-        stepIndex = 0; distanceAlong = 0; offRoute = false; joinedRoute = false
+        location = nil
+        authorizationDenied = false
+        polyline = []; cumulative = []; steps = []; pinsAhead = []
+        resetProgress()
         sights = []; passedSights.removeAll(); passingSight = nil
         rerouteFailure = nil; rerouteBlockedReason = nil; kitNote = nil
         noBikeAhead = nil; silencedNoBike = []; walkingThrough = nil; entranceLast = [:]; entranceAlarmed = []; noBikeLastFix = nil
@@ -463,43 +485,97 @@ final class RideRecorder {
 
     // MARK: - Location stream
 
+    func gpsStatus(at date: Date) -> String {
+        if authorizationDenied { return "GPS unavailable" }
+        guard let fix = latestGPS else { return "Waiting for GPS" }
+        guard Self.goodFix(fix, at: date) else { return "Weak GPS" }
+        return "GPS ±\(Int(fix.horizontalAccuracy.rounded())) m"
+    }
+
+    private static func goodFix(_ fix: CLLocation, at date: Date) -> Bool {
+        CLLocationCoordinate2DIsValid(fix.coordinate)
+            && (0...goodAccuracy).contains(fix.horizontalAccuracy)
+            && date.timeIntervalSince(fix.timestamp) <= gpsTimeout
+    }
+
+    private func clearAutoPause() {
+        motionSince = nil
+        autoPaused = false
+    }
+
+    // Keep the ride running so GPS, guidance and the fall monitor stay live.
+    // Require continuous evidence in m/s, with a dead band for slow starts.
+    private func updateAutoPause(_ fix: CLLocation) {
+        guard Self.goodFix(fix, at: .now), fix.speed.isFinite, fix.speed >= 0,
+              autoPaused ? fix.speed >= 1.5 : fix.speed <= 0.5 else {
+            motionSince = nil
+            return
+        }
+        guard let motionSince else {
+            self.motionSince = fix.timestamp
+            return
+        }
+        if fix.timestamp.timeIntervalSince(motionSince) >= (autoPaused ? 2 : 5) {
+            autoPaused.toggle()
+            self.motionSince = nil
+        }
+    }
+
     private func listen() {
         guard task == nil else { return }
         task = Task { [weak self] in
+            defer {
+                // A cancelled listener may finish after a new ride has started.
+                if !Task.isCancelled { self?.task = nil }
+            }
             do {
                 // .fitness tunes Core Location for a human moving under their own
                 // power, and liveUpdates handles the permission prompt itself.
                 for try await update in CLLocationUpdate.liveUpdates(.fitness) {
-                    guard let self else { return }
-                    if update.authorizationDenied || update.authorizationDeniedGlobally {
-                        self.authorizationDenied = true
-                        return
-                    }
-                    guard let loc = update.location else { continue }
+                    guard !Task.isCancelled, let self else { return }
+                    self.authorizationDenied = update.authorizationDenied || update.authorizationDeniedGlobally
+                    guard !self.authorizationDenied, let loc = update.location else { continue }
                     self.consume(loc)
-                    if Task.isCancelled { return }
                 }
             } catch {
-                self?.task = nil
+                // A later resume can restart the stream.
             }
         }
     }
 
-    private func consume(_ loc: CLLocation) {
-        location = loc.coordinate
-        // A fix with a 100 m error circle will fabricate distance if trusted.
-        guard loc.horizontalAccuracy >= 0, loc.horizontalAccuracy < 50 else { return }
-
+    private func consume(_ loc: CLLocation, autoPauseEnabled: Bool? = nil) {
+        // Cached fixes can predate start/resume. Reject them before moving the map or clocks.
         let now = loc.timestamp
+        guard phase == .running, now >= recordingSince else { return }
+        if let latestGPS {
+            guard now > latestGPS.timestamp else { return }
+            if now.timeIntervalSince(latestGPS.timestamp) > Self.gpsTimeout { motionSince = nil }
+        }
+        latestGPS = loc
+        if autoPauseEnabled ?? UserDefaults.standard.bool(forKey: AppSettings.autoPause) {
+            if stage == .riding { updateAutoPause(loc) }
+        } else if autoPaused || motionSince != nil {
+            clearAutoPause()
+        }
+        guard CLLocationCoordinate2DIsValid(loc.coordinate),
+              loc.horizontalAccuracy >= 0, loc.horizontalAccuracy < 50 else { return }
+        location = loc.coordinate
         let dt = lastFixAt.map { now.timeIntervalSince($0) } ?? 0
-        lastFixAt = now
+        lastFixAt = autoPaused ? nil : now
 
-        let raw = max(0, loc.speed)
-        guard phase == .running else { return }   // a paused phone in a car must not set maxSpeed
+        let raw = loc.speed.isFinite ? max(0, loc.speed) : 0
         if stage == .walking {   // walking isn't riding: no distance, max speed, moving time or track
             speed = raw
             rollingSpeed = rollingSpeed == 0 ? raw : rollingSpeed * 0.8 + raw * 0.2
             followWalk(loc.coordinate)
+            return
+        }
+        checkDark(at: Coord(loc.coordinate))
+        checkWalk(at: loc.coordinate)
+        if autoPaused {
+            speed = 0
+            lastRecorded = nil
+            follow(loc.coordinate)
             return
         }
         speed = raw
@@ -515,15 +591,12 @@ final class RideRecorder {
             lastRecorded = loc
         }
 
-        checkDark(at: Coord(loc.coordinate))
-        // Time stopped at a junction is not riding time.
-        checkWalk(at: loc.coordinate)
         // Pushing a bike over a walk-your-bike bridge isn't riding either.
         if raw > 0.5, dt > 0, dt < 30, walkingThrough == nil { movingSeconds += dt }
 
         track.append(TrackPoint(lat: loc.coordinate.latitude,
                                 lon: loc.coordinate.longitude,
-                                alt: loc.altitude,
+                                alt: loc.altitude.isFinite ? loc.altitude : (track.last?.alt ?? 0),
                                 t: now.timeIntervalSince(startedAt),
                                 speed: raw))
 
@@ -532,19 +605,35 @@ final class RideRecorder {
 
     // MARK: - The navigation loop
 
+    private static let routeTolerance = 40.0
+
+    /// Keep showing the raw position off route, without passing distant turns or sights.
+    private func updateProgress(_ s: Geo.Snap, fix: CLLocationCoordinate2D) -> Bool {
+        guard s.lateral <= Self.routeTolerance else {
+            snapped = fix
+            return false
+        }
+        searchIndex = s.index
+        distanceAlong = s.along
+        snapped = s.coordinate
+        course = s.course
+        advanceSteps(to: s.along)
+        return true
+    }
+
     private func follow(_ fix: CLLocationCoordinate2D) {
         guard polyline.count >= 2 else { return }
 
         // Search forward from where the rider was last matched. A couple of
-        // segments of slack behind covers a fix arriving out of order.
+        // segments of slack behind allow small reversals.
         var snap = Geo.snap(fix, to: polyline, cumulative: cumulative,
-                            from: max(0, searchIndex - 2), window: 80)
+                            from: max(0, searchIndex - 2), window: 80, progress: distanceAlong)
 
         // Far off the local window: the rider may have skipped ahead, doubled
         // back, or restarted mid-route. Rescan the whole line before deciding
         // they are lost.
-        if snap == nil || snap!.lateral > 60 {
-            if let full = Geo.snap(fix, to: polyline, cumulative: cumulative),
+        if (snap?.lateral ?? .infinity) > Self.routeTolerance {
+            if let full = Geo.snap(fix, to: polyline, cumulative: cumulative, progress: distanceAlong),
                full.lateral < (snap?.lateral ?? .greatestFiniteMagnitude) {
                 snap = full
             }
@@ -553,19 +642,14 @@ final class RideRecorder {
         if pinsAhead.count > 1, Geo.distance(fix, pinsAhead[0].cl) < Self.pinPassed { pinsAhead.removeFirst() }
         guard let s = snap else { return }
 
-        searchIndex = s.index
-        distanceAlong = s.along
-        snapped = s.lateral < 40 ? s.coordinate : fix
-        course = s.course
-
-        advanceSteps(to: s.along)
-        checkSights(at: s.along)
+        let onRoute = updateProgress(s, fix: fix)
+        if onRoute { checkSights(at: s.along) }
         checkHazards(at: fix)
 
         // One bad fix should never trigger a reroute; a run of them should —
         // but only once the rider has actually joined the line. At the start
         // they sit a few metres off it, and that is not a wrong turn.
-        if s.lateral > 40 {
+        if !onRoute {
             if joinedRoute {
                 offRouteStreak += 1
                 if offRouteStreak >= 3 && !offRoute { markOffRoute(from: fix) }
@@ -906,12 +990,7 @@ final class RideRecorder {
         cumulative = Geo.cumulative(polyline)
         steps = plan.steps
         plannedDuration = plan.expected
-        stepIndex = 0
-        searchIndex = 0
-        distanceAlong = 0
-        offRoute = false
-        offRouteStreak = 0
-        joinedRoute = false
+        resetProgress()
         // Re-measure the sights along the new line; ones it no longer passes drop out.
         // 150 m: these were already chosen when planning (routes saved before the 100 m rule used 150 m).
         // Places already passed stay passed (same IDs), so they don't pop up again.
@@ -1294,7 +1373,130 @@ final class RideRecorder {
         print("RideRecorder walk check passed")
     }
 
+    private static func selfCheckRecording() {
+        let r = RideRecorder()
+        r.startSensors = { _ in }
+        r.loadProfile = { RiderProfile() }
+        func point(_ north: Double, east: Double = 0) -> CLLocationCoordinate2D {
+            .init(latitude: 1.3 + north / 111195, longitude: 103.8 + east / 111195)
+        }
+        func fix(_ seconds: Double, _ north: Double, east: Double = 0, accuracy: Double = 5, speed: Double = 5) {
+            r.consume(CLLocation(coordinate: point(north, east: east), altitude: 10, horizontalAccuracy: accuracy,
+                                 verticalAccuracy: 5, course: 0, speed: speed, timestamp: r.recordingSince + seconds))
+        }
+        r.polyline = [point(0), point(1000)]
+        r.cumulative = Geo.cumulative(r.polyline)
+        r.steps = [StoredStep(), StoredStep(maneuverOffset: 100), StoredStep(maneuverOffset: 1000)]
+        r.resetProgress()
+        assert(r.stepIndex == 1 && r.distanceToManeuver == 100)
+        r.start()
+        fix(-1, 500)
+        fix(0, 0)
+        fix(2, 10)
+        fix(2, 400, speed: 30)
+        fix(1, 500)
+        fix(3, 600, accuracy: 100)
+        assert(r.track.count == 2 && r.location?.latitude == point(10).latitude && r.maxSpeed == 5)
+        fix(4, 20)
+        assert(r.movingSeconds == 4 && abs(r.distance - 20) < 1)
+        r.pause()
+        fix(5, 200, speed: 50)
+        assert(r.speed == 0 && r.track.count == 3)
+        r.resume()
+        // Simulate a minute away from the bike without waiting on the clock.
+        r.recordingSince = r.startedAt + 64
+        fix(-1, 350)
+        fix(0, 500)
+        fix(2, 510)
+        assert(r.track.map(\.t) == [0, 2, 4, 64, 66] && r.movingSeconds == 6 && abs(r.distance - 30) < 1)
+        fix(4, 50, east: 150)
+        assert(r.stepIndex == 2 && abs(r.distanceAlong - 510) < 1 && r.snapped?.longitude == point(50, east: 150).longitude)
+        fix(6, 50)
+        assert(r.stepIndex == 1 && abs(r.distanceToManeuver - 50) < 1)
+        r.reset()
+        assert(r.location == nil && r.snapped == nil && r.distanceToManeuver == 0 && r.routeLength == 0)
+
+        r.polyline = [point(0), point(250), point(0)]
+        r.cumulative = Geo.cumulative(r.polyline)
+        r.follow(point(122))
+        assert(abs(r.distanceAlong - 122) < 1)
+        r.follow(point(248))
+        r.follow(point(242))
+        r.follow(point(122))
+        assert(abs(r.distanceAlong - 378) < 1 && abs(r.course - 180) < 1)
+        r.reset()
+
+        // The correct segment is outside the local window, 50 m beyond its end.
+        r.polyline = (0...120).map { point(Double($0) * 5) }
+        r.cumulative = Geo.cumulative(r.polyline)
+        r.follow(point(450))
+        assert(abs(r.distanceAlong - 450) < 1 && r.onRidingLine)
+        r.resetProgress()
+        r.follow(point(200, east: 100))
+        assert(r.approachingRoute && !r.onRidingLine, "hide turn cues before joining the route")
+    }
+
+    private static func selfCheckAutoPause() {
+        let r = RideRecorder()
+        r.startSensors = { _ in }
+        r.startSound = { _ in }
+        r.stopSound = {}
+        r.loadProfile = { RiderProfile() }
+        r.start()
+        let start = r.recordingSince
+        func fix(_ seconds: Double, _ speed: Double, accuracy: Double = 5,
+                 north: Double = 0, enabled: Bool = true) {
+            let point = CLLocationCoordinate2D(latitude: 1.3 + north / 111195, longitude: 103.8)
+            r.consume(CLLocation(coordinate: point, altitude: 5, horizontalAccuracy: accuracy,
+                                 verticalAccuracy: 5, course: 0, speed: speed, timestamp: start + seconds),
+                      autoPauseEnabled: enabled)
+        }
+        assert(r.gpsStatus(at: start) == "Waiting for GPS")
+        fix(0, 0, enabled: false)
+        fix(6, 0, enabled: false)
+        assert(!r.autoPaused && r.track.count == 2)
+        assert(r.gpsStatus(at: start + 6) == "GPS ±5 m" && r.gpsStatus(at: start + 17) == "Weak GPS")
+        fix(7, 0)
+        fix(11, 0, accuracy: 80)
+        fix(10, 0)
+        assert(r.gpsStatus(at: start + 11) == "Weak GPS")
+        fix(12, 0)
+        fix(16, 0.9)
+        fix(17, 0)
+        fix(21, 0)
+        assert(!r.autoPaused, "weak fixes and creeping break the stop streak")
+        let count = r.track.count
+        let moving = r.movingSeconds
+        fix(22, 0)
+        assert(r.autoPaused && r.phase == .running)
+        r.fallDetected()
+        assert(r.fallPhase != .none)
+        fix(23, 4, north: 30)
+        fix(24, 1)
+        fix(25, 4)
+        fix(27, 4, accuracy: 35)
+        fix(28, 4)
+        assert(r.autoPaused && r.track.count == count && r.speed == 0 && r.maxSpeed < 4)
+        fix(30, 4, north: 40)
+        assert(!r.autoPaused && r.distance == 0 && r.movingSeconds == moving && r.fallPhase != .none)
+        r.imOK()
+        fix(31, 4, north: 44)
+        assert(abs(r.distance - 4) < 1 && r.movingSeconds == moving + 1)
+        fix(32, 0)
+        fix(37, 0)
+        assert(r.autoPaused)
+        r.pause()
+        fix(38, 5)
+        fix(41, 5)
+        assert(r.phase == .paused && !r.autoPaused)
+        r.resume()
+        assert(r.phase == .running && !r.autoPaused && r.gpsStatus(at: .now) == "Waiting for GPS")
+        r.reset()
+    }
+
     static func selfCheckState() {
+        selfCheckAutoPause()
+        selfCheckRecording()
         let r = RideRecorder()
 
         r.rollingSpeed = 8
