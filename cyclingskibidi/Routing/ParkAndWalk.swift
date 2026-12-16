@@ -16,6 +16,14 @@ struct WalkLeg: Codable, Sendable {
     let polyline: [Coord]
     let steps: [StoredStep]
     let distance: Double
+    // Older saved legs omit this field.
+    var shelterFraction: Double? = nil
+    var coveredShare: Double { shelterFraction ?? 0 }
+    var coverageNote: String {
+        if coveredShare >= 0.8 { return " · covered most of the way" }
+        if coveredShare >= 0.3 { return " · partly covered" }
+        return ""
+    }
     /// At 5 km/h, never under a minute.
     var minutes: Int { Self.minutes(distance) }
     static func minutes(_ metres: Double) -> Int { max(1, Int((metres / (5000 / 60)).rounded())) }
@@ -87,7 +95,8 @@ enum ParkAndWalk {
         if spots == nil { graph = await RoadNetwork.walkGraph() }
         let steps = PCNRouting.steps(from: best.line, roads: graph)
         return WalkLeg(parking: best.spot, destination: best.to, destinationName: best.name,
-                       polyline: best.line, steps: steps, distance: best.metres)
+                       polyline: best.line, steps: steps, distance: best.metres,
+                       shelterFraction: graph?.coveredShare(best.line))
     }
 
     /// Shorter walk first; within `tieMetres`, sheltered, then more racks.
@@ -117,6 +126,9 @@ enum ParkAndWalk {
         let leg = await choose(for: dest, name: "Cafe", spots: three, walk: stub(spots: three))
         assert(leg?.parking.name == "covered", "tie goes to shelter: \(String(describing: leg?.parking.name))")
         assert(leg?.parkLine == "Park here: covered · 4 racks · covered" && leg?.destinationName == "Cafe")
+        if let leg, let old = try? JSONEncoder().encode(leg) {
+            assert((try? JSONDecoder().decode(WalkLeg.self, from: old))?.coveredShare == 0)
+        } else { assertionFailure("Could not encode legacy walk") }
         // Across a river: 350 m away, a 900 m walk → ride to the door. (Review Focus 2)
         let river = [spot("across", north: 350)]
         let crossed = await choose(for: dest, name: "x", spots: river, walk: stub(["across": 900.0 / 350], spots: river))

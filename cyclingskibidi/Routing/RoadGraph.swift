@@ -15,7 +15,7 @@ nonisolated struct RoadGraph: Sendable {
         case fast
         /// Off-connector legs: paths and quiet streets first, big roads only when forced.
         case quiet
-        /// On foot (walk.bin): every class costs the same, distance is all that matters.
+        /// On foot (walk.bin): every class costs the same, covered edges cost 15% less.
         case walk
 
         /// Cost per metre by class: cycleway, path, minor, tertiary, secondary, primary, trunk.
@@ -91,6 +91,20 @@ nonisolated struct RoadGraph: Sendable {
             (Int(first[a])..<Int(first[a + 1])).first { to[$0] == UInt32(b) }.map { flags[$0] }
         }
         return find(u, v) ?? find(v, u)
+    }
+
+    /// Include the unsnapped ends in total distance, but count only known covered edges.
+    func coveredShare(_ line: [Coord]) -> Double {
+        let nodes = line.map { node(at: $0) }
+        var total = 0.0, covered = 0.0
+        for i in line.indices.dropFirst() {
+            let length = Geo.distance(line[i - 1].cl, line[i].cl)
+            total += length
+            if let u = nodes[i - 1], let v = nodes[i], edgeFlags(u, v)?.contains(.covered) == true {
+                covered += length
+            }
+        }
+        return total > 0 ? covered / total : 0
     }
 
     /// The stretches of `line` this bike walks (consecutive road-node vertices joined by a walked
@@ -189,7 +203,9 @@ nonisolated struct RoadGraph: Sendable {
         if s == t { return [a, coord(s), b] }
         let pretty = scenic.isEmpty ? Float(1) : Float(1 - PCNGraph.maxScenicDiscount * min(max(scenicStrength, 0), 1))
         // PABs mostly ride on roads: paths cost a little more than any road below trunk.
-        let factors = bike.prefersRoads ? [1.25, 1.3, 1.0, 1.0, 1.0, 1.05, 1.2] : profile.factors, minFactor = (factors.min() ?? 1) * pretty
+        let factors = bike.prefersRoads ? [1.25, 1.3, 1.0, 1.0, 1.0, 1.05, 1.2] : profile.factors
+        let coverFactor: Float = profile == .walk ? 0.85 : 1
+        let minFactor = (factors.min() ?? 1) * pretty * coverFactor
         let extra = penalties(closed: closed, walk: walk)
         let tl = Float(lat[t]) / 1e6, to0 = Float(lon[t]) / 1e6
         let kx = Float(cos(Double(tl) * .pi / 180) * PCNGraph.metresPerDegree), ky = Float(PCNGraph.metresPerDegree)
@@ -209,6 +225,7 @@ nonisolated struct RoadGraph: Sendable {
             for e in Int(first[u])..<Int(first[u + 1]) where bike == .regular || allows(bike, e) {
                 let v = Int(to[e])
                 var w = Float(len[e]) / 2 * factors[Int(cls[e])]
+                if profile == .walk && flags[e].contains(.covered) { w *= coverFactor }
                 if bike.walks(flags[e]) { w *= Self.walkFactor }
                 if lit { w *= Self.darkFactor(flags[e], cls: cls[e]) }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
@@ -278,6 +295,19 @@ extension RoadGraph {
         let a = g.coord(0), b = g.coord(1), c = g.coord(2)
         assert(g.route(a, b, profile: .fast) == [a, a, b, b], "a bicycle takes the footpath")
         assert(g.route(a, b, profile: .fast, bike: .pab)?.contains(c) == true, "a PAB goes round the footpath by road")
+        // A sheltered detour wins at 15% longer, but loses at 20%.
+        func detour(_ half: UInt16) -> RoadGraph {
+            var data = Data(d.dropLast(edges.count * 4))
+            [UInt16(280), half, 280, half, half, half].withUnsafeBytes { data.append(contentsOf: $0) }
+            data.append(contentsOf: edges.map { $0.3 })
+            let roof = EdgeFlags.covered.rawValue
+            data.append(contentsOf: [0, roof, 0, roof, roof, roof])
+            return RoadGraph(data: data)!
+        }
+        let short = detour(161)
+        assert(short.route(a, b, profile: .walk)?.contains(c) == true)
+        assert(detour(168).route(a, b, profile: .walk)?.contains(c) == false)
+        assert(abs(short.coveredShare([a, c, Coord(lat: 1.301, lon: 103.801)]) - 0.5) < 0.001)
         let shut = NoGoCircle(coord: c, radiusMeters: 5)
         guard let pushed = g.route(a, b, profile: .fast, closed: [shut], bike: .pab) else { return assertionFailure("a PAB can push along a footpath") }
         assert(!pushed.contains(c) && g.walkedRuns(pushed, bike: .pab).count == 1, "the footpath is one walked stretch")
@@ -407,6 +437,10 @@ enum RoadNetwork {
         assert(RoadGraph.Profile.walk.factors.count == 7 && Set(RoadGraph.Profile.walk.factors) == [1.0], "walking has no class preference")
         guard let g = await walkGraph() else { return assertionFailure("walk.bin missing or unreadable") }
         if let roads = await graph() { assert(g.nodeCount > roads.nodeCount, "walk.bin should cover more ways than roads.bin") }
+        let start = Coord(lat: 1.344381, lon: 103.950670)
+        let end = Coord(lat: 1.344791, lon: 103.950323)
+        let sheltered = g.route(start, end, profile: .walk) ?? []
+        assert(g.coveredShare(sheltered) >= 0.8, "Expected a covered Tampines linkway")
         // Merlion → Raffles Place: a real walk, close to the crow-flies distance.
         let a = Coord(lat: 1.2868, lon: 103.8545), b = Coord(lat: 1.2897, lon: 103.8501)
         let crow = Geo.distance(a.cl, b.cl), t0 = Date.now

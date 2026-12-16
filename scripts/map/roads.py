@@ -18,7 +18,7 @@ never a footpath. Along an LTA footpath: a footpath, unless OSM says it's a cycl
 signed for bicycles (park connectors aren't in LTA's cycling layer). Roads are left alone.
 
 Also writes cyclingskibidi/walk.bin, the same format: every way a person may walk
-(steps included), every edge both ways, flags 0. Read by RoadNetwork.walkGraph().
+(steps included), every edge both ways, flag 32 for covered edges only. Read by RoadNetwork.walkGraph().
 
     python -I scripts/map/roads.py --check      # flag self-checks, no data needed
 """
@@ -124,6 +124,36 @@ def lta_paths(kept, edges, root):
     json.dump({"type": "FeatureCollection", "features": feats}, open(os.path.join(root, "review", "paths.geojson"), "w"))
     return out
 
+COVERED = 32  # walk.bin only; roads.bin uses the same bit for LTA_CYCLING
+
+def outline(parts):
+    import shapely
+    # Build all rings together so holes and separate islands survive.
+    return shapely.build_area(shapely.MultiLineString(parts))
+
+def covered_walks(kept, edges, root):
+    import shapely
+    import numpy as np
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import shp, svy21
+    roofs = [outline(g) for g, _ in shp.read(shp.path("CoveredLinkWay", root))]
+    bridges = "PedestrainOverheadbridge_UnderPass"
+    roofs.extend(outline(g) for g, attrs in shp.read(shp.path(bridges, root))
+                 if attrs.get("SHLTR_IND") == "Y")
+    tree = shapely.STRtree(roofs)
+    xy = np.array([svy21.from_wgs84(lat, lon) for lon, lat in kept])
+    count = 0
+    for start in range(0, len(edges), 50000):
+        batch = edges[start:start + 50000]
+        a, b = np.array([(a, b) for a, b, *_ in batch]).T
+        mid = (xy[a] + xy[b]) / 2
+        hits, _ = tree.query(shapely.points(mid[:, 1], mid[:, 0]), predicate="within")
+        for i in np.unique(hits):
+            u, v, d, c, f = batch[i]
+            edges[start + i] = (u, v, d, c, f | COVERED)
+            count += 1
+    print(f"  LTA covered: {count} directed walk edges from {len(roofs)} outlines")
+
 def way_flags(tags):
     """Flags that hold for the whole way (barriers are per node, added per edge)."""
     f = 0
@@ -141,6 +171,9 @@ def way_flags(tags):
     return f
 
 def check():
+    from shapely import Point
+    roof = outline([[(0,0),(8,0),(8,8),(0,8),(0,0)], [(2,2),(6,2),(6,6),(2,6),(2,2)]])
+    assert roof.contains(Point(1,1)) and not roof.contains(Point(4,4))
     assert way_flags({"highway": "footway"}) == FOOTWAY
     assert way_flags({"highway": "footway", "bicycle": "designated"}) == 0, "a shared path is not a footpath"
     assert way_flags({"highway": "footway", "footway": "crossing"}) == 0, "a road crossing is not a footpath"
@@ -192,6 +225,7 @@ def main():
     walk = [(1 if tags["highway"] == "steps" else CLASS[tags["highway"]], "no", pts, refs, 0)
             for tags, pts, refs in L["roads"] if walkable(tags)]
     kept, edges, sizes = build_graph(walk, set())
+    if dm: covered_walks(kept, edges, dm)
     write_graph(WALK_OUT, kept, edges)
     print(f"walk: {len(kept)} nodes, {len(edges)} directed edges, {os.path.getsize(WALK_OUT)} bytes")
 

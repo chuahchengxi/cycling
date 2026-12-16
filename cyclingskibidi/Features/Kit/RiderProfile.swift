@@ -87,6 +87,8 @@ nonisolated struct EdgeFlags: OptionSet, Sendable {
     static let unlit   = EdgeFlags(rawValue: 1 << 4)
     /// On LTA's map of cycling paths (DataMall): never a footpath, whatever OSM says.
     static let ltaCycling = EdgeFlags(rawValue: 1 << 5)
+    /// Only in walk.bin. In roads.bin this bit means ltaCycling.
+    static let covered = EdgeFlags(rawValue: 1 << 5)
 }
 
 /// "What do you ride?" Sets the legal ways a route may use (LTA rules) and the pace.

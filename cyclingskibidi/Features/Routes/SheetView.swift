@@ -147,7 +147,7 @@ struct SheetView: View {
     @ViewBuilder
     private var parkBubble: some View {
         if let leg = route.walkLeg {
-            KitBubble(label: "Kit · park and walk", text: "\(leg.parkLine)\nthen \(leg.minutes) min walk to \(leg.destinationName)") {
+            KitBubble(label: "Kit · park and walk", text: "\(leg.parkLine)\nthen \(leg.minutes) min walk to \(leg.destinationName)\(leg.coverageNote)") {
                 if let onRideToDoor {
                     Button("Ride to the door instead", systemImage: "bicycle", action: onRideToDoor)
                         .buttonStyle(.bordered).tint(KitColor.ink).disabled(replanning)
