@@ -189,7 +189,7 @@ enum Routing {
     /// ponytail: the connector network is 91 pieces with few junctions; most of the bend comes from the road legs.
     static func selfCheckScenic() async {
         let g = await PCNDataset.graph()
-        // The largest connected piece, then a node about 5 km from its southernmost node.
+        // The largest connected piece, then two of its nodes 3-7 km apart
         var comp: [GridKey: Int] = [:], sizes: [Int] = []
         for k in g.coord.keys where comp[k] == nil {
             var stack = [k]; comp[k] = sizes.count; var n = 0
@@ -198,8 +198,16 @@ enum Routing {
         }
         guard let big = sizes.indices.max(by: { sizes[$0] < sizes[$1] }) else { return assertionFailure("no PCN graph") }
         let piece = g.coord.filter { comp[$0.key] == big }.map(\.value).sorted { ($0.lat, $0.lon) < ($1.lat, $1.lon) }
-        guard let a = piece.first,
-              let b = piece.min(by: { abs(Geo.distance(a.cl, $0.cl) - 5000) < abs(Geo.distance(a.cl, $1.cl) - 5000) }),
+        // …the one the connectors reach most directly, or the plan rightly leaves them.
+        func bend(_ from: Coord, _ to: Coord) -> Double {
+            guard let x = g.node(at: from), let y = g.node(at: to), let line = g.path(from: x, to: y) else { return .infinity }
+            return g.pathLength(line) / Geo.distance(from.cl, to.cl)
+        }
+        let step = max(1, piece.count / 12)
+        let pairs = stride(from: 0, to: piece.count, by: step).flatMap { i in
+            stride(from: 0, to: piece.count, by: step).map { (piece[i], piece[$0]) }
+        }.filter { 3000...7000 ~= Geo.distance($0.0.cl, $0.1.cl) }
+        guard let (a, b) = pairs.min(by: { bend($0.0, $0.1) < bend($1.0, $1.1) }),
               let direct = try? await plan(through: [a, b], mode: .leisure, scenic: 0),
               let pretty = try? await plan(through: [a, b], mode: .leisure, scenic: 1),
               let moderate = try? await plan(through: [a, b], mode: .moderate, scenic: 1),

@@ -24,7 +24,7 @@ nonisolated struct RoadGraph: Sendable {
         var factors: [Float] {
             switch self {
             case .fast:  return [1.0, 1.15, 1.0, 1.0, 1.0, 1.05, 1.2]
-            case .quiet: return [1.0, 1.0, 1.15, 1.4, 1.7, 2.0, 3.0]
+            case .quiet: return [1.0, 1.0, 1.15, 1.8, 2.2, 2.6, 3.9]   // main roads keep their cost next to a footpath (`footpathFactor`)
             case .walk:  return [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
             }
         }
@@ -305,6 +305,11 @@ nonisolated struct RoadGraph: Sendable {
         f.contains(.unlit) ? 3 : f.contains(.lit) || cls >= 2 ? 1 : 1.3
     }
 
+    /// Quiet legs: a plain footpath costs a little more than a cycling path, so one close by is used.
+    /// At least 1, or the A* estimate stops being a lower bound.
+    /// ponytail: tuned on 411 test trips; tune against real rides.
+    static let footpathFactor: Float = 1.3
+
     private func allows(_ bike: BikeType, _ e: Int) -> Bool { bike.allowed(flags[e], cls: cls[e]) }
 
     /// Charge entry into a zone, including edges that pass through without a node inside.
@@ -395,6 +400,7 @@ nonisolated struct RoadGraph: Sendable {
                 var w = Float(len[e]) / 2 * factors[Int(cls[e])]
                 if coverFactor < 1 && flags[e].contains(.covered) { w *= coverFactor }
                 if bike.walks(flags[e]) { w *= Self.walkFactor }
+                else if profile == .quiet, flags[e].contains(.footway), !flags[e].contains(.ltaCycling) { w *= Self.footpathFactor }
                 if lit { w *= Self.darkFactor(flags[e], cls: cls[e]) }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
                 w += max(extra.nodes[Int32(v)] ?? 0, extra.edges[e] ?? 0)

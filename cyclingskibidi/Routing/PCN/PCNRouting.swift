@@ -22,7 +22,8 @@ enum PCNRouting {
     /// gives nothing usable (a half-strength scenic graph, then closures only, ...). Per waypoint pair the penalised path
     /// is used when it avoids every `closed` circle within `maxDetourRatio` of the
     /// open path; otherwise the open path is ridden and each run of closed edges
-    /// becomes an off-connector `gap` leg round it. Runs off the main actor.
+    /// becomes an off-connector `gap` leg round it. A pair whose connector ride is more than
+    /// `maxDetourRatio` of going direct goes direct. Runs off the main actor.
     @concurrent nonisolated static func stitched(
         waypoints: [Coord],
         graph: PCNGraph,
@@ -52,14 +53,12 @@ enum PCNRouting {
             poly.append(contentsOf: s)
         }
 
-        for i in 0..<(waypoints.count - 1) {
-            let a = waypoints[i], b = waypoints[i + 1]
+        /// Ride the connectors from `a` to `b`; false when none joins them.
+        func ride(_ a: Coord, _ b: Coord) async -> Bool {
             guard let entry = base.nearest(to: a), let exit = base.nearest(to: b),
                   let open = base.path(from: entry, to: exit), open.count >= 1,
                   let entryC = base.coord(of: entry), let exitC = base.coord(of: exit) else {
-                // No usable PCN between these points — bridge the whole pair.
-                append(await gap(a, b), off: true)
-                continue
+                return false
             }
             var onPCN = open
             // The preferred graph first; if its path is closed or over the cap, each fallback in
@@ -92,10 +91,32 @@ enum PCNRouting {
             }
             if isClosed(exitC) {
                 append(await gap(poly.last ?? a, b), off: true)
-                continue
+                return true
             }
             if Geo.distance(exitC.cl, b.cl) > gapEpsilon { append(await gap(exitC, b), off: true) }
             else { append([b], off: false) }
+            return true
+        }
+
+        func length(_ line: [Coord]) -> Double { Geo.cumulative(line.coordinates).last ?? 0 }
+        func crossesClosure(_ line: [Coord]) -> Bool { zip(line, line.dropFirst()).contains(where: blocked) }
+        for (a, b) in zip(waypoints, waypoints.dropFirst()) {
+            let before = (poly: poly, off: offSegments)
+            async let straightThere = gap(a, b)
+            let ridden = await ride(a, b)
+            let direct = await straightThere
+            if ridden {
+                // Two points mean no way was found: a straight line, only ever a fallback.
+                if direct.count <= 2 { continue }
+                let leg = Array(poly[max(0, before.poly.count - 1)...])
+                let overNothing = offSegments[before.off.count...].contains { $0.count == 2 && length($0) > gapEpsilon }
+                if !overNothing {
+                    let shut = (leg: crossesClosure(leg), direct: crossesClosure(direct))
+                    if shut.leg == shut.direct ? length(leg) <= PCNGraph.maxDetourRatio * length(direct) : shut.direct { continue }
+                }
+                (poly, offSegments) = before
+            }
+            append(direct, off: true)   // no connector between them, or not worth the way round
         }
 
         let offMeters = offSegments.reduce(0.0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
@@ -311,6 +332,24 @@ extension PCNRouting {
                                 fallbacks: [three.penalised(closed: [shut], walk: [])], closed: [shut], avoid: [crowd], gap: { [$0, $1] })
         assert(r9.offSegments.isEmpty && r9.poly.contains { $0 == side }, "closure-only detour must beat road gap legs: \(r9.poly)")
         print("PCNRouting avoid checks: r7 r8 r9")
+
+        // Going direct. A connector 500 m south of two pins 300 m apart isn't worth the trip…
+        let line = PCNGraph(polylines: [[p(0, -500), p(300, -500)]])
+        let road: @Sendable (Coord, Coord) async -> [Coord] = { a, b in   // a networked leg: never just two points
+            [a, Coord(lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2), b]
+        }
+        let short = await stitched(waypoints: [p(0, 0), p(300, 0)], graph: line, gap: road)
+        assert(abs(short.offMeters - 300) < 3 && short.poly.allSatisfy { $0.lat > p(0, -1).lat }, "a far connector must lose to going direct: \(short.offMeters)")
+        // …but one 20 m away is, and so is a far one when the direct way is closed.
+        let near = await stitched(waypoints: [p(0, -480), p(300, -480)], graph: line, gap: road)
+        assert(near.offSegments.count == 2, "a connector close by is still ridden")
+        let block = [NoGoCircle(coord: p(150, 0), radiusMeters: 20)]
+        let round500 = await stitched(waypoints: [p(0, 0), p(300, 0)], graph: line, closed: block, gap: road)
+        assert(round500.poly.contains { $0.lat < p(0, -400).lat }, "a closure on the direct way keeps the connector")
+        // A connector reached only by a straight line over nothing loses to a direct way that exists.
+        let sea = await stitched(waypoints: [p(0, -400), p(300, -400)], graph: line, gap: { a, b in
+            Geo.distance(a.cl, b.cl) < 200 ? [a, b] : [a, Coord(lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2), b] })
+        assert(sea.offSegments.count == 1, "a straight line over nothing must lose to a real way")
 
         // 10. Scenic: a square A→B, the north side a little longer and all scenic.
         let a = Coord(lat: 1.300, lon: 103.800), b = Coord(lat: 1.300, lon: 103.810)
