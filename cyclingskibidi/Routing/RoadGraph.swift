@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import os
 
 nonisolated struct RoadGraph: Sendable {
     enum Profile: Sendable {
@@ -37,6 +38,10 @@ nonisolated struct RoadGraph: Sendable {
     let flags: [EdgeFlags]
     private let surfaces: [UInt8]?
     private let cells: [Int64: [Int32]]
+    private let penaltyCache = OSAllocatedUnfairLock<(closed: [NoGoCircle], walk: [NoGoCircle],
+                                                      nodes: [Int32: Float], edges: [Int: Float])?>(initialState: nil)
+    private let longEdges: [Int64: [Int32]]
+    private let mainNodes = OSAllocatedUnfairLock<[UInt64]?>(initialState: nil)
     /// Distinct neighbours per node, either direction (one-way streets count once).
     let degree: [UInt8]
     /// Nodes at a busy crossing with no lights (`markCrossings`): crossing the road there by
@@ -84,9 +89,21 @@ nonisolated struct RoadGraph: Sendable {
         var cells: [Int64: [Int32]] = [:]
         for i in 0..<n { cells[Self.cell(Double(lat[i]) / 1e6, Double(lon[i]) / 1e6), default: []].append(Int32(i)) }
         self.cells = cells
+        var longEdges: [Int64: [Int32]] = [:]
         var degree = [UInt8](repeating: 0, count: n)
         for u in 0..<n {
             let row = Int(first[u])..<Int(first[u + 1])
+            // Index the source in every cell spanned by an edge longer than 200 m.
+            for e in row where len[e] > 400 {
+                let v = Int(to[e])
+                let a = Self.cell(Double(lat[u]) / 1e6, Double(lon[u]) / 1e6)
+                let b = Self.cell(Double(lat[v]) / 1e6, Double(lon[v]) / 1e6)
+                for y in min(a >> 32, b >> 32)...max(a >> 32, b >> 32) {
+                    for x in min(a & 0xffff_ffff, b & 0xffff_ffff)...max(a & 0xffff_ffff, b & 0xffff_ffff) {
+                        longEdges[y << 32 | x, default: []].append(Int32(u))
+                    }
+                }
+            }
             let neighbours = Set(row.map { to[$0] })
             degree[u] = UInt8(clamping: Int(degree[u]) + neighbours.count)
             // u -> v with no v -> u: one-way, so v gains u as a neighbour too.
@@ -95,6 +112,7 @@ nonisolated struct RoadGraph: Sendable {
                 if degree[v] < .max, !(Int(first[v])..<Int(first[v + 1])).contains(where: { to[$0] == UInt32(u) }) { degree[v] += 1 }
             }
         }
+        self.longEdges = longEdges
         self.degree = degree
     }
 
@@ -180,12 +198,16 @@ nonisolated struct RoadGraph: Sendable {
     func coord(_ i: Int) -> Coord { Coord(lat: Double(lat[i]) / 1e6, lon: Double(lon[i]) / 1e6) }
 
     /// Nodes in the buckets overlapping a box of `radius` metres round `c`.
-    private func candidates(near c: Coord, radius: Double) -> [Int32] {
+    private func candidates(near c: Coord, radius: Double, includeLongEdges: Bool = false) -> [Int32] {
         let r = radius / PCNGraph.metresPerDegree
         let la0 = Int64(((c.lat - r) / Self.cellDeg).rounded(.down)), la1 = Int64(((c.lat + r) / Self.cellDeg).rounded(.down))
         let lo0 = Int64(((c.lon - r) / Self.cellDeg).rounded(.down)), lo1 = Int64(((c.lon + r) / Self.cellDeg).rounded(.down))
         var out: [Int32] = []
-        for a in la0...la1 { for b in lo0...lo1 { out += cells[a << 32 | b & 0xffff_ffff] ?? [] } }
+        for a in la0...la1 { for b in lo0...lo1 {
+            let key = a << 32 | b & 0xffff_ffff
+            out += cells[key] ?? []
+            if includeLongEdges { out += longEdges[key] ?? [] }
+        } }
         return out
     }
 
@@ -195,13 +217,78 @@ nonisolated struct RoadGraph: Sendable {
         return candidates(near: c, radius: 1).first { lat[Int($0)] == la && lon[Int($0)] == lo }.map(Int.init)
     }
 
-    /// The nearest node within `radius` metres that this bike can leave by, if any.
-    func nearest(_ c: Coord, radius: Double = 500, bike: BikeType = .regular) -> Int? {
-        candidates(near: c, radius: radius)
-            .filter { i in bike == .regular || (Int(first[Int(i)])..<Int(first[Int(i) + 1])).contains { allows(bike, $0) } }
-            .map { (Int($0), Geo.distance(c.cl, coord(Int($0)).cl)) }
-            .filter { $0.1 <= radius }
-            .min { $0.1 < $1.1 }?.0
+    /// Kosaraju's two passes, only on the first failed search. Use an explicit stack
+    /// for the city-sized graph and retain only one bit per node afterwards.
+    private func largestComponent() -> [UInt64] {
+        var seen = [Bool](repeating: false, count: nodeCount)
+        var order: [Int] = [], stack: [Int] = []
+        var offsets = [Int](repeating: 0, count: nodeCount + 1)
+        for v in to { offsets[Int(v)] += 1 }
+        for i in 1..<offsets.count { offsets[i] += offsets[i - 1] }
+        var reverse = [Int](repeating: 0, count: to.count)
+        for u in 0..<nodeCount {
+            for e in Int(first[u])..<Int(first[u + 1]) {
+                let v = Int(to[e])
+                offsets[v] -= 1
+                reverse[offsets[v]] = u
+            }
+            guard !seen[u] else { continue }
+            stack.append(u)
+            while let v = stack.popLast() {
+                if v < 0 { order.append(~v); continue }
+                guard !seen[v] else { continue }
+                seen[v] = true
+                stack.append(~v) // finish after the descendants
+                for e in Int(first[v])..<Int(first[v + 1]) where !seen[Int(to[e])] {
+                    stack.append(Int(to[e]))
+                }
+            }
+        }
+        var largest: [Int] = []
+        for u in order.reversed() where seen[u] {
+            stack.append(u)
+            seen[u] = false
+            var i = 0
+            while i < stack.count {
+                let v = stack[i]
+                for e in offsets[v]..<offsets[v + 1] where seen[reverse[e]] {
+                    seen[reverse[e]] = false
+                    stack.append(reverse[e])
+                }
+                i += 1
+            }
+            if stack.count > largest.count { largest = stack }
+            if largest.count > nodeCount / 2 { break }
+            stack.removeAll(keepingCapacity: true)
+        }
+        var bits = [UInt64](repeating: 0, count: (nodeCount + 63) / 64)
+        for i in largest { bits[i / 64] |= 1 << (i % 64) }
+        return bits
+    }
+
+    /// Preserve the original bucket order for ties.
+    func nearest(_ c: Coord, radius: Double = 500, bike: BikeType = .regular, within bits: [UInt64]? = nil,
+                 avoiding closed: [NoGoCircle] = []) -> Int? {
+        // The short link from a pin to an open node can itself cross a closure.
+        let nearby = closed.filter {
+            let pad = (radius + $0.radiusMeters) / 111_000
+            return abs($0.coord.lat - c.lat) <= pad && abs($0.coord.lon - c.lon) <= pad
+        }
+        var best: Int?, distance = Double.infinity, fallback: Int?, inside = Double.infinity
+        for id in candidates(near: c, radius: radius) {
+            let i = Int(id)
+            if let bits, bits[i / 64] & (1 << (i % 64)) == 0 { continue }
+            guard bike == .regular || (Int(first[i])..<Int(first[i + 1])).contains(where: { allows(bike, $0) }) else { continue }
+            let point = coord(i), d = Geo.distance(c.cl, point.cl)
+            guard d <= radius, d < distance else { continue }
+            if nearby.contains(where: { zone in
+                // A pin inside a closure may leave it.
+                zone.intersects(c, c) ? zone.intersects(point, point) : zone.intersects(c, point)
+            }) {
+                if d < inside { fallback = i; inside = d }
+            } else { best = i; distance = d }
+        }
+        return best ?? fallback
     }
 
     /// Mark the nodes within `radius` m of each crossing node (Hazards.crossingNodes).
@@ -220,18 +307,35 @@ nonisolated struct RoadGraph: Sendable {
 
     private func allows(_ bike: BikeType, _ e: Int) -> Bool { bike.allowed(flags[e], cls: cls[e]) }
 
-    /// Extra cost on entering a node inside a closure / walk-only zone (metres).
-    private func penalties(closed: [NoGoCircle], walk: [NoGoCircle]) -> [Int32: Float] {
-        var out: [Int32: Float] = [:]
+    /// Charge entry into a zone, including edges that pass through without a node inside.
+    private func penalties(closed: [NoGoCircle], walk: [NoGoCircle]) -> (nodes: [Int32: Float], edges: [Int: Float]) {
+        guard !closed.isEmpty || !walk.isEmpty else { return ([:], [:]) }
+        // Every gap in a plan uses the same circles. Invalidate on any mark or date change.
+        if let last = penaltyCache.withLock({ $0 }), last.closed == closed, last.walk == walk {
+            return (last.nodes, last.edges)
+        }
+        var nodes: [Int32: Float] = [:], edges: [Int: Float] = [:]
         for (circles, cost) in [(walk, Float(PCNGraph.walkExtraMeters)), (closed, Float(PCNGraph.closedExtraMeters))] {
             for n in circles {
-                for i in candidates(near: n.coord, radius: n.radiusMeters)
-                where Geo.distance(n.coord.cl, coord(Int(i)).cl) <= n.radiusMeters {
-                    out[i] = max(out[i] ?? 0, cost)
+                let pad = n.radiusMeters / 111_000
+                // Allow for half-metre rounding and longitude scale at Singapore's latitude.
+                for id in candidates(near: n.coord, radius: n.radiusMeters + 201, includeLongEdges: true) {
+                    let u = Int(id), a = coord(u)
+                    if abs(n.coord.lat - a.lat) <= pad, Geo.distance(n.coord.cl, a.cl) <= n.radiusMeters {
+                        nodes[id] = cost
+                        continue
+                    }
+                    for e in Int(first[u])..<Int(first[u + 1]) {
+                        let b = coord(Int(to[e]))
+                        guard n.coord.lon >= min(a.lon, b.lon) - pad, n.coord.lon <= max(a.lon, b.lon) + pad,
+                              n.intersects(a, b), Geo.distance(n.coord.cl, b.cl) > n.radiusMeters else { continue }
+                        edges[e] = cost
+                    }
                 }
             }
         }
-        return out
+        penaltyCache.withLock { [nodes, edges] in $0 = (closed, walk, nodes, edges) }
+        return (nodes, edges)
     }
 
     /// A* from the node nearest `a` to the node nearest `b`; the line runs from
@@ -242,14 +346,35 @@ nonisolated struct RoadGraph: Sendable {
     func route(_ a: Coord, _ b: Coord, profile: Profile, closed: [NoGoCircle] = [], walk: [NoGoCircle] = [],
                scenic: Set<Int32> = [], scenicStrength: Double = 0, bike: BikeType = .regular, lit: Bool = false,
                preferShelter: Bool = ShelterPreference.enabled) -> [Coord]? {
-        guard let s = nearest(a, bike: bike), let t = nearest(b, bike: bike) else { return nil }
-        if s == t { return [a, coord(s), b] }
+        guard let s = nearest(a, bike: bike, avoiding: closed),
+              let t = nearest(b, bike: bike, avoiding: closed) else { return nil }
+        let extra = penalties(closed: closed, walk: walk)
+        func search(_ start: Int, _ end: Int) -> [Coord]? {
+            path(from: start, to: end, profile: profile, extra: extra, scenic: scenic, scenicStrength: scenicStrength,
+                 bike: bike, lit: lit, preferShelter: preferShelter).map { [a] + $0 + [b] }
+        }
+        if let line = search(s, t) { return line }
+        // Keep working island routes. Retry both ends just once on the mainland.
+        let bits = mainNodes.withLock { cached in
+            if let cached { return cached }
+            let bits = largestComponent()
+            cached = bits
+            return bits
+        }
+        guard let start = nearest(a, bike: bike, within: bits, avoiding: closed),
+              let end = nearest(b, bike: bike, within: bits, avoiding: closed),
+              start != s || end != t else { return nil }
+        return search(start, end)
+    }
+
+    private func path(from s: Int, to t: Int, profile: Profile, extra: (nodes: [Int32: Float], edges: [Int: Float]),
+                      scenic: Set<Int32>, scenicStrength: Double, bike: BikeType, lit: Bool, preferShelter: Bool) -> [Coord]? {
+        if s == t { return [coord(s)] }
         let pretty = scenic.isEmpty ? Float(1) : Float(1 - PCNGraph.maxScenicDiscount * min(max(scenicStrength, 0), 1))
         // PABs mostly ride on roads: paths cost a little more than any road below trunk.
         let factors = bike.prefersRoads ? [1.25, 1.3, 1.0, 1.0, 1.0, 1.05, 1.2] : profile.factors
         let coverFactor: Float = preferShelter ? 0.70 : (profile == .walk ? 0.85 : 1)
         let minFactor = (factors.min() ?? 1) * pretty * coverFactor
-        let extra = penalties(closed: closed, walk: walk)
         let tl = Float(lat[t]) / 1e6, to0 = Float(lon[t]) / 1e6
         let kx = Float(cos(Double(tl) * .pi / 180) * PCNGraph.metresPerDegree), ky = Float(PCNGraph.metresPerDegree)
         func h(_ i: Int) -> Float {
@@ -272,7 +397,7 @@ nonisolated struct RoadGraph: Sendable {
                 if bike.walks(flags[e]) { w *= Self.walkFactor }
                 if lit { w *= Self.darkFactor(flags[e], cls: cls[e]) }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
-                w += extra[Int32(v)] ?? 0
+                w += max(extra.nodes[Int32(v)] ?? 0, extra.edges[e] ?? 0)
                 // A path on or off a crossing node: half each way, so going straight over pays it all
                 // and riding along the road pays nothing.
                 if cls[e] <= 1, crossings.contains(u32) || crossings.contains(Int32(v)) { w += Float(PCNGraph.crossingExtraMeters) / 2 }
@@ -288,7 +413,7 @@ nonisolated struct RoadGraph: Sendable {
         var k = t
         while k != -1 { path.append(coord(k)); k = Int(prev[k]) }
         path.reverse()
-        return [a] + path + [b]
+        return path
     }
 
     /// Binary min-heap on (priority, node), lazy deletion.
@@ -320,9 +445,60 @@ nonisolated struct RoadGraph: Sendable {
 }
 
 extension RoadGraph {
+    #if DEBUG
+    private static func selfCheckSnaps() {
+        // 0–1–2 is the mainland. 3 has no exit, 4 has no entrance, 5–6 is an island.
+        var d = Data("RDG2".utf8)
+        func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
+        put([UInt32(7), 8])
+        put([Int32](repeating: 1_300_000, count: 7))
+        put([Int32(103_800_000), 103_801_000, 103_802_000, 103_799_900, 103_802_100, 103_803_000, 103_804_000])
+        put([UInt32(0), 2, 4, 5, 5, 6, 7, 8])
+        put([UInt32(1), 3, 0, 2, 1, 2, 6, 5])
+        put([UInt16(222), 22, 222, 222, 222, 22, 222, 222])
+        put([UInt8](repeating: 0, count: 16))
+        guard let g = RoadGraph(data: d) else { return assertionFailure("toy road graph did not load") }
+        let p = (0..<7).map(g.coord)
+        assert(g.route(p[3], p[2], profile: .fast) == [p[3], p[0], p[1], p[2], p[2]], "leave a dead end")
+        assert(g.route(p[0], p[4], profile: .quiet) == [p[0], p[0], p[1], p[2], p[4]], "reach an entrance")
+        assert(g.route(p[5], p[6], profile: .fast) == [p[5], p[5], p[6], p[6]], "stay on the island")
+    }
+
+    private static func selfCheckClosures() {
+        // A–B is 890 m long. A–C–D–B runs parallel 56 m away.
+        var d = Data("RDG2".utf8)
+        func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
+        put([UInt32(4), 8])
+        put([Int32(1_300_000), 1_300_000, 1_300_500, 1_300_500])
+        put([Int32(103_800_000), 103_808_000, 103_800_000, 103_808_000])
+        put([UInt32(0), 2, 4, 6, 8])
+        put([UInt32(1), 2, 0, 3, 0, 3, 1, 2])
+        put([UInt16(1780), 112, 1780, 112, 112, 1780, 112, 1780])
+        put([UInt8](repeating: 0, count: 16))
+        guard let g = RoadGraph(data: d) else { return assertionFailure("toy detour graph did not load") }
+        let a = g.coord(0), b = g.coord(1), c = g.coord(2), end = g.coord(3)
+        let mark = NoGoCircle(coord: Coord(lat: 1.3, lon: 103.804), radiusMeters: 40)
+        assert(g.route(a, b, profile: .fast) == [a, a, b, b])
+        assert(g.route(a, b, profile: .fast, closed: [mark]) == [a, a, c, end, b, b])
+        assert(g.route(b, a, profile: .fast, closed: [mark]) == [b, b, end, c, a, a])
+        let pin = NoGoCircle(coord: a, radiusMeters: 10)
+        assert(g.route(a, b, profile: .fast, closed: [pin]) == [a, c, end, b, b], "leave the closed area")
+        assert(g.route(a, b, profile: .fast, closed: [NoGoCircle(coord: a, radiusMeters: 100)]) != nil)
+        let link = NoGoCircle(coord: Coord(lat: 1.3001, lon: a.lon), radiusMeters: 5)
+        assert(g.route(Coord(lat: 1.3002, lon: a.lon), b, profile: .fast, closed: [link])?[1] == c)
+        let walk = g.penalties(closed: [], walk: [mark, mark])
+        assert(walk.edges[0] == Float(PCNGraph.walkExtraMeters), "charge a walk-only edge once")
+        assert(g.penalties(closed: [pin], walk: []).edges.isEmpty, "node costs already cover this mark")
+    }
+    #endif
+
     /// A hand-built triangle: A–B is a footpath, A–C–B a road. A bicycle takes the footpath,
     /// a PAB goes round by road; with the road shut, the PAB walks the footpath.
     static func selfCheckBikes() {
+        #if DEBUG
+        selfCheckSnaps()
+        selfCheckClosures()
+        #endif
         let pts: [(Int32, Int32)] = [(1_300_000, 103_800_000), (1_300_000, 103_801_000), (1_300_500, 103_800_500)]
         // (from, to, half-metres, cls, flags), sorted by from
         let edges: [(UInt32, UInt32, UInt16, UInt8, UInt8)] = [

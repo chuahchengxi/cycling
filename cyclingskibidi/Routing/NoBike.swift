@@ -50,16 +50,19 @@ nonisolated enum NoBike {
     static var lines: [NoBikeLine] { bundle.lines }
     static var entrances: [NoBikeEntrance] { bundle.entrances }
 
+    private static let overlapTolerance = 1.0   // metres
+
     /// Where a straight leg crosses any no-bike line. Crossings within 30 m are one
     /// (a shared vertex, or both carriageways of one expressway).
     static func crossings(of leg: [Coord], lines: [NoBikeLine] = NoBike.lines) -> [Coord] {
         var out: [Coord] = []
         func add(_ x: Coord) { if !out.contains(where: { Geo.distance($0.cl, x.cl) < 30 }) { out.append(x) } }
         for (a, b) in zip(leg, leg.dropFirst()) {
-            let lo = (min(a.lat, b.lat), max(a.lat, b.lat), min(a.lon, b.lon), max(a.lon, b.lon))
+            let pad = overlapTolerance / 111_000   // Singapore, either axis
+            let lo = (min(a.lat, b.lat) - pad, max(a.lat, b.lat) + pad, min(a.lon, b.lon) - pad, max(a.lon, b.lon) + pad)
             for line in lines where line.box.0 <= lo.1 && line.box.1 >= lo.0 && line.box.2 <= lo.3 && line.box.3 >= lo.2 {
                 for (c, d) in zip(line.pts, line.pts.dropFirst()) {
-                    if let x = intersection(a, b, c, d) { add(x) }
+                    if let x = intersection(a, b, c, d, includeOverlap: true) { add(x) }
                 }
             }
         }
@@ -118,13 +121,25 @@ nonisolated enum NoBike {
         }
     }
 
-    /// Segment intersection in a flat local frame (metres); nil if they don't touch.
-    static func intersection(_ a: Coord, _ b: Coord, _ c: Coord, _ d: Coord) -> Coord? {
+    /// Only no-bike warnings count riding along a way. Hazard crossings require crossing it.
+    static func intersection(_ a: Coord, _ b: Coord, _ c: Coord, _ d: Coord, includeOverlap: Bool = false) -> Coord? {
         let k = cos(a.lat * .pi / 180) * 111_195, m = 111_195.0
         func xy(_ p: Coord) -> (Double, Double) { ((p.lon - a.lon) * k, (p.lat - a.lat) * m) }
         let (bx, by) = xy(b), (cx, cy) = xy(c), (dx, dy) = xy(d)
         let den = bx * (dy - cy) - by * (dx - cx)
-        guard abs(den) > 1e-9 else { return nil }   // parallel
+        if includeOverlap {
+            let length = hypot(bx, by)
+            // Scale the parallel test by both lengths to allow for coordinate rounding.
+            if abs(den) <= 1e-8 * length * hypot(dx - cx, dy - cy) {
+                guard length > 0, abs(bx * cy - by * cx) <= overlapTolerance * length else { return nil }
+                let s = (bx * cx + by * cy) / length, e = (bx * dx + by * dy) / length
+                let start = max(0, min(s, e)), end = min(length, max(s, e))
+                guard end - start > 1e-6 else { return nil }   // a shared endpoint alone is fine
+                let t = (start + end) / (2 * length)
+                return Coord(lat: a.lat + (b.lat - a.lat) * t, lon: a.lon + (b.lon - a.lon) * t)
+            }
+        }
+        guard abs(den) > 1e-9 else { return nil }
         let t = (cx * (dy - cy) - cy * (dx - cx)) / den
         let u = (cx * by - cy * bx) / den
         guard (0...1).contains(t), (0...1).contains(u) else { return nil }
@@ -157,6 +172,14 @@ nonisolated enum NoBike {
         assert(crossings(of: [Coord(lat: 1.301, lon: 103.800 + m20), Coord(lat: 1.309, lon: 103.800 + m20)], lines: toy).isEmpty,
                "a leg parallel 20 m away must not cross")
         let m5 = 5 / (111_195 * cos(1.305 * .pi / 180))
+        let along = [Coord(lat: 1.311, lon: 103.800), Coord(lat: 1.309, lon: 103.800)]
+        let overlap = crossings(of: along, lines: toy)
+        assert(overlap.count == 1 && abs(overlap[0].lat - 1.3095) < 1e-8, "mark the middle of a reversed partial overlap")
+        assert(intersection(along[0], along[1], toy[0].pts[0], toy[0].pts[1]) == nil, "riding along a road isn't a hazard crossing")
+        assert(crossings(of: [toy[0].pts[1], along[0]], lines: toy).isEmpty, "sharing one endpoint is not an overlap")
+        let beside = along.map { Coord(lat: $0.lat, lon: $0.lon + m5) }
+        assert(intersection(beside[0], beside[1], toy[0].pts[0], toy[0].pts[1], includeOverlap: true) == nil,
+               "a parallel path 5 m away is legal")
         assert(crossings(of: [Coord(lat: 1.305, lon: 103.798), Coord(lat: 1.305, lon: 103.800 - m5)], lines: toy).isEmpty,
                "a leg ending 5 m short must not cross")
 
@@ -181,6 +204,8 @@ nonisolated enum NoBike {
         assert(lines.contains { $0.name == "Pan-Island Expressway" }, "nobike.json must hold the Pan-Island Expressway")
         let toaPayoh = [Coord(lat: 1.3283, lon: 103.8466), Coord(lat: 1.3318, lon: 103.8466)]
         assert(!crossings(of: toaPayoh).isEmpty, "a straight leg across the PIE at Toa Payoh must be flagged")
+        let kedidi = [Coord(lat: 1.421368, lon: 103.692574), Coord(lat: 1.421710, lon: 103.692684)]
+        assert(crossings(inOffSegments: [kedidi]).count == 1, "a straight fallback along Jalan Kedidi must be flagged")
 
         // Walk stretches: a 50 m circle on the line is about 100 m of walking at its offset.
         let east = [Coord(lat: 1.300, lon: 103.800), Coord(lat: 1.300, lon: 103.810)]

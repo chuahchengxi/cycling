@@ -9,7 +9,7 @@
 import Foundation
 
 /// An exclusion circle: no route may ride within `radiusMeters` of `coord`.
-nonisolated struct NoGoCircle: Sendable {
+nonisolated struct NoGoCircle: Sendable, Equatable {
     var coord: Coord
     var radiusMeters: Double
 

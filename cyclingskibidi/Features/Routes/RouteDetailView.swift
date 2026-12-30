@@ -46,6 +46,11 @@ struct RouteDetailView: View {
     /// The last re-plan still crossed a closure (no way round).
     @State private var replanFailed = false
     @State private var bikeNote: String?
+    @State private var gapNote: String?
+    private var briefNote: String? {
+        guard let gapNote else { return bikeNote }
+        return bikeNote.map { "\(gapNote)\n\($0)" } ?? gapNote
+    }
     /// What the Lit route re-plan did; set once it has run.
     @State private var litNote: String?
     @State private var kitByModel = false
@@ -106,6 +111,14 @@ struct RouteDetailView: View {
             }
         }
         .task { let found = await RoutePlace.ends(of: route); withAnimation(.smooth) { ends = found } }
+        .task(id: route.polylineData) {
+            gapNote = nil
+            let line = route.polyline
+            let connectors = await PCNDataset.graph()
+            let roads = await RoadNetwork.graph()
+            let gap = await Task.detached { Self.hasLongGap(line, connectors: connectors, roads: roads) }.value
+            if gap && !Task.isCancelled { gapNote = "Part of this route is a straight line with no mapped path. Check it before you ride." }
+        }
         .sensoryFeedback(.selection, trigger: showEnds)
         #if DEBUG
         .onAppear { if Demo.screen == "detail-ends" { showEnds = true } }
@@ -133,7 +146,7 @@ struct RouteDetailView: View {
             if startPending { startPending = false; trip.begin(route) }
             if backPending { backPending = false; dismiss() }
         }) {
-            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
+            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: briefNote, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
                       night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
                       onRideToDoor: route.walkLeg == nil ? nil : { rideToDoor() },
                       currentDetent: $detent, onStart: {
@@ -321,7 +334,20 @@ struct RouteDetailView: View {
         return max(1, min(after, pinAlongs.count - 1))
     }
 
+    /// Saved routes keep the vertices but not the gap list. Exclude pin links (up to 500 m)
+    /// and genuine long edges on either network.
+    nonisolated static func hasLongGap(_ line: [Coord], connectors: PCNGraph, roads: RoadGraph?) -> Bool {
+        zip(line, line.dropFirst()).contains { a, b in
+            Geo.distance(a.cl, b.cl) > 500 &&
+            RoutePathKind.distances([a, b], connectors: connectors, roads: roads).paths[.unknown] != nil
+        }
+    }
+
     static func selfCheck() {
+        let a = Coord(lat: 1.3, lon: 103.8), b = Coord(lat: 1.3, lon: 103.81), c = Coord(lat: 1.3, lon: 103.82)
+        let connectors = PCNGraph(polylines: [[a, b]])
+        assert(!hasLongGap([a, b], connectors: connectors, roads: nil), "a long mapped edge is fine")
+        assert(hasLongGap([a, b, c], connectors: connectors, roads: nil), "warn about a gap within a longer trip")
         assert(stopIndex(along: 500, pinAlongs: [0, 1000]) == 1, "between start and finish")
         assert(stopIndex(along: 1000, pinAlongs: [0, 1000, 2000]) == 1, "insert before an equal offset")
         assert(stopIndex(along: 1500, pinAlongs: [0, 1000, 2000]) == 2, "after the middle pin")
