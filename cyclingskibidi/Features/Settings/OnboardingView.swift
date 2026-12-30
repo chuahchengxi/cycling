@@ -13,6 +13,7 @@ struct OnboardingView: View {
     @AppStorage(AppSettings.dictation) private var spoken = false
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @State private var profile = RiderProfile.stored
+    @State private var answeredLevel = false
     @State private var current = Step.bike
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var questionFocused: Bool
@@ -78,6 +79,7 @@ struct OnboardingView: View {
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity)
         .kitScreen()
+        .onChange(of: profile) { profileRaw = profile.encoded }
     }
 
     private var conversation: some View {
@@ -100,6 +102,7 @@ struct OnboardingView: View {
                 }
             case .rest:
                 RiderChoices(profile: $profile, group: .level, showsHeadings: false) {
+                    answeredLevel = true
                     current = .interests
                 }
             case .interests:
@@ -150,7 +153,7 @@ struct OnboardingView: View {
                 : "I’ll plan for your \(bike.phrase)."
             return "\(response) How far do you like to ride before a break?"
         case .interests:
-            return "I’ll look for a rest stop every \(profile.level.restDistance). What else would you stop for? Pick as many as you like."
+            return "On longer rides outside Fast mode, I’ll look for a rest stop every \(profile.level.restDistance). What else would you stop for? Pick as many as you like."
         case .context:
             let response = profile.likes.isEmpty ? "I’ll pick a few spots along the way." : "I’ll look for spots like that."
             return "\(response) Anything special about today’s ride?"
@@ -191,6 +194,7 @@ struct OnboardingView: View {
     }
 
     private func finish() {
+        if answeredLevel { profile.levelAnsweredAt = .now }
         profileRaw = profile.encoded
         onboarded = true
     }

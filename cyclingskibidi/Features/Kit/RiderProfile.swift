@@ -200,7 +200,7 @@ nonisolated enum RiderLevel: String, Codable, CaseIterable, Sendable {
 
     /// The line under the level picker (Figma v3 · 01).
     var detail: String {
-        "\(label): a rest stop every \(restDistance). After 5 rides I'll tune this from your real pace."
+        "\(label): On longer rides outside Fast mode, I’ll look for a rest stop every \(restDistance). After 5 rides I’ll adjust for your pace."
     }
 }
 
@@ -224,10 +224,11 @@ extension RiderLevel {
         return .regular
     }
 
-    /// The level Kit plans with: the rider's own pace once five finished rides
-    /// exist, otherwise the level they picked in the profile.
+    /// Use the rider’s answer until five usable rides after it establish a new pace.
+    @MainActor
     static func effective(profile: RiderProfile, rides: [Ride]) -> RiderLevel {
-        let newestFirst = rides.sorted { $0.startedAt > $1.startedAt }
+        let cutoff = profile.levelAnsweredAt ?? .distantPast
+        let newestFirst = rides.filter { $0.startedAt > cutoff }.sorted { $0.startedAt > $1.startedAt }
         return estimated(distances: newestFirst.map(\.distanceMeters),
                          movingSeconds: newestFirst.map(\.movingSeconds)) ?? profile.level
     }
@@ -237,6 +238,7 @@ nonisolated struct RiderProfile: Codable, Equatable, Sendable {
     var likes: Set<Interest> = []
     var today: Set<RideContext> = []
     var level: RiderLevel = .regular
+    var levelAnsweredAt: Date?
     var weights: [String: Double] = [:]   // learned, per category (Kit learning)
     var fallSensitivity: FallSensitivity = .normal
     var bike: BikeType = .regular
@@ -261,7 +263,7 @@ extension RiderProfile {
     /// Old profiles have no fall sensitivity: decode it with a default rather
     /// than failing the whole profile.
     enum CodingKeys: String, CodingKey {
-        case likes, today, level, weights, fallSensitivity, bike
+        case likes, today, level, levelAnsweredAt, weights, fallSensitivity, bike
     }
 
     init(from decoder: Decoder) throws {
@@ -269,12 +271,15 @@ extension RiderProfile {
         likes = try c.decodeIfPresent(Set<Interest>.self, forKey: .likes) ?? []
         today = try c.decodeIfPresent(Set<RideContext>.self, forKey: .today) ?? []
         level = try c.decodeIfPresent(RiderLevel.self, forKey: .level) ?? .regular
+        levelAnsweredAt = try c.decodeIfPresent(Date.self, forKey: .levelAnsweredAt)
         weights = try c.decodeIfPresent([String: Double].self, forKey: .weights) ?? [:]
         fallSensitivity = try c.decodeIfPresent(FallSensitivity.self, forKey: .fallSensitivity) ?? .normal
         // A bike type this version doesn't know (e-scooters were dropped) reads as a bicycle.
         bike = (try? c.decodeIfPresent(BikeType.self, forKey: .bike)) ?? .regular
     }
 
+    #if DEBUG
+    @MainActor
     static func selfCheck() {
         let p = RiderProfile(likes: [.food, .nature], today: [.kids], level: .strong, weights: ["hawker": 0.5])
         assert(decode(p.encoded) == p, "profile round-trips through its JSON")
@@ -315,5 +320,26 @@ extension RiderProfile {
         let paused = RiderLevel.estimated(distances: [8_000] + beginner.0,
                                           movingSeconds: [0] + beginner.1)
         assert(paused == .beginner, "a ride with zero moving seconds is skipped, not divided by")
+
+        let answer = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        func ride(_ day: Int, km: Double) -> Ride {
+            let ride = Ride(startedAt: answer.addingTimeInterval(Double(day) * 86_400))
+            ride.distanceMeters = km * 1000
+            ride.movingSeconds = 3600
+            return ride
+        }
+        let old = (1...5).map { ride(-$0, km: 32) }
+        var replay = decode(#"{"level":"beginner"}"#)!
+        assert(replay.levelAnsweredAt == nil && RiderLevel.effective(profile: replay, rides: old) == .strong,
+               "profiles without an answer date still use existing rides")
+        replay.levelAnsweredAt = answer
+        assert(decode(replay.encoded) == replay, "the answer date survives a restart")
+        assert(RiderLevel.effective(profile: replay, rides: old) == .beginner, "a new answer beats five fast rides")
+        let later = (1...5).map { ride($0, km: 18) }
+        assert(RiderLevel.effective(profile: replay, rides: old + [ride(0, km: 32)] + later.prefix(4)) == .beginner,
+               "only rides started strictly after the answer count")
+        assert(RiderLevel.effective(profile: replay, rides: old + later) == .regular,
+               "five later rides set the pace on their own")
     }
+    #endif
 }

@@ -16,6 +16,7 @@ struct QuickRideView: View {
     @Environment(Trip.self) private var trip
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var recent: [Route]
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
+    private var bike: BikeType { RiderProfile.decode(profileRaw)?.bike ?? .regular }
 
     @State private var query = ""
     @State private var mode: RideMode = .moderate
@@ -40,7 +41,7 @@ struct QuickRideView: View {
 
                 KitHeader("How fast?")
                 HStack(spacing: 10) { ForEach(RideMode.allCases) { modeTile($0) } }
-                Text(mode.subtitle).font(.footnote).foregroundStyle(KitColor.muted)
+                Text(mode.subtitle(for: bike)).font(.footnote).foregroundStyle(KitColor.muted)
                     .contentTransition(.opacity)
 
                 if query.isEmpty {
@@ -128,7 +129,7 @@ struct QuickRideView: View {
                 ForEach(recent.prefix(5)) { route in
                     Button { opened = route } label: {
                         card(Image(route.mode.kitIcon).renderingMode(.template), title: route.name,
-                             subtitle: "\(Fmt.km(route.distanceMeters)) · \(Fmt.duration(route.currentExpectedSeconds))")
+                             subtitle: "\(Fmt.km(route.distanceMeters)) · \(route.listTime(for: bike))")
                     }
                     .buttonStyle(.kitPress)
                 }

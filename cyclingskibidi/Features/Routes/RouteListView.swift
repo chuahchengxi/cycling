@@ -51,8 +51,22 @@ enum DifficultyFilter: String, CaseIterable, Identifiable {
 
 // MARK: - Screen
 
+extension Route {
+    func listSeconds(for today: BikeType) -> Double {
+        // Walk segments belong to the planned bike. The brief replans when the bike changes.
+        if bike == today { return currentExpectedSeconds }
+        return Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: today)
+    }
+
+    func listTime(for today: BikeType) -> String {
+        let lineMayChange = bike != today && (bike.restricted || today.restricted)
+        return (lineMayChange ? "~" : "") + Fmt.duration(listSeconds(for: today))
+    }
+}
+
 struct RouteListView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @Query(filter: #Predicate<Route> { !$0.isQuick }, sort: \Route.createdAt, order: .reverse) private var routes: [Route]
 
     @State private var search = ""
@@ -62,16 +76,18 @@ struct RouteListView: View {
 
     @State private var creating = false
 
-    private var filtered: [Route] {
+    private func filtered(for bike: BikeType) -> [Route] {
         routes.filter { r in
             distance.accepts(r.distanceMeters)
-                && duration.accepts(r.currentExpectedSeconds)
+                && duration.accepts(r.listSeconds(for: bike))
                 && difficulty.accepts(r.difficulty)
                 && (search.isEmpty || r.name.localizedCaseInsensitiveContains(search))
         }
     }
 
     var body: some View {
+        let bike = RiderProfile.decode(profileRaw)?.bike ?? .regular
+        let filtered = filtered(for: bike)
         ScrollView {
             LazyVStack(spacing: 14) {
                 filterBar
@@ -85,7 +101,7 @@ struct RouteListView: View {
                 } else {
                     ForEach(filtered) { route in
                         NavigationLink(value: route) {
-                            RouteCard(route: route)
+                            RouteCard(route: route, bike: bike)
                         }
                         .buttonStyle(.plain)
                     }
@@ -191,6 +207,7 @@ struct Pill: View {
 
 struct RouteCard: View {
     let route: Route
+    let bike: BikeType
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -205,7 +222,7 @@ struct RouteCard: View {
 
             FlowLayout {
                 KitChip(text: Fmt.km(route.distanceMeters), caps: false)
-                KitChip(text: Fmt.duration(route.currentExpectedSeconds), caps: false)
+                KitChip(text: route.listTime(for: bike), caps: false)
                 KitChip(text: route.difficulty.rawValue, caps: false)
                 ModeTag(mode: route.mode)
             }

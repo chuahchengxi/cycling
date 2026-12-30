@@ -31,6 +31,7 @@ struct InterestsSheet: View {
         }
         .safeAreaInset(edge: .bottom) {
             KitButton(title: "Done", icon: "kit-icon-check", style: .primary) {
+                if profile.level != RiderProfile.stored.level { profile.levelAnsweredAt = .now }
                 raw = profile.encoded
                 dismiss()
             }

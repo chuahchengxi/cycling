@@ -77,11 +77,12 @@ enum RideMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case fast = "Fast", moderate = "Moderate", leisure = "Leisure"
     var id: String { rawValue }
 
-    var subtitle: String {
+    func subtitle(for bike: BikeType) -> String {
+        let speed = Routing.speedKmh(self, bike).formatted(.number.precision(.fractionLength(0...1)))
         switch self {
-        case .fast:     return "Fastest way there — roads allowed, higher risk. ~20 km/h."
-        case .moderate: return "A balance of speed and safety. ~18 km/h."
-        case .leisure:  return "Scenic and relaxed — connectors and sights. ~10-15 km/h."
+        case .fast:     return "Fastest way there — roads allowed, higher risk. ~\(speed) km/h."
+        case .moderate: return "A balance of speed and safety. ~\(speed) km/h."
+        case .leisure:  return "Scenic and relaxed — connectors and sights. ~\(speed) km/h."
         }
     }
 
@@ -281,9 +282,14 @@ final class Obstacle {
     }
 
     /// "Until 28 Nov", "Ended 20 Nov" or "Until you remove it".
-    var expiryText: String {
+    var expiryText: String { expiryText(style: .dateTime) }
+
+    private func expiryText(style: Date.FormatStyle) -> String {
         guard let expiresAt else { return "Until you remove it" }
-        let day = expiresAt.formatted(.dateTime.day().month(.abbreviated))
+        var style = style
+        style.calendar = Closures.sg
+        style.timeZone = Closures.sg.timeZone
+        let day = expiresAt.formatted(style.day().month(.abbreviated))
         return isActive ? "Until \(day)" : "Ended \(day)"
     }
 
@@ -322,6 +328,13 @@ extension Obstacle {
         assert(!past.isActive && past.asClosure?.isActive(on: Closures.now) == false, "yesterday's mark must be over")
         assert(forever.isActive && forever.expiryText == "Until you remove it", "no date must never end")
         assert(past.expiryText.hasPrefix("Ended"), "ended text wrong: \(past.expiryText)")
+
+        let utc = Date.FormatStyle(timeZone: TimeZone(secondsFromGMT: 0)!).day().month(.abbreviated)
+        let midnight = Closures.day("2026-01-01")!
+        today.expiresAt = midnight
+        let noon = midnight.addingTimeInterval(12 * 3600)
+        assert(today.expiryText(style: utc).hasSuffix(noon.formatted(utc)),
+               "Singapore midnight must still show 1 January on a UTC phone")
     }
 }
 #endif

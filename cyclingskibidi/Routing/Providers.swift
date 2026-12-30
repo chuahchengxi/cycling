@@ -22,6 +22,7 @@ enum Providers {
 
     static var healthAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
 
+    #if DEBUG
     static func selfCheck() {
         let p = [TrackPoint(lat: 0, lon: 0, alt: 0, t: 0, speed: 5),
                  TrackPoint(lat: 0, lon: 0, alt: 0, t: 10, speed: 5),
@@ -29,7 +30,22 @@ enum Providers {
                  TrackPoint(lat: 0, lon: 0, alt: 0, t: 80, speed: 5),
                  TrackPoint(lat: 0, lon: 0, alt: 0, t: 90, speed: 0)]
         assert(movingTime(from: p) == 30, "moving time drops the GPS gap but keeps the interval up to the stop")
+
+        let edge = Date(timeIntervalSinceReferenceDate: 36_000)
+        let b = UUID(), c = UUID(), d = UUID()
+        var seen = Set<UUID>()
+        let newer = [(UUID(), edge.addingTimeInterval(120)), (UUID(), edge.addingTimeInterval(60))]
+        let first = mergePage(newer + [(b, edge)], limit: 3, seen: &seen)
+        // The 09:59–10:29 ride overlaps the 10:00 boundary. Only its start matters.
+        let overlap = DateInterval(start: edge.addingTimeInterval(-60), duration: 1800)
+        assert(first.end.map { edge < $0 && overlap.start < $0 && overlap.end > $0 } == true)
+        let next = [(b, edge), (c, edge), (d, overlap.start)]
+        let second = mergePage(next, limit: 3, seen: &seen)
+        assert(second.indices == [1, 2], "keep the other ride with the same start and the overlapping ride")
+        let repeated = mergePage(next, limit: 3, seen: &seen)
+        assert(repeated.indices.isEmpty && repeated.end == nil, "stop on a full page of repeats")
     }
+    #endif
 
     /// Sampled time actually moving (speed > 0.5 m/s, GPS gaps cut off) — the same
     /// rule the live recorder uses. Workout.duration includes stops at lights.
@@ -54,6 +70,17 @@ enum Providers {
         try await store.requestAuthorization(toShare: [], read: types as Set<HKObjectType>)
     }
 
+    /// HealthKit excludes the upper bound. Include the oldest start again so ties
+    /// can span pages, and discard workouts already seen in this sync.
+    private nonisolated static func mergePage(_ page: [(id: UUID, start: Date)], limit: Int,
+                                              seen: inout Set<UUID>) -> (indices: [Int], end: Date?) {
+        let indices = page.indices.filter { seen.insert(page[$0].id).inserted }
+        guard !indices.isEmpty, page.count == limit, let oldest = page.last?.start else {
+            return (indices, nil)
+        }
+        return (indices, Date(timeIntervalSinceReferenceDate: oldest.timeIntervalSinceReferenceDate.nextUp))
+    }
+
     /// Imports every cycling workout not already stored. Returns how many were new.
     @discardableResult
     static func importRides(into context: ModelContext, limit: Int = 100) async throws -> Int {
@@ -63,19 +90,24 @@ enum Providers {
         // Page through the whole history: a single 100-workout batch left every
         // older ride out of "All" forever, because each sync re-skipped that batch.
         var workouts: [HKWorkout] = []
+        var seen = Set<UUID>()
+        var pageLimit = limit
         var end: Date?
         while true {
             let cycling = HKQuery.predicateForWorkouts(with: .cycling)
-            let when = end.map { HKQuery.predicateForSamples(withStart: nil, end: $0, options: [.strictEndDate]) }
+            let when = end.map { HKQuery.predicateForSamples(withStart: nil, end: $0, options: [.strictStartDate]) }
             let predicate = when.map { NSCompoundPredicate(andPredicateWithSubpredicates: [$0, cycling]) } ?? cycling
             let descriptor = HKSampleQueryDescriptor(
                 predicates: [HKSamplePredicate.workout(predicate)],
                 sortDescriptors: [SortDescriptor(\HKWorkout.startDate, order: .reverse)],
-                limit: limit)
+                limit: pageLimit)
             let batch: [HKWorkout] = try await descriptor.result(for: store)
-            workouts.append(contentsOf: batch)
-            guard batch.count == limit, let oldest = batch.last?.startDate, oldest < (end ?? .distantFuture) else { break }
-            end = oldest.addingTimeInterval(-1)
+            let page = mergePage(batch.map { ($0.uuid, $0.startDate) }, limit: pageLimit, seen: &seen)
+            workouts.append(contentsOf: page.indices.map { batch[$0] })
+            guard let next = page.end else { break }
+            end = next
+            // Make room for older rides even if the entire page shares one start.
+            pageLimit = batch.first?.startDate == batch.last?.startDate ? pageLimit + limit : limit
         }
 
         let existing = Set((try? context.fetch(FetchDescriptor<Ride>()))?.map(\.externalID) ?? [])

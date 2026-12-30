@@ -13,6 +13,7 @@ struct StatsView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var quickRoutes: [Route]
     /// Opens a quick route on the Routes screen (a sheet closes first; a tab just switches).
@@ -102,8 +103,8 @@ struct StatsView: View {
             let distance = splitValueUnit(Fmt.km(totalDistance))
             statTile(caption: "Distance", value: distance.0, unit: distance.1)
 
-            let moving = movingTime
-            statTile(caption: "Moving", value: moving.0, unit: moving.1)
+            let moving = totalTime
+            statTile(caption: "Moving", value: moving > 0 ? Fmt.duration(moving) : "0 min")
 
             let speed = splitValueUnit(Fmt.speed(averageSpeed))
             statTile(caption: "Avg speed", value: speed.0, unit: speed.1)
@@ -134,12 +135,6 @@ struct StatsView: View {
     private func splitValueUnit(_ text: String) -> (String, String) {
         let parts = text.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
         return parts.count == 2 ? (String(parts[0]), String(parts[1])) : (text, "")
-    }
-
-    private var movingTime: (String, String) {
-        let seconds = Int(totalTime.rounded())
-        let hours = seconds / 3600, minutes = (seconds % 3600) / 60
-        return (hours > 0 ? "\(hours)h \(minutes)m" : "\(minutes)m", "")
     }
 
     /// Days that actually cover ground — the cells worth colouring in.
@@ -238,8 +233,9 @@ struct StatsView: View {
         if !quickRoutes.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 KitHeader("Quick routes")
+                let bike = RiderProfile.decode(profileRaw)?.bike ?? .regular
                 ForEach(quickRoutes) { route in
-                    Button { onOpenRoute(route) } label: { RouteCard(route: route) }
+                    Button { onOpenRoute(route) } label: { RouteCard(route: route, bike: bike) }
                         .buttonStyle(.plain)
                         .contextMenu {
                             Button("Delete", systemImage: "trash", role: .destructive) { context.delete(route); try? context.save() }

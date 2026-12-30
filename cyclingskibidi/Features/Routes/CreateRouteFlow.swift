@@ -57,7 +57,7 @@ struct CreateRouteFlow: View {
                                 .environment(\.colorScheme, m == .moderate ? .light : colorScheme)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(m.rawValue).font(.headline)
-                                Text(m.subtitle).font(.subheadline).foregroundStyle(KitColor.muted)
+                                Text(m.subtitle(for: RiderProfile.stored.bike)).font(.subheadline).foregroundStyle(KitColor.muted)
                             }
                             Spacer(minLength: 4)
                             Image("kit-icon-chevron").renderingMode(.template).resizable()

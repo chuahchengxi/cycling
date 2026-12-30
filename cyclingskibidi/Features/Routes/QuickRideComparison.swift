@@ -39,6 +39,9 @@ struct QuickRideComparison: View {
                     Text(request.place.name).font(.title2.bold())
                     if locationError {
                         KitBubble(label: "Kit · Location", text: "Check location access and try again so the ride can start where you are.", mood: .alarmed)
+                        KitButton(title: "Open Settings", style: .secondary) {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                        }
                     } else {
                         if let walk {
                             KitBubble(label: "Park and walk", text: "\(walk.parkLine)\n\(walk.walkLine)")
