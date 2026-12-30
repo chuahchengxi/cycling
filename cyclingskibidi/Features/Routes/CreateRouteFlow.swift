@@ -192,6 +192,15 @@ private struct SourceStep: View {
             guard let url = try result.get().first else { return }
             let parsed = try GPXParser.parse(url)
             let waypoints = parsed.makeWaypoints()
+            // Only the pins get routed, so one stray track point doesn't refuse the whole file.
+            let region = TilePack.coverage
+            guard waypoints.allSatisfy({
+                abs($0.lat - region.center.latitude) <= region.span.latitudeDelta / 2 &&
+                abs($0.lon - region.center.longitude) <= region.span.longitudeDelta / 2
+            }) else {
+                message = "This route goes outside the Singapore map."
+                return
+            }
             guard waypoints.count >= 2 else { message = "No usable track in that file."; return }
             let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike)
             activeSheet = .preview(PreviewBox(name: parsed.name, waypoints: waypoints, plan: plan))

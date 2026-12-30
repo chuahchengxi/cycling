@@ -195,9 +195,10 @@ final class GPXParser: NSObject, XMLParserDelegate {
     private(set) var points: [TrackPoint] = []
     private(set) var name = ""
 
-    private var element = ""
+    private var priority = 0
     private var text = ""
-    private var lat = 0.0, lon = 0.0, ele = 0.0
+    private var lat: Double?, lon: Double?
+    private var ele = 0.0
     private var time: Date?
     private var firstTime: Date?
     private var inPoint = false
@@ -224,13 +225,12 @@ final class GPXParser: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement e: String, namespaceURI: String?,
                 qualifiedName: String?, attributes attrs: [String: String] = [:]) {
-        element = e
         text = ""
         switch e {
         case "trkpt", "rtept", "wpt", "Trackpoint":
             inPoint = true
-            lat = Double(attrs["lat"] ?? "") ?? 0
-            lon = Double(attrs["lon"] ?? "") ?? 0
+            lat = Double(attrs["lat"] ?? "")
+            lon = Double(attrs["lon"] ?? "")
             ele = 0
             time = nil
         case "name" where !inPoint && name.isEmpty:
@@ -247,14 +247,24 @@ final class GPXParser: NSObject, XMLParserDelegate {
         case "ele", "AltitudeMeters": ele = Double(value) ?? 0
         case "time", "Time":
             time = formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-        case "LatitudeDegrees":  lat = Double(value) ?? lat
-        case "LongitudeDegrees": lon = Double(value) ?? lon
+        case "LatitudeDegrees":  lat = Double(value)
+        case "LongitudeDegrees": lon = Double(value)
         case "name" where readingName:
             name = value
             readingName = false
         case "trkpt", "rtept", "wpt", "Trackpoint":
             inPoint = false
-            guard lat != 0 || lon != 0 else { return }
+            guard let lat, let lon, lat.isFinite, lon.isFinite,
+                  (-90...90).contains(lat), (-180...180).contains(lon),
+                  lat != 0 || lon != 0 else { return }
+            // Keep only the best valid series seen so far, including its own time origin.
+            let rank = e == "wpt" ? 1 : (e == "rtept" ? 2 : 3)
+            guard rank >= priority else { return }
+            if rank > priority {
+                priority = rank
+                points.removeAll()
+                firstTime = nil
+            }
             if firstTime == nil { firstTime = time }
             let offset = (time?.timeIntervalSince(firstTime ?? time ?? .now)) ?? Double(points.count)
             points.append(TrackPoint(lat: lat, lon: lon, alt: ele, t: offset, speed: 0))
@@ -295,4 +305,35 @@ final class GPXParser: NSObject, XMLParserDelegate {
         let coords = points.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
         return Geo.sample(coords, count: Swift.min(count, coords.count)).map { Coord($0) }
     }
+
+    #if DEBUG
+    static func selfCheck() {
+        func read(_ body: String) -> [TrackPoint] {
+            let parser = GPXParser()
+            let xml = XMLParser(data: Data("<gpx>\(body)</gpx>".utf8))
+            xml.delegate = parser
+            assert(xml.parse())
+            return parser.points
+        }
+        let bad = """
+            <trkpt lat="1e20" lon="103.8"/><trkpt lat="1.3" lon="nan"/>
+            <trkpt lat="oops" lon="103.8"/><trkpt lat="1.3"/><trkpt lat="1.3" lon="181"/><trkpt lat="0" lon="0"/>
+            """
+        let landmarks = #"<wpt lat="1.2" lon="103.8"/><wpt lat="1.25" lon="103.8"/>"#
+        let route = #"<rtept lat="1.28" lon="103.8"/>"#
+        let track = """
+            <trk><trkseg><trkpt lat="1.3" lon="103.8"><ele>12</ele></trkpt>
+            <trkpt lat="1.31" lon="103.81"/></trkseg></trk>
+            """
+        assert(read(bad).isEmpty)
+        assert(read(landmarks).map(\.lat) == [1.2, 1.25])
+        assert(read(landmarks + route + bad).map(\.lat) == [1.28])
+        let mixed = read(landmarks + route + track + landmarks)
+        assert(mixed.map(\.lat) == [1.3, 1.31] && mixed.map(\.t) == [0, 1])
+        let normal = read(track)
+        assert(normal.map(\.lon) == [103.8, 103.81] && normal.first?.alt == 12)
+        let tcx = "<Trackpoint><Position><LatitudeDegrees>1.3</LatitudeDegrees><LongitudeDegrees>103.8</LongitudeDegrees></Position></Trackpoint>"
+        assert(read(route + tcx).map(\.lat) == [1.3])
+    }
+    #endif
 }

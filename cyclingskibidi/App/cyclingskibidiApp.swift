@@ -53,6 +53,7 @@ struct cyclingskibidiApp: App {
         PCNGraph.selfCheckAStar()
         Elevation.selfCheck()
         Providers.selfCheck()
+        GPXParser.selfCheck()
         Closures.selfCheck()
         Hazards.selfCheck()
         BikeParking.selfCheck()
