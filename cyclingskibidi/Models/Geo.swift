@@ -292,7 +292,8 @@ enum Geo {
     }
 
     /// Every place the line comes nearest to `p`: one per pass, so both legs of an out-and-back count.
-    /// Only the part of the line between `range` (metres along it), and only within `lateral`.
+    /// Only segments that reach into `range` (metres along the line), and only within `lateral`; on a
+    /// long segment the point itself can lie outside the range.
     nonisolated static func passes(_ p: CLLocationCoordinate2D, of poly: [CLLocationCoordinate2D], cumulative cum: [Double],
                                    in range: ClosedRange<Double> = 0...(.infinity), lateral limit: Double) -> [Snap] {
         guard poly.count >= 2, cum.count == poly.count else { return [] }
@@ -488,8 +489,9 @@ nonisolated struct LineFollower {
         var near = passes(max(0, along - reach)...(along + reach)).min { cost($0) < cost($1) }
 
         // Going backwards just before the line itself turns round: that's the way back, not doubling back.
+        let furthest = 2 * peak - (near?.along ?? peak) + 2 * Self.earlyTurn
         if let n = near, n.along < peak - Self.clearMove,
-           let back = passes(peak...(2 * peak - n.along + 2 * Self.earlyTurn)).filter({ $0.along > peak && $0.lateral <= n.lateral + clear })
+           let back = passes(peak...furthest).filter({ $0.along > peak && $0.along <= furthest && $0.lateral <= n.lateral + clear })
             .min(by: { $0.lateral < $1.lateral }) { near = back; peak = back.along }
 
         if let near {
@@ -541,6 +543,7 @@ nonisolated extension LineFollower {
         assert(abs(ride(outBack, (every(5, 0, 975) + every(5, 975, 500)).map { at($0) }).last! - 1500) < 10, "GPS gap across the turn")
         // Really doubling back mid-leg, well short of the end, stays on the way out.
         assert(abs(ride(outBack, (every(5, 0, 600) + every(5, 600, 300)).map { at($0) }).last! - 300) < 10, "a real mid-leg reversal")
+        assert(abs(ride(outBack, (every(5, 0, 600) + every(5, 600, 100)).map { at($0) }).last! - 100) < 10, "a long mid-leg reversal")
 
         // Up one side of a road, back down the other, 8 m apart, with 6 m of wandering GPS error.
         let road = [at(0), at(1000), at(1000, 8), at(0, 8)]
