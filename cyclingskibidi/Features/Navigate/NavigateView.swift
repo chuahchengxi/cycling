@@ -331,7 +331,7 @@ struct NavigateView: View {
                    onTap: { coord in if placing { place(at: coord) } },
                    onUserMove: { following = false; recenterAt = nil },
                    onMoveFinished: { recenterAt = Date.now.addingTimeInterval(12) },
-                   night: recorder.isDark)
+                   rotates: true, night: recorder.isDark)
             .onChange(of: recorder.snapped.map { Coord($0) }) { _, point in
                 if point != nil { follow(force: false) }
             }

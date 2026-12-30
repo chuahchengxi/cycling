@@ -126,6 +126,8 @@ struct OfflineMap: UIViewRepresentable {
     /// The rider panned, zoomed or rotated the map by hand.
     var onUserMove: (() -> Void)?
     var onMoveFinished: (() -> Void)?
+    /// Turns with a twist of two fingers. Off except on a ride: names are part of the map picture, so they'd turn too.
+    var rotates = false
     /// After sunset on a ride: the dark tiles, as in dark mode.
     var night = false
 
@@ -139,7 +141,7 @@ struct OfflineMap: UIViewRepresentable {
         context.coordinator.applyTheme(map)
         map.pointOfInterestFilter = .excludingAll
         map.showsCompass = false   // our own compass, placed under the locate button so they never overlap
-        map.isRotateEnabled = true
+        map.isRotateEnabled = rotates
         map.cameraBoundary = MKMapView.CameraBoundary(coordinateRegion: TilePack.coverage)
         map.cameraZoomRange = MKMapView.CameraZoomRange(minCenterCoordinateDistance: 150, maxCenterCoordinateDistance: 90_000)
         let fallback = MapFocus.nearby(.init(latitude: 1.293, longitude: 103.852))

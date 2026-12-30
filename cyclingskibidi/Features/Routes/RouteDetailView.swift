@@ -72,6 +72,10 @@ struct RouteDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ends: (start: String, finish: String)?
 
+    private static var statusBarHeight: CGFloat {
+        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.safeAreaInsets.top ?? 0
+    }
+
     /// Kit's after-dark line for riding this now (Review: rides starting after dark get no sunset maths).
     private var night: String? {
         route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds(for: profile.bike, level: level), at: $0) }
@@ -119,6 +123,9 @@ struct RouteDetailView: View {
                     endsCard.transition(reduceMotion ? .opacity : .scale(scale: 0.9, anchor: .top).combined(with: .opacity))
                 }
             }
+            // Opened from an active search, iOS keeps that hidden search bar's space: sit under the status bar regardless.
+            .padding(.top, Self.statusBarHeight)
+            .ignoresSafeArea(.container, edges: .top)
         }
         .task { let found = await RoutePlace.ends(of: route); withAnimation(.smooth) { ends = found } }
         .task(id: gapID) {
