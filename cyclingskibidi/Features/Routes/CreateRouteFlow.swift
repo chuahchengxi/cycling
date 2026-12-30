@@ -292,6 +292,7 @@ private struct RoutePreview: View {
                     Pill(text: Difficulty.rated(distanceMeters: plan.distance, ascentMeters: plan.ascent).rawValue)
                     ModeTag(mode: mode)
                 }
+                RentalTimeNote(bike: plan.bike)
                 TextField("Route name", text: $editedName).textFieldStyle(.roundedBorder)
                 Spacer()
             }

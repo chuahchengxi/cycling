@@ -63,6 +63,7 @@ struct SheetView: View {
                         summary
                         nightBubble
                         if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
+                        RentalTimeNote(bike: route.bike)
                         if let bikeNote { KitBubble(label: "Kit", text: bikeNote) }
                         parkBubble
                         returnBikeLine

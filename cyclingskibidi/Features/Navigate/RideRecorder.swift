@@ -160,7 +160,11 @@ final class RideRecorder {
     /// falling back to the routing engine's estimate at the start.
     var remainingSeconds: Double {
         let pace = rollingSpeed > 1 ? rollingSpeed : (plannedDuration > 0 && routeLength > 0 ? routeLength / plannedDuration : 4.5)
-        return remainingDistance / max(pace, 1)
+        let travel = remainingDistance / max(pace, 1)
+        guard stage == .riding, phase != .finished else { return travel }
+        // By the time recording starts the bike has been found. Parking stays fixed
+        // even when GPS replaces the planned pace or the rider pauses.
+        return travel + (phase == .idle ? plannedBike.rentalBufferSeconds : plannedBike.parkBikeSeconds)
     }
 
     var progress: Double { routeLength > 0 ? min(1, distanceAlong / routeLength) : 0 }
@@ -169,6 +173,13 @@ final class RideRecorder {
     private var polyline: [CLLocationCoordinate2D] = []
     private var cumulative: [Double] = []
     private var plannedDuration: Double = 0
+    private var plannedBike: BikeType = .regular
+
+    private func setRideEstimate(_ seconds: Double, bike: BikeType) {
+        plannedBike = bike
+        plannedDuration = max(0, seconds - bike.rentalBufferSeconds)
+    }
+
     private var routeName = ""
     /// The pins still to ride through, in order; the last is the finish. A reroute goes
     /// through all of them, so a detour on a loop doesn't head straight back to the start.
@@ -228,7 +239,7 @@ final class RideRecorder {
         polyline = route.polyline.coordinates
         cumulative = Geo.cumulative(polyline)
         steps = route.steps
-        plannedDuration = route.currentExpectedSeconds
+        setRideEstimate(route.currentExpectedSeconds, bike: route.bike)
         routeName = route.name
         pinsAhead = route.waypoints.count >= 2 ? Array(route.waypoints.dropFirst()) : route.polyline.last.map { [$0] } ?? []
         mode = route.mode
@@ -438,6 +449,7 @@ final class RideRecorder {
         location = nil
         authorizationDenied = false
         polyline = []; cumulative = []; steps = []; pinsAhead = []
+        setRideEstimate(0, bike: .regular)
         resetProgress()
         sights = []; passedSights.removeAll(); passingSight = nil
         rerouteFailure = nil; rerouteBlockedReason = nil; kitNote = nil
@@ -989,7 +1001,7 @@ final class RideRecorder {
         polyline = plan.polyline.coordinates
         cumulative = Geo.cumulative(polyline)
         steps = plan.steps
-        plannedDuration = plan.expected
+        setRideEstimate(plan.expected, bike: plan.bike)
         resetProgress()
         // Re-measure the sights along the new line; ones it no longer passes drop out.
         // 150 m: these were already chosen when planning (routes saved before the 100 m rule used 150 m).
@@ -1003,11 +1015,11 @@ final class RideRecorder {
         return true
     }
 
-    /// Only safety warnings speak (no spoken directions: the rider reads the screen).
-    /// Speech still follows the silent switch, and the rider can turn it off in Settings.
     nonisolated(unsafe) static var speechOff = false   // the launch self-checks stay quiet
+
+    /// Ride alerts and answers are opt-in. Turn directions stay on screen.
     private func announce(_ text: String) {
-        guard !Self.speechOff, AppSettings.flag(AppSettings.dictation), !text.isEmpty else { return }
+        guard !Self.speechOff, UserDefaults.standard.bool(forKey: AppSettings.dictation), !text.isEmpty else { return }
         speaker.say(text)
     }
 
@@ -1333,6 +1345,7 @@ final class RideRecorder {
         let leg = WalkLeg(parking: parking, destination: at(1300), destinationName: "Cafe", polyline: walk,
                           steps: PCNRouting.steps(from: walk), distance: 300)
         var plan = RoutePlan(); plan.polyline = [at(0), at(1000)]; plan.walk = leg
+        plan.distance = 1000; plan.bike = .rental
         let route = Route.make(name: "t", mode: .fast, waypoints: [at(0), at(1000)], plan: plan)
 
         let r = RideRecorder()
@@ -1343,11 +1356,15 @@ final class RideRecorder {
             r.consume(CLLocation(coordinate: c.cl, altitude: 5, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: speed, timestamp: t))
         }
         r.load(route: route)
+        let planned = route.currentExpectedSeconds
+        assert(abs(r.remainingSeconds - planned) < 0.01, "before starting, count rental time once")
         r.start()
+        assert(abs(r.remainingSeconds - (planned - 300)) < 0.01, "starting removes only bike search")
         for n in stride(from: 0.0, through: 950, by: 50) { fix(at(n)) }
         assert(!r.atParking, "40+ m short of the parking: no card yet")
         fix(at(975))
         assert(r.atParking, "25 m from the parking: the card")
+        assert((180..<200).contains(r.remainingSeconds), "live pace still includes three minutes to park")
         let (distance, moving, maxSpeed, track) = (r.distance, r.movingSeconds, r.maxSpeed, r.track.count)
 
         var bikeRerouted = false, replanned: (Coord, Coord)?
@@ -1355,6 +1372,7 @@ final class RideRecorder {
         r.walkReplan = { a, b in replanned = (a, b); return [a, b] }
         r.startWalking()
         assert(r.stage == .walking && !r.atParking && r.routeLength > 290, "walking follows the walk line")
+        assert(abs(r.remainingSeconds - 216) < 0.01, "the bike is parked: only the 300 m walk remains")
         // A marked hazard on the walk: ride warnings stay quiet on foot.
         r.hazards = [Obstacle(kind: .pothole, at: at(1100).cl)]
         for n in stride(from: 1000.0, through: 1200, by: 50) { fix(at(n), speed: 9) }

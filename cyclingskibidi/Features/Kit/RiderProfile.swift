@@ -98,11 +98,12 @@ nonisolated enum ShelterPreference {
 
 /// "What do you ride?" Sets the legal ways a route may use (LTA rules) and the pace.
 nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
-    case regular, road, folding, pab, tricycle, kids
+    case regular, rental, road, folding, pab, tricycle, kids
 
     var label: String {
         switch self {
         case .regular: "Bicycle"
+        case .rental: "Rental bike"
         case .road: "Road bike"
         case .folding: "Folding bike"
         case .pab: "Power-assisted bike"
@@ -115,6 +116,7 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
     var phrase: String {
         switch self {
         case .regular: "bicycle"
+        case .rental: "rental bike"
         case .road: "road bike"
         case .folding: "folding bike"
         case .pab: "power-assisted bike"
@@ -131,11 +133,16 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    /// Allow once per trip, outside the time spent riding.
+    var findBikeSeconds: TimeInterval { self == .rental ? 5 * 60 : 0 }
+    var parkBikeSeconds: TimeInterval { self == .rental ? 3 * 60 : 0 }
+    var rentalBufferSeconds: TimeInterval { findBikeSeconds + parkBikeSeconds }
+
     /// Pace against the mode's planning speed.
     /// ponytail: hand-set; tune from real rides per bike type.
     var speedFactor: Double {
         switch self {
-        case .regular: 1.0
+        case .regular, .rental: 1.0
         case .road: 1.15
         case .folding: 0.9
         case .pab: 1.1
@@ -183,14 +190,17 @@ nonisolated enum RiderLevel: String, Codable, CaseIterable, Sendable {
 
     var label: String { rawValue.capitalized }
 
+    var restDistance: String {
+        switch self {
+        case .beginner: "5–7 km"
+        case .regular: "10–15 km"
+        case .strong: "15–20 km"
+        }
+    }
+
     /// The line under the level picker (Figma v3 · 01).
     var detail: String {
-        let km = switch self {
-        case .beginner: "5–7"
-        case .regular: "10–15"
-        case .strong: "15–20"
-        }
-        return "\(label): a rest stop every \(km) km. After 5 rides I'll tune this from your real pace."
+        "\(label): a rest stop every \(restDistance). After 5 rides I'll tune this from your real pace."
     }
 }
 

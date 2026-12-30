@@ -11,6 +11,7 @@ import SwiftData
 import CoreLocation
 
 struct QuickRideView: View {
+    let setupComplete: Bool
     @Environment(\.modelContext) private var context
     @Environment(Trip.self) private var trip
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var recent: [Route]
@@ -91,7 +92,9 @@ struct QuickRideView: View {
         .fullScreenCover(isPresented: $drawing, onDismiss: openPending) {
             RouteBuilderView(mode: mode, onSaved: { drawing = false }, onQuick: { pendingOpen = $0; drawing = false })
         }
-        .task { here = await Here.coordinate() }
+        .task(id: setupComplete) {
+            if setupComplete { here = await Here.coordinate() }
+        }
         #if DEBUG
         .onAppear { if Demo.screen == "ride-search" { query = "park" } else if Demo.screen == "ride-search-parking" { query = "bike parking" } }
         // -demo:ride-park[-full]: plan a park-and-walk trip to Chinatown MRT, walking to an exit (set the sim location first).

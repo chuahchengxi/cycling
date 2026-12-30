@@ -56,7 +56,9 @@ enum Routing {
         let pace = speedKmh(mode, bike) * 1000 / 3600
         // A PAB pushes along footpaths at walking pace; costing those metres as cycling
         // made the ETA (and "left"/"arrival") optimistically short.
-        return max(0, distance - walk) / pace + walk / (5 * 1000 / 3600) + ascent * 10 / pace
+        let travel = max(0, distance - walk) / pace + walk / (5 * 1000 / 3600) + ascent * 10 / pace
+        // Charge pickup and return once for the entire route, including multi-stop trips.
+        return travel + bike.rentalBufferSeconds
     }
 
     /// The mode's planning speed for this bike, capped at its legal top speed.
@@ -315,6 +317,10 @@ extension Routing {
                "leisure should plan 1 km flat at exactly 12.5 km/h, the midpoint of 10-15 km/h")
         assert(duration(distance: 1000, ascent: 0, mode: .moderate, walk: 300) > 300,
                "300 m of pushing must cost walking time, not cycling time")
+        let rental = Route.make(name: "Rental", mode: .moderate, waypoints: [],
+                                plan: RoutePlan(distance: 1000, bike: .rental))
+        assert(rental.currentExpectedSeconds == 200 + 8 * 60,
+               "A saved rental trip must include pickup and parking once at normal bicycle pace")
         var kidsPlan = RoutePlan(); kidsPlan.distance = 1000; kidsPlan.bike = .kids
         kidsPlan.expected = duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids)
         let kidsRoute = Route(name: "Kids bike"); kidsRoute.mode = .leisure; kidsRoute.apply(kidsPlan)

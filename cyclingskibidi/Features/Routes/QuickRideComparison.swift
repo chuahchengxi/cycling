@@ -7,6 +7,19 @@ struct QuickRideRequest: Identifiable {
     let profileRaw: String
 }
 
+/// Explain the extra time wherever riders choose or review a route.
+struct RentalTimeNote: View {
+    let bike: BikeType
+
+    var body: some View {
+        if bike == .rental {
+            Text("Includes \(Fmt.duration(bike.findBikeSeconds)) to find a rental bike and \(Fmt.duration(bike.parkBikeSeconds)) to park it.")
+                .font(.footnote)
+                .foregroundStyle(KitColor.muted)
+        }
+    }
+}
+
 struct QuickRideComparison: View {
     let request: QuickRideRequest
     let onChoose: ([Coord], RideMode, RoutePlan) -> Void
@@ -35,6 +48,7 @@ struct QuickRideComparison: View {
                             option(mode)
                         }
                         if let selected, let plan = plans[selected] {
+                            RentalTimeNote(bike: plan.bike)
                             KitButton(title: "Preview \(selected.rawValue) ride", style: .primary) {
                                 onChoose(waypoints, selected, plan)
                             }

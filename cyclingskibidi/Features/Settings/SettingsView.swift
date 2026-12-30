@@ -16,7 +16,7 @@ nonisolated enum AppSettings {
     static let turnHaptics = "turnHaptics"
     static let onboarded = "onboarded"
     static let warnBeep = "alarmWarnBeep"     // beep + buzz at 250 m, before an alarm takes over
-    static let dictation = "spokenDictation"  // Kit reads warnings and answers aloud; on by default
+    static let dictation = "spokenDictation"
 
     /// Read outside a view (the recorder's warn callback). Missing = on.
     static func flag(_ key: String) -> Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
@@ -82,7 +82,7 @@ struct SettingsView: View {
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @AppStorage(AlertScheme.storageKey) private var scheme: AlertScheme = .kit
     @AppStorage(AppSettings.warnBeep) private var warnBeep = true
-    @AppStorage(AppSettings.dictation) private var dictation = true
+    @AppStorage(AppSettings.dictation) private var dictation = false
     @AppStorage(AppSettings.onboarded) private var onboarded = true
     @AppStorage(RideStat.storageKey) private var rideStats = ""
 
@@ -166,11 +166,11 @@ struct SettingsView: View {
 
                 Section {
                     Toggle("Beep and buzz before an alarm", isOn: $warnBeep)
-                    Toggle("Kit speaks (dictation)", isOn: $dictation)
+                    Toggle("Read ride alerts and answers aloud", isOn: $dictation)
                 } header: {
                     Text("Sounds")
                 } footer: {
-                    Text("Turn Kit's voice off for silence: warnings and answers like the nearest water still appear on screen. The help alarm always rings, even on silent and through the loudspeaker. Directions are on screen only.")
+                    Text("Alerts and answers always appear on screen. Turn directions are visual only. The help alarm always rings through the speaker, even in silent mode.")
                 }
 
                 Section {

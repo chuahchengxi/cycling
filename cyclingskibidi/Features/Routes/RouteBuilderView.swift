@@ -293,6 +293,7 @@ struct RouteBuilderView: View {
                 figure(Fmt.duration(plan.expected), "At \(mode.rawValue.lowercased()) pace")
                 figure(difficulty.rawValue, "Difficulty")
             }
+            RentalTimeNote(bike: plan.bike)
             if plan.offConnectorMeters > 0 {
                 Label("\(Fmt.km(plan.offConnectorMeters)) is off the park connectors", systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote).foregroundStyle(.orange)

@@ -36,10 +36,6 @@ struct ContentView: View {
     enum AppTab { case ride, routes, stats }
     @State private var tab = AppTab.ride
     @Query private var obstacles: [Obstacle]
-    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
-    @State private var askInterests = false
-    /// No profile at launch: after the welcome (which saves the fall setting), ask for interests.
-    @State private var firstRun = false
     @AppStorage(AppSettings.onboarded) private var onboarded = false
     private var showWelcome: Bool {
         #if DEBUG
@@ -52,7 +48,7 @@ struct ContentView: View {
         // Ride (quick, from where you are) first; saved routes second.
         TabView(selection: $tab) {
             Tab("Ride", systemImage: "bicycle", value: AppTab.ride) {
-                NavigationStack { QuickRideView() }
+                NavigationStack { QuickRideView(setupComplete: !showWelcome) }
             }
             Tab("Routes", systemImage: "map", value: AppTab.routes) {
                 NavigationStack(path: $path) { RouteListView() }
@@ -66,22 +62,13 @@ struct ContentView: View {
             }
         }
         .tint(KitColor.accentStrong)
-        // The welcome, then (first run only) the interests sheet.
-        .fullScreenCover(isPresented: Binding(get: { showWelcome }, set: { _ in }),
-                         onDismiss: { if firstRun { askInterests = true; firstRun = false } }) { OnboardingView() }
+        .fullScreenCover(isPresented: Binding(get: { showWelcome }, set: { _ in })) {
+            OnboardingView()
+        }
         .environment(trip)
         .fullScreenCover(item: $trip.route, onDismiss: { trip.clear(); path = NavigationPath() }) { route in   // ride over: back to Routes
             NavigateView(route: route)
                 .environment(trip)
-        }
-        // First launch: ask once. Continue always writes the profile, so it never shows again.
-        .sheet(isPresented: $askInterests) { InterestsSheet() }
-        .onAppear {
-            firstRun = profileRaw.isEmpty
-            askInterests = profileRaw.isEmpty && onboarded
-            #if DEBUG
-            if Demo.screen != nil { askInterests = false }   // demo screenshots skip onboarding
-            #endif
         }
         .task { _ = await PCNDataset.graph() }
         .task { _ = await RoadNetwork.graph() }
