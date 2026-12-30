@@ -81,6 +81,19 @@ nonisolated enum Hazards {
     static let lateral = 15.0
     /// At most one warning of each kind per this many metres of route (a town centre is full of crossings).
     static let spacing = 300.0
+    /// Meeting the same hazard again within this much riding is still the same pass (both sides of a
+    /// wide road, a wiggle in the path, a turnaround right beside it).
+    static let samePass = 50.0
+
+    /// One distance per pass: matches less than `gap` after the one before join it, the nearest to the hazard winning.
+    static func merged(_ passes: [Geo.Snap], gap: Double = samePass) -> [Geo.Snap] {
+        var out: [Geo.Snap] = [], last = -Double.infinity
+        for s in passes {
+            if s.along - last >= gap { out.append(s) } else if s.lateral < out[out.count - 1].lateral { out[out.count - 1] = s }
+            last = s.along
+        }
+        return out
+    }
 
     static func decode(_ data: Data) -> [Hazard] {
         struct File: Decodable {
@@ -111,7 +124,7 @@ nonisolated enum Hazards {
     /// The same as 10 m circles, for the connector graph's endpoint test.
     static let crossingCircles: [NoGoCircle] = crossingNodes.map { NoGoCircle(coord: $0, radiusMeters: 10) }
 
-    /// The hazards this line meets, in route order, with where along it and the point on it:
+    /// The hazards this line meets, once per pass (an out-and-back meets each one twice), in route order, with where along it and the point on it:
     /// a dismount point within `lateral` m, a crossing only where the line crosses its road
     /// (riding beside or along the road doesn't count), an area only where the line runs
     /// `minInside` m inside its outline (at the point it enters). Thinned to one per kind per `spacing` m.
@@ -129,7 +142,13 @@ nonisolated enum Hazards {
                   let o0 = ring.map(\.lon).min(), let o1 = ring.map(\.lon).max(),
                   (la0...la1).overlaps(a0...a1), (lo0...lo1).overlaps(o0...o1) else { continue }
             // Walk the line in ~2 m steps through the outline's box, adding up the length inside.
-            var inside = 0.0, entry: (along: Double, at: Coord)?
+            // A zone's edge weaves along its streets, so leaving one briefly isn't a new visit.
+            let gap = h.kind == .schoolZone || h.kind == .silverZone ? spacing : samePass
+            var inside = 0.0, entry: (along: Double, at: Coord)?, lastInside = 0.0
+            func close() {
+                if inside >= h.minInside, let entry { found.append((h, entry.along, entry.at)) }
+                inside = 0; entry = nil
+            }
             for i in 0..<(pts.count - 1) {
                 let a = pts[i], b = pts[i + 1], seg = cum[i + 1] - cum[i]
                 guard (min(a.lat, b.lat)...max(a.lat, b.lat)).overlaps(a0...a1),
@@ -139,41 +158,42 @@ nonisolated enum Hazards {
                     let f = (Double(k) + 0.5) / Double(n)
                     let p = Coord(lat: a.lat + (b.lat - a.lat) * f, lon: a.lon + (b.lon - a.lon) * f)
                     guard h.contains(p) else { continue }
+                    if entry != nil, cum[i] + seg * f - lastInside >= gap { close() }
+                    lastInside = cum[i] + seg * f
                     inside += seg / Double(n)
                     if entry == nil { entry = (cum[i] + seg * f, p) }
                 }
             }
-            if inside >= h.minInside, let entry { found.append((h, entry.along, entry.at)) }
+            close()
         }
         for h in hazards where !h.isArea && (la0 - pad...la1 + pad).contains(h.coord.lat) && (lo0 - pad...lo1 + pad).contains(h.coord.lon) {
             switch h.kind {
             case .dismount:
-                if let s = Geo.snap(h.coord.cl, to: line, cumulative: cum), s.lateral <= lateral {
+                for s in merged(Geo.passes(h.coord.cl, of: line, cumulative: cum, lateral: lateral)) {
                     found.append((h, s.along, Coord(s.coordinate)))
                 }
             case .crossing:
                 let box = (h.coord.lat - pad...h.coord.lat + pad, h.coord.lon - pad...h.coord.lon + pad)
-                first: for i in 0..<(pts.count - 1) {
+                var last = -Double.infinity
+                for i in 0..<(pts.count - 1) {
                     let a = pts[i], b = pts[i + 1]
                     guard box.0.overlaps(min(a.lat, b.lat)...max(a.lat, b.lat)),
                           box.1.overlaps(min(a.lon, b.lon)...max(a.lon, b.lon)) else { continue }
-                    for road in h.roads {
-                        for (c, d) in zip(road, road.dropFirst()) {
-                            if let x = NoBike.intersection(a, b, c, d) {
-                                found.append((h, cum[i] + Geo.distance(a.cl, x.cl), x))
-                                break first   // the first time the line crosses it
-                            }
-                        }
+                    let crossed = h.roads.flatMap { zip($0, $0.dropFirst()).compactMap { NoBike.intersection(a, b, $0, $1) } }
+                    for (along, x) in crossed.map({ (cum[i] + Geo.distance(a.cl, $0.cl), $0) }).sorted(by: { $0.0 < $1.0 }) {
+                        if along - last >= samePass { found.append((h, along, x)) }   // the first time each pass crosses it
+                        last = along
                     }
                 }
             default: break   // areas, above
             }
         }
         found.sort { $0.along < $1.along }
-        var last: [Hazard.Kind: Double] = [:]
+        var last: [Hazard.Kind: (along: Double, key: String)] = [:]
         return found.filter { f in
-            if let l = last[f.hazard.kind], f.along - l < spacing { return false }
-            last[f.hazard.kind] = f.along
+            // The way back past the one just warned about isn't a crowd of hazards: keep it.
+            if let l = last[f.hazard.kind], f.along - l.along < spacing, l.key != f.hazard.key { return false }
+            last[f.hazard.kind] = (f.along, f.hazard.key)
             return true
         }
     }
@@ -242,6 +262,15 @@ nonisolated enum Hazards {
         assert(briefLine([near, deck, across, zone, zone]) == "1 dismount point, 1 busy crossing, 1 overhead bridge and 2 school zones on this route",
                briefLine([near, deck, across, zone, zone]) ?? "")
         assert(briefLine([Hazard(kind: .underpass, name: "", coord: deck.coord, roads: []), Hazard(kind: .underpass, name: "", coord: deck.coord, roads: [])]) == "2 underpasses on this route")
+
+        // Out 1 km and back: each kind is met on the way out and again on the way back, the bridge 370 m before the turn.
+        let back = line + line.reversed().dropFirst(), backCum = Geo.cumulative(back)
+        for (h, want) in [(near, [500.0, 1500]), (across, [800, 1200]), (deck, [600, 1360]), (zone, [0, 1900])] {
+            let got = along(back, cumulative: backCum, in: [h]).map(\.along)
+            assert(got.count == 2 && abs(got[0] - want[0]) < 3 && abs(got[1] - want[1]) < 3, "\(h.title) out and back: \(got)")
+        }
+        assert(along(back, cumulative: backCum, in: [dismount(985, 5)]).count == 1, "right by the turnaround is one pass")
+        assert(along(back, cumulative: backCum, in: [dismount(900, 5)]).count == 2, "100 m before the turnaround is two")
         let kinds = Set(bundled().map(\.kind))
         assert(kinds.isSuperset(of: [.bridge, .underpass, .schoolZone, .silverZone]), "hazards.json has no LTA areas: built without --datamall? \(kinds)")
     }

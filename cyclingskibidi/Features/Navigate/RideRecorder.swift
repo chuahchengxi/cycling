@@ -136,6 +136,8 @@ final class RideRecorder {
     private(set) var warnedAlarms: Set<String> = []
     private var shownAlarms: Set<String> = []
     private var alarmClosest = Double.infinity
+    /// The pass each alarm is about (metres along the line). Once it's behind the rider the alarm re-arms for the next one.
+    private var alarmPass: [String: Double] = [:]
     /// Closures and walk stretches the current line touches (recomputed on load and reroute).
     var alarmZones: [AlarmZone] = []
     /// Bundled dismount points and busy crossings on the current line (recomputed with the zones).
@@ -201,7 +203,7 @@ final class RideRecorder {
     private static let gpsTimeout: TimeInterval = 10
     private static let goodAccuracy = 20.0
     private var lastRecorded: CLLocation?
-    private var searchIndex = 0
+    private var follower = LineFollower()
     private var offRouteStreak = 0
     /// True once the rider has snapped onto the line at least once. Until then
     /// there is no route to be "off" — so no recalculating at the start.
@@ -301,25 +303,28 @@ final class RideRecorder {
         snapped = nil
         course = 0
         distanceToManeuver = 0
-        stepIndex = 0; distanceAlong = 0; searchIndex = 0
+        stepIndex = 0; distanceAlong = 0
+        follower = LineFollower()
         offRoute = false; offRouteStreak = 0; joinedRoute = false
         advanceSteps(to: 0)
     }
 
-    private func followWalk(_ fix: CLLocationCoordinate2D) {
+    private func followWalk(_ fix: CLLocationCoordinate2D, accuracy: Double) {
         guard let leg = walkLeg else { return }
         if !arrived, Geo.distance(fix, leg.destination.cl) <= Self.arriveRadius {
             arrived = true
             announce("You've arrived at \(leg.destinationName)")
         }
-        guard polyline.count >= 2, let s = Geo.snap(fix, to: polyline, cumulative: cumulative, progress: distanceAlong) else { return }
-        if !updateProgress(s, fix: fix) {
+        guard polyline.count >= 2 else { return }
+        switch updateProgress(fix, accuracy: accuracy) {
+        case .off:
             // No joining grace: the walk starts where the rider locked up.
             offRouteStreak += 1
             if offRouteStreak >= 3, !offRoute, !arrived { offRoute = true; replanWalk(from: fix, to: leg.destination) }
-        } else {
+        case .on:
             offRouteStreak = 0
             offRoute = false
+        case .unsure: break
         }
     }
 
@@ -471,7 +476,7 @@ final class RideRecorder {
         rerouteFailure = nil; rerouteBlockedReason = nil; kitNote = nil
         noBikeAhead = nil; silencedNoBike = []; walkingThrough = nil; entranceLast = [:]; entranceAlarmed = []; noBikeLastFix = nil
         nearHazard = nil; warnedHazards.removeAll()
-        obstacleAlarm = nil; crossingAhead = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []
+        obstacleAlarm = nil; crossingAhead = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []; alarmPass = [:]
         // A ride cannot inherit the previous ride's pace or distance.
         rollingSpeed = 0; lastRecorded = nil; offRouteStreak = 0
         stage = .riding; walkLeg = nil; arrived = false; parkAnnounced = false
@@ -595,7 +600,7 @@ final class RideRecorder {
         if stage == .walking {   // walking isn't riding: no distance, max speed, moving time or track
             speed = raw
             rollingSpeed = rollingSpeed == 0 ? raw : rollingSpeed * 0.8 + raw * 0.2
-            followWalk(loc.coordinate)
+            followWalk(loc.coordinate, accuracy: loc.horizontalAccuracy)
             return
         }
         checkDark(at: Coord(loc.coordinate))
@@ -603,7 +608,7 @@ final class RideRecorder {
         if autoPaused {
             speed = 0
             lastRecorded = nil
-            follow(loc.coordinate)
+            follow(loc.coordinate, accuracy: loc.horizontalAccuracy)
             return
         }
         speed = raw
@@ -628,61 +633,41 @@ final class RideRecorder {
                                 t: now.timeIntervalSince(startedAt),
                                 speed: raw))
 
-        follow(loc.coordinate)
+        follow(loc.coordinate, accuracy: loc.horizontalAccuracy)
     }
 
     // MARK: - The navigation loop
 
-    private static let routeTolerance = 40.0
-
     /// Keep showing the raw position off route, without passing distant turns or sights.
-    private func updateProgress(_ s: Geo.Snap, fix: CLLocationCoordinate2D) -> Bool {
-        guard s.lateral <= Self.routeTolerance else {
-            snapped = fix
-            return false
-        }
-        searchIndex = s.index
+    private func updateProgress(_ fix: CLLocationCoordinate2D, accuracy: Double) -> LineFollower.Match {
+        let match = follower.match(fix, accuracy: accuracy, along: distanceAlong, line: polyline, cumulative: cumulative)
+        guard case .on(let s) = match else { snapped = fix; return match }
         distanceAlong = s.along
         snapped = s.coordinate
         course = s.course
         advanceSteps(to: s.along)
-        return true
+        return match
     }
 
-    private func follow(_ fix: CLLocationCoordinate2D) {
+    private func follow(_ fix: CLLocationCoordinate2D, accuracy: Double = 5) {
         guard polyline.count >= 2 else { return }
-
-        // Search forward from where the rider was last matched. A couple of
-        // segments of slack behind allow small reversals.
-        var snap = Geo.snap(fix, to: polyline, cumulative: cumulative,
-                            from: max(0, searchIndex - 2), window: 80, progress: distanceAlong)
-
-        // Far off the local window: the rider may have skipped ahead, doubled
-        // back, or restarted mid-route. Rescan the whole line before deciding
-        // they are lost.
-        if (snap?.lateral ?? .infinity) > Self.routeTolerance {
-            if let full = Geo.snap(fix, to: polyline, cumulative: cumulative, progress: distanceAlong),
-               full.lateral < (snap?.lateral ?? .greatestFiniteMagnitude) {
-                snap = full
-            }
-        }
+        let match = updateProgress(fix, accuracy: accuracy)
         // Tick off the next pin once ridden past (the finish always stays).
         if pinsAhead.count > 1, Geo.distance(fix, pinsAhead[0].cl) < Self.pinPassed { pinsAhead.removeFirst() }
-        guard let s = snap else { return }
-
-        let onRoute = updateProgress(s, fix: fix)
-        if onRoute { checkSights(at: s.along) }
+        if case .on(let s) = match { checkSights(at: s.along) }
         checkHazards(at: fix)
 
         // One bad fix should never trigger a reroute; a run of them should —
         // but only once the rider has actually joined the line. At the start
         // they sit a few metres off it, and that is not a wrong turn.
-        if !onRoute {
+        switch match {
+        case .unsure: break   // on another part of the line: a few more fixes decide
+        case .off:
             if joinedRoute {
                 offRouteStreak += 1
                 if offRouteStreak >= 3 && !offRoute { markOffRoute(from: fix) }
             }
-        } else {
+        case .on:
             joinedRoute = true
             offRouteStreak = 0
             if offRoute { offRoute = false }
@@ -832,20 +817,29 @@ final class RideRecorder {
     private func refreshAlarmZones() {
         alarmZones = Self.alarmZones(Closures.bundled() + Closures.marked + footpaths, polyline: polyline, cumulative: cumulative, on: Closures.now)
         lineHazards = Hazards.along(polyline, cumulative: cumulative)
+        alarmPass = [:]
     }
 
     /// Hazards, closures and walk stretches: warn once at `warnDistance`, take over once per
     /// approach inside `takeoverDistance`, nearest first, one at a time. A showing alarm follows
     /// the distance and clears itself once the rider is `awayMetres` past its closest point.
     func checkAlarms(at fix: CLLocationCoordinate2D, speed: Double) {
-        let onLine = { (h: Obstacle) -> Bool in
-            guard self.polyline.count >= 2, let s = Geo.snap(h.coordinate, to: self.polyline, cumulative: self.cumulative) else { return true }
-            return s.lateral <= Self.hazardOnLine && s.along >= self.distanceAlong - Self.awayMetres
+        /// How far to the next of these passes, along the line: straight across, the way back can be
+        /// 5 m off and still kilometres of riding away. nil when they're all behind the rider.
+        func ahead(_ key: String, _ passes: [Double], to place: CLLocationCoordinate2D) -> Double? {
+            let current = alarmPass[key]
+            guard let next = passes.first(where: { $0 >= distanceAlong - Self.awayMetres && !($0 < current ?? 0 && $0 < distanceAlong) }) else { return nil }
+            if let current, next > current + 1 { warnedAlarms.remove(key); shownAlarms.remove(key) }
+            alarmPass[key] = next
+            let straight = Geo.distance(fix, place)
+            return onRidingLine ? max(straight, next - distanceAlong) : straight
         }
-        var candidates = hazards.filter(onLine).map { h in
-            KitAlarm(key: Self.key(h), kind: .hazard(h.kind), title: h.kind.rawValue,
-                     detail: h.note.isEmpty ? "Marked on this way. Slow down." : h.note,
-                     distance: Geo.distance(fix, h.coordinate), coordinate: Coord(h.coordinate))
+        var candidates = hazards.compactMap { h -> KitAlarm? in
+            let passes = Hazards.merged(Geo.passes(h.coordinate, of: polyline, cumulative: cumulative, lateral: Self.hazardOnLine)).map(\.along)
+            guard let d = polyline.count < 2 ? Geo.distance(fix, h.coordinate) : ahead(Self.key(h), passes, to: h.coordinate) else { return nil }
+            return KitAlarm(key: Self.key(h), kind: .hazard(h.kind), title: h.kind.rawValue,
+                            detail: h.note.isEmpty ? "Marked on this way. Slow down." : h.note,
+                            distance: d, coordinate: Coord(h.coordinate))
         }
         for z in alarmZones {
             let edge = z.circles.map { (c: $0, d: max(0, Geo.distance(fix, $0.coord.cl) - $0.radiusMeters)) }.min { $0.d < $1.d }!
@@ -854,12 +848,14 @@ final class RideRecorder {
                                        detail: z.walk ? "No cycling on this stretch." : (z.note.isEmpty ? "Closed ahead." : z.note),
                                        distance: edge.d, coordinate: edge.c.coord, radius: edge.c.radiusMeters))
         }
-        for x in lineHazards where x.along >= distanceAlong - Self.awayMetres && x.along - distanceAlong <= Self.alarmRearm * 2 {
+        var seen: Set<String> = []
+        for x in lineHazards where x.along >= distanceAlong - Self.awayMetres && seen.insert(x.hazard.key).inserted {
+            guard let d = ahead(x.hazard.key, lineHazards.filter { $0.hazard.key == x.hazard.key }.map(\.along), to: x.at.cl) else { continue }
             // Stairs take over like a dismount; ramps, lifts and zones only warn, like a crossing.
             let dismount = x.hazard.mustWalk
             candidates.append(KitAlarm(key: x.hazard.key, kind: dismount ? .dismount : .crossing, title: x.hazard.title,
                                        detail: x.hazard.rideDetail,
-                                       distance: Geo.distance(fix, x.at.cl), coordinate: x.at, radius: dismount ? Self.dismountRadius : 0))
+                                       distance: d, coordinate: x.at, radius: dismount ? Self.dismountRadius : 0))
         }
         for c in candidates where c.distance > Self.alarmRearm { warnedAlarms.remove(c.key); shownAlarms.remove(c.key) }
         // Measured along the line, so the way back past a crossing doesn't count as near it. Off the line there's nothing to measure.
@@ -1225,6 +1221,35 @@ final class RideRecorder {
         r.checkAlarms(at: south(-700 + 40 + 90), speed: 5)
         assert(r.alarm?.kind == .walk && r.alarm?.buttons.primary == "I'll walk my bike", "a walk stretch takes over")
         r.dismissAlarm()
+
+        // Out 1 km and back on one path: a dismount point and a marked pothole alarm once on each pass,
+        // whether the turn is far away or so near that the rider never gets `alarmRearm` metres from them.
+        for spot in [300.0, 900] {
+            r.reset()
+            r.polyline = [south(0), south(1000), south(0)]; r.cumulative = Geo.cumulative(r.polyline)
+            let post = Hazard(kind: .dismount, name: "Toy Bridge", coord: Coord(south(spot)), roads: [])
+            r.lineHazards = Hazards.along(r.polyline, cumulative: r.cumulative, in: [post])
+            let mark = Obstacle(kind: .pothole, at: south(spot - 40))
+            r.hazards = [mark]
+            assert(r.lineHazards.map { $0.along.rounded() } == [spot, 2000 - spot])
+            var shown: [String] = [], last: String?
+            warned = []
+            for m in stride(from: 0.0, through: 2000, by: 5) {
+                r.follow(south(m <= 1000 ? m : 2000 - m))
+                if let a = r.alarm, a.key != last { shown.append(a.kind == .dismount ? "walk" : "pothole"); r.dismissAlarm() }
+                last = r.alarm?.key
+            }
+            assert(shown == ["pothole", "walk", "walk", "pothole"], "\(Int(1000 - spot)) m before the turn: \(shown)")
+            assert(warned.count == 4, "one warning per pass: \(warned)")
+            // "It's not there" covers the way back too.
+            r.resetProgress(); r.shownAlarms = []; r.warnedAlarms = []; r.alarmPass = [:]; r.hazards = []
+            for m in stride(from: 0.0, through: 2000, by: 5) {
+                r.follow(south(m <= 1000 ? m : 2000 - m))
+                assert(m < 1000 || r.alarm == nil, "silenced on the way out, still alarmed on the way back")
+                r.silenceAlarm()
+            }
+        }
+        r.reset()
 
         // Nearest water: the closest of that kind, never one past the radius.
         func place(_ category: String, north m: Double) -> Sight { Sight(name: "\(category) \(Int(m))", category: category, lat: 1.3 + m * metre, lon: 103.8) }

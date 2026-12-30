@@ -113,9 +113,10 @@ struct SheetView: View {
             let circles = walk.flatMap(\.noGoCircles), names = walk.flatMap { c in c.noGoCircles.map { _ in c.name } }
             (noBike, hazards) = await Task.detached {
                 let line = polyline.map(\.cl), cum = Geo.cumulative(line)
+                var seen: Set<String> = []   // an out-and-back meets each one twice; the brief lists the place once
                 return ((found.map { NoBike.describe($0, on: line, cumulative: cum) },
                          NoBike.walkStretches(on: polyline, walk: circles, names: names)),
-                        Hazards.along(line, cumulative: cum))
+                        Hazards.along(line, cumulative: cum).filter { seen.insert($0.hazard.key).inserted })
             }.value
         }
     }
