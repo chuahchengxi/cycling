@@ -209,7 +209,8 @@ final class Route {
     /// before it and pauses the moving time on it, as for a bundled no-cycling zone.
     var walkClosures: [Closure] { Self.walkClosures(walkSegments) }
     nonisolated static func walkClosures(_ segments: [[Coord]]) -> [Closure] {
-        segments.enumerated().map { i, seg in
+        segments.compactMap { seg in
+            guard let start = seg.first else { return nil }
             // ponytail: 15 m circles every 20 m along the stretch; fine for alarms, rough at its ends.
             let line = seg.map(\.cl), cum = Geo.cumulative(line), total = cum.last ?? 0
             let circles = stride(from: 0, through: total, by: 20).compactMap { d -> Closure.Circle? in
@@ -218,7 +219,8 @@ final class Route {
                 return Closure.Circle(lat: seg[k].lat + (seg[n].lat - seg[k].lat) * t, lon: seg[k].lon + (seg[n].lon - seg[k].lon) * t,
                                       radiusM: 15, coordSource: "route")
             }
-            return Closure(id: "footpath-\(i)", name: "Footpath", circles: circles, starts: nil, validUntil: nil,
+            let id = String(format: "footpath-%.5f,%.5f", start.lat, start.lon)
+            return Closure(id: id, name: "Footpath", circles: circles, starts: nil, validUntil: nil,
                            note: "Power-assisted bikes can't ride on footpaths. Push it here.", sourceUrl: "", kind: .noCycling)
         }
     }
@@ -304,6 +306,16 @@ final class Obstacle {
 }
 
 #if DEBUG
+extension Route {
+    static func selfCheckWalkClosures() {
+        let a = [Coord(lat: 1.353268, lon: 103.945287), Coord(lat: 1.3534, lon: 103.9453)]
+        let b = [Coord(lat: 1.348207, lon: 103.949350), Coord(lat: 1.3483, lon: 103.9494)]
+        let before = walkClosures([a, b]), after = walkClosures([b])
+        assert(before[0].id != after[0].id, "a different footpath at the same index needs its own alarm")
+        assert(before[1].id == after[0].id, "the same footpath keeps its alarm after a reroute")
+    }
+}
+
 extension Obstacle {
     static func selfCheck() {
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
