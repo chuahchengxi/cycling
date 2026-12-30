@@ -102,7 +102,8 @@ struct RouteListView: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(.vertical, 16)
+            .scenePadding(.horizontal)   // in line with the large title on every iPhone
         }
         .kitScreen()
         .navigationTitle("Routes")

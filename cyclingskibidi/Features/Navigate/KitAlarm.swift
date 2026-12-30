@@ -63,6 +63,7 @@ struct KitAlarmView: View {
     @AppStorage(AlertScheme.storageKey) private var scheme: AlertScheme = .kit
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ScaledMetric(relativeTo: .caption) private var labelIcon: CGFloat = 16
     private var light: Bool { colorScheme == .light }
     private var fill: UInt32 { alarm.tone == .obstacle ? scheme.fills.obstacle : scheme.fills.noAccess }
@@ -90,35 +91,36 @@ struct KitAlarmView: View {
         VStack(spacing: 0) {
             KitHazardTape()
             GeometryReader { geo in
-                let usual = VStack(spacing: 0) {
-                    message
-                    Spacer(minLength: 16)
-                    KitAlarmedFigure(ring: light ? KitColor.ink : KitColor.paper)
-                    Spacer(minLength: 16)
-                    actions.padding(.horizontal, 24)
-                }
-                .padding(.top, 14)
-                .padding(.bottom, 80)   // the third button must scroll clear of the bottom tape
-                .frame(minHeight: geo.size.height)
-                PinnedWhenLarge(usual: usual) {
-                    VStack(spacing: 12) {
-                        ScrollView {
-                            message.padding(.vertical, 14)
+                if verticalSizeClass == .compact {
+                    HStack(spacing: 0) {
+                        ScrollView { message.padding(.vertical, 14) }
+                        ScrollView { actions.padding(.vertical, 14).padding(.trailing, 16) }.frame(width: 320)
+                    }
+                } else {
+                    // Kit shrinks, then goes, so all three buttons stay on screen.
+                    ViewThatFits(in: .vertical) {
+                        usual(kit: 1, height: geo.size.height)
+                        usual(kit: 0.75, height: geo.size.height)
+                        usual(kit: 0.5, height: geo.size.height)
+                        usual(kit: nil, height: geo.size.height)
+                        VStack(spacing: 12) {
+                            ScrollView {
+                                message.padding(.vertical, 14)
+                            }
+                            // Leave room for the warning even when the buttons alone need to scroll.
+                            ViewThatFits(in: .vertical) {
+                                actions
+                                ScrollView { actions.padding(.bottom, 4) }
+                            }
+                            .frame(maxHeight: geo.size.height * 0.65)
+                            .layoutPriority(1)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 12)
                         }
-                        // Leave room for the warning even when the buttons alone need to scroll.
-                        ViewThatFits(in: .vertical) {
-                            actions
-                            ScrollView { actions.padding(.bottom, 4) }
-                        }
-                        .frame(maxHeight: geo.size.height * 0.65)
-                        .layoutPriority(1)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 12)
                     }
                 }
-                .frame(maxHeight: .infinity)
-                .scrollBounceBehavior(.basedOnSize)
             }
+            .scrollBounceBehavior(.basedOnSize)
             KitHazardTape()
         }
         // Kit's ink, paper and sage are the same in both themes here; `light` only picks the layout.
@@ -130,6 +132,20 @@ struct KitAlarmView: View {
             UIAccessibility.post(notification: .screenChanged, argument: nil)
             UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
+    }
+
+    private func usual(kit: CGFloat?, height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            message
+            Spacer(minLength: 16)
+            if let kit {
+                KitAlarmedFigure(ring: light ? KitColor.ink : KitColor.paper, scale: kit)
+                Spacer(minLength: 16)
+            }
+            actions.padding(.horizontal, 24)
+        }
+        .padding(.vertical, 14)
+        .frame(minHeight: height)
     }
 
     /// Label chip, distance, what it is, Kit's line (v3 · 07 "Message").

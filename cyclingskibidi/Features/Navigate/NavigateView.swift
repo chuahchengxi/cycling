@@ -18,6 +18,8 @@ struct NavigateView: View {
     @Environment(Trip.self) private var trip
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var sideways: Bool { verticalSizeClass == .compact }
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
@@ -69,18 +71,20 @@ struct NavigateView: View {
     /// Collapsed nav-sheet detent. The side buttons clear this plus the home-
     /// indicator inset the sheet sits on, so the bottom one isn't tucked under it.
     private static let collapsedSheet: CGFloat = 190
+    /// What the sheet covers at the bottom: nothing on its side, where it's a panel on the left.
+    private var sheetHeight: CGFloat { sideways ? 0 : Self.collapsedSheet }
 
     private var navigating: some View {
         GeometryReader { geo in
-            let clearance = geo.safeAreaInsets.bottom + Self.collapsedSheet + 12
+            let clearance = geo.safeAreaInsets.bottom + sheetHeight + 12
             ZStack(alignment: .top) {
-                map
+                map.ignoresSafeArea(edges: .trailing)
                 if dynamicTypeSize.isAccessibilitySize {
                     // Leave room below the scrollable guidance for the map and its buttons.
                     VStack(alignment: .trailing, spacing: 10) {
                         ScrollView { guidance }
                             .scrollBounceBehavior(.basedOnSize)
-                            .frame(maxHeight: max(0, geo.size.height - Self.collapsedSheet) / 2)
+                            .frame(maxHeight: max(0, geo.size.height - sheetHeight) / 2)
                         if bannerMessage?.kind == .passing {
                             HStack(spacing: 8) {
                                 KitButton(title: "Stop here", style: .primary, action: stopHere)
@@ -150,10 +154,10 @@ struct NavigateView: View {
         }
         // Every marked hazard warns on approach, whatever route is being ridden.
         .onChange(of: obstacles, initial: true) { recorder.hazards = obstacles.filter(\.isActive) }
-        .sheet(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
+        .mapPanel(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
             get: { showSheet && !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none },
             set: { if !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } })) {
-            navSheet
+            Group { if sideways { ScrollView { navSheet } } else { navSheet } }
                 // The 190 pt detent can't grow, so its numbers stop at AX1 and shrink rather than truncate.
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .minimumScaleFactor(0.6)
@@ -207,6 +211,7 @@ struct NavigateView: View {
             }
         }
         .padding(.horizontal, 12)
+        .padding(.top, sideways ? 12 : 0)   // no status bar to sit under
     }
 
     private func stopHere() {
@@ -420,12 +425,12 @@ struct NavigateView: View {
                 .layoutPriority(detent == .large ? 0 : -1)
             }
 
-            if detent != .height(190) {
+            if sideways || detent != .height(190) {
                 controls.padding(.top, 18)
             }
-            if detent == .large {
+            if sideways || detent == .large {
                 Divider().padding(.top, 12)
-                turnList
+                if sideways { turns } else { ScrollView { turns } }
             }
             Spacer(minLength: 0).layoutPriority(-2)
         }
@@ -479,16 +484,14 @@ struct NavigateView: View {
         .padding(.bottom, 12)
     }
 
-    private var turnList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                ForEach(recorder.upcomingSteps) { step in
-                    StepRow(step: step,
-                            distanceLabel: Fmt.km(max(0, step.maneuverOffset - recorder.distanceAlong)))
-                }
+    private var turns: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(recorder.upcomingSteps) { step in
+                StepRow(step: step,
+                        distanceLabel: Fmt.km(max(0, step.maneuverOffset - recorder.distanceAlong)))
             }
-            .padding(20)
         }
+        .padding(20)
     }
 
     // MARK: Actions

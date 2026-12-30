@@ -17,6 +17,7 @@ struct QuickRideView: View {
     @Environment(Trip.self) private var trip
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var recent: [Route]
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var day = Closures.sg.startOfDay(for: Closures.now)
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     private var bike: BikeType { RiderProfile.decode(profileRaw)?.bike ?? .regular }
@@ -57,7 +58,9 @@ struct QuickRideView: View {
                     .contentTransition(.opacity)
 
                 KitHeader("How fast?")
-                HStack(spacing: 10) { ForEach(RideMode.allCases) { modeTile($0) } }
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
+                    ForEach(RideMode.allCases) { modeTile($0) }
+                }
                 Text(mode.subtitle(for: bike, level: level)).font(.footnote).foregroundStyle(KitColor.muted)
                     .contentTransition(.opacity)
 

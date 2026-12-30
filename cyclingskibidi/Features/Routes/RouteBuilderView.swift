@@ -14,6 +14,7 @@ import MapKit
 struct RouteBuilderView: View {
     @Environment(\.riderLevel) private var level
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
 
@@ -72,6 +73,7 @@ struct RouteBuilderView: View {
 
     /// Search the bundled places, so a route can start from a name instead of a lucky tap.
     @State private var query = ""
+    @State private var searching = false
     @State private var results: [Sight] = []
     @State private var searchTask: Task<Void, Never>?
 
@@ -112,12 +114,12 @@ struct RouteBuilderView: View {
                     }
                 }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
+            .searchable(text: $query, isPresented: $searching, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
             .onChange(of: query) { runSearch() }
             .onDisappear { searchTask?.cancel() }
             .overlay(alignment: .top) { searchResults }
             // The panel is a native sheet: summary on top, drag up for Kit's places.
-            .sheet(isPresented: .constant(true)) { panelSheet }
+            .mapPanel(isPresented: .constant(true)) { panelSheet }
             .onChange(of: mode) { _, _ in replan() }
             #if DEBUG
             .task { if Demo.screen == "builder-route", waypoints.isEmpty, let loop = PresetLoops.all.dropFirst().first { use(loop) } }
@@ -135,7 +137,8 @@ struct RouteBuilderView: View {
         OfflineMap(lines: mapLines, pins: mapPins, focus: focus, showsUser: true, showsUserButton: true,
                    onTap: { coord in waypoints.append(Coord(coord)); replan() },
                    onRegionChange: { mapRegion = $0 },
-                   onUserMove: { movedMap = true; framingLoop = false })
+                   onUserMove: { movedMap = true; framingLoop = false },
+                   covered: UIEdgeInsets(top: 0, left: 0, bottom: verticalSizeClass == .compact ? 0 : collapsedHeight + 14, right: 0))
             .task {
                 guard focus == nil, !movedMap, waypoints.isEmpty,
                       let here = await Here.coordinate(), !Task.isCancelled,
@@ -145,7 +148,7 @@ struct RouteBuilderView: View {
                       abs(here.longitude - TilePack.coverage.center.longitude) <= TilePack.coverage.span.longitudeDelta / 2 else { return }
                 focus = .region(MapFocus.nearby(here))
             }
-            .ignoresSafeArea()
+            .ignoresSafeArea(edges: verticalSizeClass == .compact ? [.vertical, .trailing] : .all)   // sideways it starts beside the panel
     }
 
     private var mapLines: [MapLine] {
@@ -175,7 +178,14 @@ struct RouteBuilderView: View {
         return runs
     }
 
+    /// What a pin is called, in the list and on the map: by the number drawn on it.
+    nonisolated static func stopName(_ index: Int, of count: Int) -> String {
+        index == 0 ? "Start" : index == count - 1 ? "Finish" : "Stop \(index + 1)"
+    }
+
     static func selfCheck() {
+        assert((0..<4).map { stopName($0, of: 4) } == ["Start", "Stop 2", "Stop 3", "Finish"], "names match the numbers on the pins")
+        assert(stopName(0, of: 1) == "Start", "a lone pin is the start")
         let p = (0..<5).map { Coord(lat: Double($0), lon: 0, alt: 0) }
         assert(connectorRuns(p, off: []) == [p], "no off stretch: one run")
         assert(connectorRuns(p, off: [[p[1], p[2], p[3]]]) == [[p[0], p[1]], [p[3], p[4]]], "gap where it's off")
@@ -207,7 +217,7 @@ struct RouteBuilderView: View {
     }
 
     private func stopCallout(_ index: Int, place: String?) -> MapPin {
-        let title = index == 0 ? "Start" : index == waypoints.count - 1 ? "Finish" : "Stop \(index + 1)"
+        let title = Self.stopName(index, of: waypoints.count)
         return MapPin(id: "callout-stop\(index)", coordinate: waypoints[index].cl, title: title,
                       look: .view(AnyView(VStack(spacing: -2) {
                           VStack(alignment: .leading, spacing: 12) {
@@ -230,7 +240,19 @@ struct RouteBuilderView: View {
     private var searchResults: some View {
         Group {
             if !results.isEmpty {
-                List(results) { item in
+                ViewThatFits(in: .vertical) {
+                    resultRows
+                    ScrollView { resultRows }
+                }
+                .background(.regularMaterial)
+                .frame(maxHeight: 300, alignment: .top)
+            }
+        }
+    }
+
+    private var resultRows: some View {
+        VStack(spacing: 0) {
+                ForEach(results) { item in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(item.name).font(.body)
                         Text([Discovery.icon(for: item.category).label, item.address].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -245,12 +267,10 @@ struct RouteBuilderView: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    if item.id != results.last?.id { Divider().padding(.leading, 16) }
                 }
-                .listStyle(.plain)
-                .frame(maxHeight: 300)
-                .background(.regularMaterial)
-            }
         }
     }
 
@@ -316,9 +336,9 @@ struct RouteBuilderView: View {
                 scenerySlider
             } else {
                 Text(waypoints.isEmpty ? "Tap the map where you'll start, or search for a place." : "Now tap where you'll finish.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
                     .multilineTextAlignment(.center)
+                    .padding(.bottom, waypoints.isEmpty ? 14 : 0)   // nothing under it yet: keep it off the sheet's edge
             }
             if !waypoints.isEmpty { undoClear }
         }
@@ -341,7 +361,7 @@ struct RouteBuilderView: View {
             RentalTimeNote(bike: plan.bike)
             if plan.offConnectorMeters > 0 {
                 Label("\(Fmt.km(plan.offConnectorMeters)) is off the park connectors", systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote).foregroundStyle(.orange)
+                    .font(.footnote).foregroundStyle(KitColor.warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -406,7 +426,7 @@ struct RouteBuilderView: View {
             ForEach(waypoints.indices, id: \.self) { i in
                 HStack(spacing: 12) {
                     WaypointPin(index: i, last: i == waypoints.count - 1)
-                    Text(i == 0 ? "Start" : i == waypoints.count - 1 ? "Finish" : "Stop \(i)")
+                    Text(Self.stopName(i, of: waypoints.count))
                     Spacer()
                     Button(role: .destructive) {
                         waypoints.remove(at: i)
@@ -562,11 +582,12 @@ struct RouteBuilderView: View {
         replan()
         results = []
         query = ""
+        searching = false   // the keyboard would cover the route's panel
     }
 
     private func frameLoop() {
         let points = plan.polyline.isEmpty ? waypoints : plan.polyline
-        focus = .fit(points.coordinates, sheetHeight: max(240, collapsedHeight))
+        focus = .fit(points.coordinates, sheetHeight: verticalSizeClass == .compact ? 0 : max(240, collapsedHeight))
     }
 
     private func use(_ loop: PresetLoop) {
@@ -696,8 +717,9 @@ private struct WaypointPin: View {
     var body: some View {
         // Round with a white ring, as Maps draws its own markers: start green, end red.
         Text("\(index + 1)").font(.caption2.bold()).foregroundStyle(.white)
+            .lineLimit(1).minimumScaleFactor(0.6).dynamicTypeSize(...DynamicTypeSize.xxLarge)   // the circle doesn't grow
             .frame(width: 26, height: 26)
-            .background(last ? KitColor.terracotta : index == 0 ? KitColor.accentStrong : KitColor.shadow, in: .circle)
+            .background(index == 0 ? KitColor.accentStrong : last ? KitColor.terracotta : KitColor.shadow, in: .circle)
             .overlay(Circle().strokeBorder(.white, lineWidth: 2))
             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
     }

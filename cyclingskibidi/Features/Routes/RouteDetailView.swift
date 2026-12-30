@@ -19,6 +19,8 @@ struct RouteDetailView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var sideways: Bool { verticalSizeClass == .compact }
     @Query private var obstacles: [Obstacle]
     @Environment(\.riderLevel) private var level
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
@@ -38,7 +40,9 @@ struct RouteDetailView: View {
         #endif
         return SheetView.collapsedDetent
     }()
+    @State private var briefHeight = SheetView.collapsedHeight
     @State private var focus: MapFocus?
+    @State private var movedMap = false
     /// Bundled closures and the rider's own closed marks this route rides — checked when opened.
     @State private var closureHits: (active: [Closure], expired: [Closure]) = ([], [])
     @State private var replanning = false
@@ -80,10 +84,11 @@ struct RouteDetailView: View {
     private var night: String? {
         route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds(for: profile.bike, level: level), at: $0) }
     }
-    private var lowDetent: PresentationDetent {
+    private var lowHeight: CGFloat {
         let kidsFast = RoutePathKind.kidsWarning(bike: profile.bike, mode: route.mode) != nil
-        return dynamicTypeSize.isAccessibilitySize || night != nil || kidsFast || startStatus.warning != nil ? SheetView.nightDetent : SheetView.collapsedDetent
+        return dynamicTypeSize.isAccessibilitySize || kidsFast ? SheetView.tallHeight : briefHeight
     }
+    private var lowDetent: PresentationDetent { .height(lowHeight) }
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
 
@@ -105,8 +110,15 @@ struct RouteDetailView: View {
                        c.circles.map { MapDisc(center: .init(latitude: $0.lat, longitude: $0.lon), radius: $0.radiusM,
                                                color: .systemRed.withAlphaComponent(c.kind == .closure ? 0.3 : 0.15)) }
                    },
-                   pins: mapPins, focus: focus, showsUser: true)
-        .ignoresSafeArea()
+                   pins: mapPins, focus: focus, showsUser: true, onUserMove: { movedMap = true },
+                   covered: UIEdgeInsets(top: 56, left: 0, bottom: sideways ? 0 : lowHeight + 14, right: 0))
+        .ignoresSafeArea(edges: sideways ? [.vertical, .trailing] : .all)   // sideways it starts beside the panel
+        // The brief was measured, or the phone turned: frame again, unless the rider has moved the map.
+        // Once a turn of the phone has settled, so it fits the map's new shape.
+        .task(id: [lowHeight, sideways ? 1 : 0]) {
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled, !movedMap { frameRoute() }
+        }
         // The map fills the screen; Back and the title float on their own glass (no bar blur).
         .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
         .navigationBarBackButtonHidden(true)
@@ -164,7 +176,7 @@ struct RouteDetailView: View {
             guard route.mode != .fast, route.polyline.count > 1 else { return }
             await pick()
         }
-        .sheet(isPresented: $sheetShown, onDismiss: {
+        .mapPanel(isPresented: $sheetShown, onDismiss: {
             // Begin navigation only once the brief sheet is fully dismissed.
             // Presenting the navigate cover while this sheet is still up is the
             // "the current sheet is blocking the next one" failure.
@@ -179,7 +191,8 @@ struct RouteDetailView: View {
                       startStatus: startStatus, bike: profile.bike, restLevel: level,
                       night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
                       onRideToDoor: route.walkLeg == nil ? nil : { rideToDoor() },
-                      currentDetent: $detent, onStart: {
+                      currentDetent: sideways ? .constant(.large) : $detent,
+                      onBriefHeight: { briefHeight = $0 }, onStart: {
                 // Saved routes are rechecked at ride start too: a closure may have begun since opening.
                 checkClosures()
                 replanFailed = false
@@ -498,7 +511,7 @@ struct RouteDetailView: View {
 
     /// Fit the whole route on screen with a little air around it.
     private func frameRoute() {
-        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: lowDetent == SheetView.collapsedDetent ? 160 : 320)
+        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: sideways ? 0 : lowHeight)
     }
 }
 

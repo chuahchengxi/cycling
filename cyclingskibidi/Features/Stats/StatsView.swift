@@ -56,7 +56,8 @@ struct StatsView: View {
                     quickSection
                     ridesSection
                 }
-                .padding(16)
+                .padding(.vertical, 16)
+                .scenePadding(.horizontal)   // in line with the large title on every iPhone
             }
             .kitScreen()
             .navigationDestination(for: Ride.self) { RideDetailView(ride: $0) }
@@ -81,6 +82,7 @@ struct StatsView: View {
                     Text(option.rawValue)
                         .font(.footnote.weight(.semibold))
                         .lineLimit(1).minimumScaleFactor(0.6)
+                        .padding(.horizontal, 4)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(window == option ? KitColor.paper : KitColor.ink)
                         .background(window == option ? KitColor.ink : KitColor.paper)
@@ -95,6 +97,7 @@ struct StatsView: View {
         }
         .background(KitColor.paper)
         .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)   // four labels share one row
     }
 
     private var totalsGrid: some View {

@@ -48,7 +48,8 @@ extension View {
     func kitCard(_ fill: Color = KitColor.paper, shadow: Bool = false, padding: CGFloat = 14) -> some View {
         self.padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(fill)
+            // As a view: `.background(fill)` would run on under the home indicator and round itself inside a rounded card.
+            .background { fill }
             .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
             .background(alignment: .topLeading) { if shadow { KitColor.shadow.offset(x: 3, y: 3) } }
     }
@@ -110,6 +111,9 @@ struct MapTopBar<Trailing: View>: View {
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 16)
+        // Like the system's bars: capped, with a long press showing it large.
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .accessibilityShowsLargeContentViewer()
     }
 }
 
@@ -124,6 +128,38 @@ extension View {
     @ViewBuilder func mapGlass<S: Shape>(_ shape: S) -> some View {
         if #available(iOS 26, *) { glassEffect(.regular.interactive(), in: shape) }
         else { background(.thinMaterial, in: shape) }
+    }
+}
+
+extension View {
+    /// The sheet over a full-screen map. An iPhone on its side has no height for one (iOS would cover
+    /// the whole map with it), so there it's a panel on the left and the map keeps the rest.
+    func mapPanel<Panel: View>(isPresented: Binding<Bool>, onDismiss: @escaping () -> Void = {},
+                               @ViewBuilder panel: @escaping () -> Panel) -> some View {
+        modifier(MapPanel(isPresented: isPresented, onDismiss: onDismiss, panel: panel))
+    }
+}
+
+/// For sheets the rider can't swipe away: `isPresented` is read, never written.
+private struct MapPanel<Panel: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let onDismiss: () -> Void
+    @ViewBuilder let panel: () -> Panel
+    @Environment(\.verticalSizeClass) private var height
+    private var sideways: Bool { height == .compact }
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .leading, spacing: 0) {
+                if sideways && isPresented {
+                    panel().frame(width: 340).frame(maxHeight: .infinity)
+                        .background(KitColor.paper, ignoresSafeAreaEdges: .all)
+                }
+            }
+            // Only code closes these sheets (no swipe), so iOS's own "closed" on a turn of the phone isn't written back.
+            .sheet(isPresented: Binding(get: { isPresented && !sideways }, set: { _ in }),
+                   onDismiss: onDismiss, content: panel)
+            .onChange(of: isPresented) { if sideways && !isPresented { onDismiss() } }
     }
 }
 

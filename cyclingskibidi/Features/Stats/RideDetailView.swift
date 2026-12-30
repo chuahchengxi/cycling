@@ -19,7 +19,11 @@ struct RideDetailView: View {
         List {
             if coords.count > 1 {
                 Section {
-                    map.frame(height: 220).listRowInsets(.init())
+                    map.frame(height: 220)
+                        .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2).allowsHitTesting(false))
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                 }
             }
 
@@ -52,7 +56,7 @@ struct RideDetailView: View {
                 .listRowBackground(Color.clear)
             }
 
-            if elevation.count > 1 {
+            if elevation.count > 1, elevation.contains(where: { $0.alt != 0 }) {   // all zeros: the ride came without altitude
                 Section("Elevation") {
                     elevationChart
                         .frame(height: 170)

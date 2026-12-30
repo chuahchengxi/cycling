@@ -105,7 +105,7 @@ struct cyclingskibidiApp: App {
         let checks: [Task<Void, Never>] = [
             Task { await Discovery.selfCheck() },
             Task { await Addresses.selfCheck() },
-            Task { MapPin.selfCheckTaps() },
+            Task { MapPin.selfCheckTaps(); OfflineMap.selfCheckPan() },
             Task { await PCNDataset.selfCheck() },
             Task { await PCNRouting.selfCheck() },
             Task { await RoadNetwork.selfCheck() },
