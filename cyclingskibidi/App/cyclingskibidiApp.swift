@@ -76,7 +76,6 @@ struct cyclingskibidiApp: App {
         Routing.selfCheck()
         RideRecorder.speechOff = true
         RideRecorder.selfCheckState()
-        RideRecorder.selfCheckDeparture()
         RideRecorder.selfCheckNoBike()
         RideRecorder.selfCheckAlarms()
         RideRecorder.selfCheckSunset()
@@ -112,6 +111,7 @@ struct cyclingskibidiApp: App {
             Task { await RoadNetwork.selfCheckLTAPaths() },
             Task { await ParkAndWalk.selfCheck() },
             Task { await RideRecorder.selfCheckWalk() },
+            Task { await RideRecorder.selfCheckDeparture() },
             Task { await RideRecorder.selfCheckRecovery() },
             Task { await RideRecorder.selfCheckLateReroutes() },
             Task { await KitModel.selfCheck() },

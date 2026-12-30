@@ -198,7 +198,8 @@ struct NavigateView: View {
                                if message?.kind == .failure { recorder.dismissRerouteFailure() }
                                else { recorder.dismissKitNote() }
                            },
-                           onTimeout: { if !Task.isCancelled { recorder.passingSight = nil } })
+                           onTimeout: { if !Task.isCancelled { recorder.passingSight = nil } },
+                           onReroute: recorder.canReroute ? { recorder.rerouteNow() } : nil)
             RideStatusView(recorder: recorder, batterySaver: batterySaver)
             if message == nil && !placing && !recorder.autoPaused && !recorder.approachingRoute {
                 UpcomingClimbView(recorder: recorder)
@@ -713,6 +714,8 @@ struct GuidanceBanner: View {
     var onSkip: () -> Void = {}
     var onDismiss: () -> Void = {}
     var onTimeout: () -> Void = {}
+    /// Shown as "Reroute from here"; nil hides it.
+    var onReroute: (() -> Void)? = nil
 
     private var headline: String {
         if let h = message?.headline { return h }
@@ -755,6 +758,7 @@ struct GuidanceBanner: View {
                     PassByCountdown(onTimeout: onTimeout).id(message.text)   // a new place restarts the clock
                 }
             }
+            if let onReroute { KitButton(title: "Reroute from here", icon: "kit-icon-locate", style: .primary, action: onReroute) }
         }
         .accessibilityElement(children: .contain)
         .padding(.horizontal, 18).padding(.vertical, 14)

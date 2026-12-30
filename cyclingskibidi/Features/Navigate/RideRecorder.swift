@@ -1106,12 +1106,15 @@ final class RideRecorder {
         if let a = noBikeAhead { silencedNoBike.insert(a.entrance.key) }
         noBikeAhead = nil
     }
-    /// "Take the way round": reroute from here now (a new no-bike crossing is refused).
+    /// Off route with no new route on its way: offer "Reroute from here" instead of waiting for the next 100 m.
+    var canReroute: Bool { offRoute && !rerouting && stage == .riding && phase == .running && !arrived }
+    /// "Take the way round" and "Reroute from here": reroute from here now (a new no-bike crossing is refused).
     func rerouteNow() {
         guard stage == .riding else { return }
         noBikeAhead = nil
         guard let fix = location else { rerouteFailure = "No GPS fix yet, so I can't find a way round."; return }
         guard !rerouting else { return }   // one is already on its way; the banner says "Recalculating"
+        rerouteFailure = nil; rerouteBlockedReason = nil   // an old refusal would hide that
         offRoute = false
         markOffRoute(from: fix, manual: true)
     }
@@ -1434,7 +1437,7 @@ final class RideRecorder {
     #if DEBUG
 
     /// Expressway alarm and walk-your-bike mode (plan 2b Task 4).
-    static func selfCheckDeparture() {
+    static func selfCheckDeparture() async {
         let r = RideRecorder()
         let a = Coord(lat: 1.30, lon: 103.8), b = Coord(lat: 1.31, lon: 103.8)
         let away = Coord(lat: 1.30, lon: 103.802).cl
@@ -1449,6 +1452,19 @@ final class RideRecorder {
         leave()
         r.markOffRoute(from: b.cl)
         assert(r.offRoute && count == 1)
+        // "Reroute from here": only while there's something to retry, and it plans from where the rider is.
+        r.dropPendingPlans(); r.phase = .running; r.location = away; r.pinsAhead = [b]
+        r.rerouteBlockedReason = "No"
+        var from: Coord?
+        r.bikeReplan = { pins, _, _ in from = pins.first; return nil }
+        assert(r.canReroute)
+        r.rerouteNow()
+        assert(r.rerouting && !r.canReroute && r.rerouteBlockedReason == nil && count == 1, "says it's recalculating, without a second sound")
+        while r.rerouting { await Task.yield() }
+        assert(from == Coord(away) && r.canReroute && r.rerouteFailure != nil, "a failed try says so and can be tried again")
+        r.phase = .paused
+        assert(!r.canReroute, "no rerouting while paused")
+        r.phase = .running; r.rerouteFailure = nil; r.pinsAhead = []
         r.follow(a.cl)
         leave()
         assert(count == 2)
