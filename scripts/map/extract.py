@@ -74,7 +74,7 @@ class H(osmium.SimpleHandler):
         if len(pts) < 2: return
         hw = t.get("highway")
         if hw in ROADS:
-            keep = {k: t[k] for k in ("highway", "oneway", "oneway:bicycle", "bicycle", "access", "name", "area", "bridge", "tunnel", "footway", "cycleway", "crossing", "crossing:signals", "width", "lit") if k in t}
+            keep = {k: t[k] for k in ("highway", "oneway", "oneway:bicycle", "bicycle", "access", "name", "area", "bridge", "tunnel", "footway", "cycleway", "crossing", "crossing:signals", "width", "lit", "foot") if k in t}
             self.roads.append((keep, pts, [n.ref for n in w.nodes]))
         if w.id in BORDER_WAYS:
             self.border[w.id] = pts

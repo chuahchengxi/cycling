@@ -60,9 +60,6 @@ struct RouteListView: View {
     @State private var difficulty: DifficultyFilter = .any
 
     @State private var creating = false
-    @State private var showingMarks = false
-    @State private var showingInterests = false
-    @State private var showingSettings = false
 
     private var filtered: [Route] {
         routes.filter { r in
@@ -104,9 +101,6 @@ struct RouteListView: View {
         #if DEBUG
         .onAppear { if Demo.screen == "build" { creating = true } }
         #endif
-        .sheet(isPresented: $showingMarks) { MarksView() }
-        .sheet(isPresented: $showingInterests) { InterestsSheet() }
-        .sheet(isPresented: $showingSettings) { SettingsView() }
     }
 
     // MARK: Pieces
@@ -138,17 +132,8 @@ struct RouteListView: View {
 
     @ToolbarContentBuilder
     private var toolbarItems: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-        }
         ToolbarItem(placement: .topBarTrailing) {
             Button { creating = true } label: { Label("Create route", systemImage: "plus") }
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            Menu {
-                Button { showingInterests = true } label: { Label("Your interests", systemImage: "heart") }
-                Button { showingMarks = true } label: { Label("Your marks", systemImage: "exclamationmark.triangle") }
-            } label: { Label("More", systemImage: "ellipsis.circle") }
         }
     }
 }

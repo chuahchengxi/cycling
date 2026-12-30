@@ -27,6 +27,8 @@ struct SheetView: View {
     var litNote: String? = nil
     /// Re-plan preferring lit ways; nil hides the button.
     var onLitRoute: (() -> Void)? = nil
+    /// Drop the park-and-walk and ride to the door; nil hides the button.
+    var onRideToDoor: (() -> Void)? = nil
     @Binding var currentDetent: PresentationDetent
     var onStart: () -> Void
     var onReplan: () -> Void = {}
@@ -62,6 +64,7 @@ struct SheetView: View {
                         nightBubble
                         if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
                         if let bikeNote { KitBubble(label: "Kit", text: bikeNote) }
+                        parkBubble
                         returnBikeLine
                         heatHint
                         climb
@@ -136,6 +139,19 @@ struct SheetView: View {
                 Text(Fmt.km(route.distanceMeters))
                 Text(Fmt.duration(route.currentExpectedSeconds))
                 Text(route.difficulty.rawValue)
+            }
+        }
+    }
+
+    /// Park and walk: where to lock up, and the walk after it.
+    @ViewBuilder
+    private var parkBubble: some View {
+        if let leg = route.walkLeg {
+            KitBubble(label: "Kit · park and walk", text: "\(leg.parkLine)\nthen \(leg.minutes) min walk to \(leg.destinationName)") {
+                if let onRideToDoor {
+                    Button("Ride to the door instead", systemImage: "bicycle", action: onRideToDoor)
+                        .buttonStyle(.bordered).tint(KitColor.ink).disabled(replanning)
+                }
             }
         }
     }

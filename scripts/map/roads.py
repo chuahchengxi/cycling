@@ -11,12 +11,16 @@ Classes: 0 cycleway, 1 path/footway, 2 minor road, 3 tertiary, 4 secondary,
 5 primary, 6 trunk. Expressways and steps are left out: no cycling there.
 Flags (EdgeFlags in the app): 1 footpath, 2 barrier, 4 narrow (< 1.2 m), 8 lit, 16 unlit.
 
+Also writes cyclingskibidi/walk.bin, the same format: every way a person may walk
+(steps included), every edge both ways, flags 0. Read by RoadNetwork.walkGraph().
+
     python -I scripts/map/roads.py --check      # flag self-checks, no data needed
 """
 import math, os, pickle, struct, sys   # pickle: our own extract.py output, never downloaded
 from collections import defaultdict
 
 OUT = os.path.join(os.path.dirname(__file__), "../../cyclingskibidi/roads.bin")
+WALK_OUT = os.path.join(os.path.dirname(__file__), "../../cyclingskibidi/walk.bin")
 CLASS = {"cycleway": 0, "footway": 1, "path": 1, "pedestrian": 1, "track": 1, "bridleway": 1,
          "living_street": 2, "residential": 2, "service": 2, "unclassified": 2,
          "tertiary": 3, "tertiary_link": 3, "secondary": 4, "secondary_link": 4,
@@ -57,6 +61,16 @@ def rideable(tags):
     if tags.get("access") in ("private", "no") and tags.get("bicycle") not in ("yes", "designated"): return False
     return True
 
+def walkable(tags):
+    """Whether a person may walk a way: any road class we route on, or steps; a pedestrian
+    plaza (area) by its outline; not foot=no, nor private unless people are let in."""
+    hw = tags.get("highway")
+    if hw not in CLASS and hw != "steps": return False
+    if tags.get("area") == "yes" and hw not in ("pedestrian", "footway"): return False
+    if tags.get("foot") == "no": return False
+    if tags.get("access") in ("private", "no") and tags.get("foot") not in ("yes", "designated", "permissive"): return False
+    return True
+
 FOOTWAY, BARRIER, NARROW, LIT, UNLIT = 1, 2, 4, 8, 16
 
 def way_flags(tags):
@@ -82,6 +96,17 @@ def check():
     assert way_flags({"highway": "cycleway", "width": "1.0 m", "lit": "yes"}) == NARROW | LIT
     assert way_flags({"highway": "path", "width": "2", "lit": "no"}) == UNLIT
     assert way_flags({"highway": "residential", "width": "wide"}) == 0, "an unreadable width is ignored"
+    assert walkable({"highway": "steps"})
+    assert walkable({"highway": "footway", "bicycle": "no"})
+    assert not walkable({"highway": "motorway"})
+    assert not walkable({"highway": "residential", "foot": "no"})
+    assert not walkable({"highway": "service", "access": "private"})
+    assert walkable({"highway": "service", "access": "private", "foot": "yes"})
+    assert walkable({"highway": "pedestrian", "area": "yes"}), "a plaza is walked by its outline"
+    assert not walkable({"highway": "service", "area": "yes"})
+    # Two-way edges even on a one-way street; nothing too small is dropped below the minimum.
+    _, edges, _ = build_graph([(1, "no", [(103.8, 1.3), (103.801, 1.3)], [1, 2], 0)], set(), min_component=1)
+    assert sorted((a, b) for a, b, *_ in edges) == [(0, 1), (1, 0)]
     print("roads.py checks pass")
 
 def main():
@@ -96,6 +121,20 @@ def main():
         if c < 2 or tags.get("oneway:bicycle") == "no": ow = "no"
         ways.append((c, ow, pts, refs, way_flags(tags)))
 
+    kept, edges, sizes = build_graph(ways, barriers)
+    write_graph(OUT, kept, edges)
+    for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT)):
+        print(f"  {name}: {sum(1 for e in edges if e[4] & bit)} edges")
+    print(f"{len(kept)} nodes, {len(edges)} directed edges, {len(sizes)} components (largest {max(sizes)}), {os.path.getsize(OUT)} bytes")
+
+    walk = [(1 if tags["highway"] == "steps" else CLASS[tags["highway"]], "no", pts, refs, 0)
+            for tags, pts, refs in L["roads"] if walkable(tags)]
+    kept, edges, sizes = build_graph(walk, set())
+    write_graph(WALK_OUT, kept, edges)
+    print(f"walk: {len(kept)} nodes, {len(edges)} directed edges, {os.path.getsize(WALK_OUT)} bytes")
+
+def build_graph(ways, barriers, min_component=MIN_COMPONENT):
+    """ways: (cls, oneway, pts (lon,lat), node refs, flags). Returns (coords, sorted edges, component sizes)."""
     uses = defaultdict(int)
     for _, _, _, refs, _ in ways:
         for i, r in enumerate(refs):
@@ -134,17 +173,19 @@ def main():
             for v in adj[u]:
                 if v not in comp: comp[v] = cid; stack.append(v)
         sizes.append(n)
-    alive = [comp.get(i) is not None and sizes[comp[i]] >= MIN_COMPONENT for i in range(len(coords))]
+    alive = [comp.get(i) is not None and sizes[comp[i]] >= min_component for i in range(len(coords))]
     remap, kept = {}, []
     for i, ok in enumerate(alive):
         if ok: remap[i] = len(kept); kept.append(coords[i])
     edges = sorted((remap[a], remap[b], d, c, f) for a, b, d, c, f in edges if alive[a] and alive[b])
+    return kept, edges, sizes
 
+def write_graph(path, kept, edges):
     n, m = len(kept), len(edges)
     first = [0] * (n + 1)
     for a, *_ in edges: first[a + 1] += 1
     for i in range(n): first[i + 1] += first[i]
-    with open(OUT, "wb") as f:
+    with open(path, "wb") as f:
         f.write(b"RDG2" + struct.pack("<II", n, m))
         f.write(struct.pack(f"<{n}i", *[round(p[1] * 1e6) for p in kept]))
         f.write(struct.pack(f"<{n}i", *[round(p[0] * 1e6) for p in kept]))
@@ -153,9 +194,6 @@ def main():
         f.write(struct.pack(f"<{m}H", *[e[2] for e in edges]))
         f.write(struct.pack(f"<{m}B", *[e[3] for e in edges]))
         f.write(struct.pack(f"<{m}B", *[e[4] for e in edges]))
-    for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT)):
-        print(f"  {name}: {sum(1 for e in edges if e[4] & bit)} edges")
-    print(f"{n} nodes, {m} directed edges, {len(sizes)} components (largest {max(sizes)}), {os.path.getsize(OUT)} bytes")
 
 if __name__ == "__main__":
     main()

@@ -200,6 +200,10 @@ final class Route {
     /// Footpath stretches to push the bike along, as [[Coord]]; nil = none (and on older saves).
     var walkData: Data?
     var walkSegments: [[Coord]] { Blob.decode([[Coord]].self, walkData) ?? [] }
+    /// Park and walk: the walk from the bike parking (where the line ends) to the place, as WalkLeg.
+    /// nil = ride to the door (and on older saves).
+    var walkLegData: Data?
+    var walkLeg: WalkLeg? { Blob.decode(WalkLeg.self, walkLegData) }
     /// Each walked stretch as a walk-your-bike zone, so the brief lists it and the ride warns
     /// before it and pauses the moving time on it, as for a bundled no-cycling zone.
     var walkClosures: [Closure] { Self.walkClosures(walkSegments) }

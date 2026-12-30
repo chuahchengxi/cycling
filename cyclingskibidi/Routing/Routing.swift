@@ -29,6 +29,8 @@ struct RoutePlan: Sendable {
     var walkSegments: [[Coord]] = []
     /// Planned to prefer lit ways. False after asking for `lit` means the lit way broke the +30 % cap.
     var lit = false
+    /// Park and walk: the line ends at this parking, then walks to the place. Saved by `Route.make` only.
+    var walk: WalkLeg?
 
     var ascent: Double { Geo.climb(elevations).up }
     var descent: Double { Geo.climb(elevations).down }
@@ -253,6 +255,7 @@ extension Route {
         route.waypointData = Blob.encode(waypoints)
         route.apply(plan)
         route.sightData = sights.isEmpty ? nil : Blob.encode(sights)
+        route.walkLegData = plan.walk.flatMap(Blob.encode)
         return route
     }
 
@@ -271,6 +274,7 @@ extension Route {
         noBikeData = plan.noBikeCrossings.isEmpty ? nil : Blob.encode(plan.noBikeCrossings)
         walkData = plan.walkSegments.isEmpty ? nil : Blob.encode(plan.walkSegments)
         restStopData = nil   // found afresh for the new line by the route brief
+        // walkLegData is left alone: a re-plan (bike, lit, closure) still ends at the same parking.
     }
 
     /// The mode's current-speed estimate for this route, recomputed from its

@@ -26,6 +26,9 @@ struct QuickRideView: View {
     @State private var drawing = false
     /// A route from the map builder, opened once its cover has gone.
     @State private var pendingOpen: Route?
+    @State private var showingInterests = false
+    @State private var showingMarks = false
+    @State private var showingSettings = false
 
     private var results: [Sight] {
         query.isEmpty ? [] : Discovery.search(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
@@ -53,6 +56,18 @@ struct QuickRideView: View {
         .kitScreen()
         .navigationTitle("Ride")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Where to?")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button { showingInterests = true } label: { Label("Your interests", systemImage: "heart") }
+                    Button { showingMarks = true } label: { Label("Your marks", systemImage: "exclamationmark.triangle") }
+                    Button { showingSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                } label: { Label("More", systemImage: "ellipsis.circle") }
+            }
+        }
+        .sheet(isPresented: $showingInterests) { InterestsSheet() }
+        .sheet(isPresented: $showingMarks) { MarksView() }
+        .sheet(isPresented: $showingSettings) { SettingsView() }
         .navigationDestination(item: $opened) { RouteDetailView(route: $0) }
         // Ride over: back to this tab's start.
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
@@ -65,7 +80,9 @@ struct QuickRideView: View {
         }
         .task { here = await Here.coordinate() }
         #if DEBUG
-        .onAppear { if Demo.screen == "ride-search" { query = "park" } }
+        .onAppear { if Demo.screen == "ride-search" { query = "park" } else if Demo.screen == "ride-search-parking" { query = "bike parking" } }
+        // -demo:ride-park[-full]: plan a park-and-walk trip to Chinatown (set the sim's location first).
+        .onAppear { if Demo.screen?.hasPrefix("ride-park") == true, let s = Discovery.search("Chinatown", near: .init(latitude: 1.2847, longitude: 103.8443)).first { go(to: s) } }
         #endif
     }
 
@@ -102,7 +119,9 @@ struct QuickRideView: View {
                 Button { go(to: place) } label: {
                     let icon = Discovery.icon(for: place.category)
                     card(Image(systemName: icon.symbol), title: place.name,
-                         subtitle: [icon.label, here.map { "\(Fmt.km(Geo.distance($0, place.coordinate))) away" }].compactMap { $0 }.joined(separator: " · "))
+                         // Bike parking adds its racks and cover ("30 racks · covered").
+                         subtitle: [icon.label, place.category == "bikeParking" && !place.address.isEmpty ? place.address : nil,
+                                    here.map { "\(Fmt.km(Geo.distance($0, place.coordinate))) away" }].compactMap { $0 }.joined(separator: " · "))
                 }
                 .buttonStyle(.kitPress)
                 .transition(appear)
@@ -175,10 +194,13 @@ struct QuickRideView: View {
                 return
             }
             here = from
-            let waypoints = [Coord(from), Coord(place.coordinate)]
+            // Park and walk: ride to the parking with the shortest walk, if there is one near.
+            let leg = await ParkAndWalk.choose(for: Coord(place.coordinate), name: place.name, walk: RoadNetwork.walk)
+            let waypoints = [Coord(from), leg?.parking.coord ?? Coord(place.coordinate)]
             let profile = RiderProfile.decode(profileRaw) ?? RiderProfile()
             do {
-                let plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today, bike: profile.bike)
+                var plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today, bike: profile.bike)
+                plan.walk = leg
                 guard plan.polyline.count > 1 else { error = "No way there by bike."; return }
                 let route = Route.make(name: "To \(place.name)", mode: mode, waypoints: waypoints, plan: plan)
                 route.isQuick = true
