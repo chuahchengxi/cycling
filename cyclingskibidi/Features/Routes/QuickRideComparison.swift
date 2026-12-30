@@ -30,7 +30,9 @@ struct QuickRideComparison: View {
     @State private var plans: [RideMode: RoutePlan] = [:]
     @State private var failures: [RideMode: String] = [:]
     @State private var selected: RideMode?
-    @State private var roadMetres = 0.0
+    @Environment(\.riderLevel) private var level
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
+    private var bike: BikeType { RiderProfile.decode(profileRaw)?.bike ?? .regular }
     @State private var locationError = false
 
     var body: some View {
@@ -52,8 +54,10 @@ struct QuickRideComparison: View {
                             option(mode)
                         }
                         if let selected, let plan = plans[selected] {
-                            RentalTimeNote(bike: plan.bike)
+                            RentalTimeNote(bike: bike)
                             KitButton(title: "Preview \(selected.rawValue) ride", style: .primary) {
+                                var plan = plan
+                                plan.expected = plan.seconds(mode: selected, bike: plan.bike, level: level)
                                 onChoose(waypoints, selected, plan)
                             }
                         }
@@ -82,14 +86,10 @@ struct QuickRideComparison: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(mode.rawValue).font(.headline)
                     if let plan = plans[mode] {
-                        Text("\(Fmt.duration(plan.expected)) · \(Fmt.km(plan.distance)) · \(Int(plan.ascent.rounded())) m climb")
+                        Text("\(Fmt.duration(plan.seconds(mode: mode, bike: bike, level: level))) · \(Fmt.km(plan.distance)) · \(Int(plan.ascent.rounded())) m climb")
                             .font(.subheadline)
-                        if let warning = RoutePathKind.kidsWarning(bike: plan.bike, mode: mode, roadMetres: roadMetres) {
+                        if let warning = RoutePathKind.kidsWarning(bike: bike, mode: mode, roadMetres: plan.roadMeters) {
                             Label(warning, systemImage: "exclamationmark.triangle").font(.footnote)
-                                .task {
-                                    let measured = await RoutePathKind.distances(plan.polyline)
-                                    if !Task.isCancelled { roadMetres = measured.paths[.road] ?? 0 }
-                                }
                         }
                         if !plan.noBikeCrossings.isEmpty {
                             Label("Check crossings", systemImage: "exclamationmark.triangle").font(.footnote)
@@ -139,7 +139,7 @@ struct QuickRideComparison: View {
             do {
                 var plan = try await Routing.plan(through: waypoints, mode: mode, context: profile.today,
                                                   start: start, scenic: mode == .leisure ? Route.defaultScenic : 0,
-                                                  bike: profile.bike)
+                                                  bike: profile.bike, level: level)
                 guard !Task.isCancelled else { return }
                 guard plan.polyline.count > 1 else {
                     failures[mode] = "No way there by bike."

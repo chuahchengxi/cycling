@@ -96,7 +96,7 @@ struct cyclingskibidiApp: App {
         KitChart.selfCheck()
         KitFont.selfCheck()
         NoBike.selfCheck()
-        let checks = [
+        let checks: [Task<Void, Never>] = [
             Task { await Discovery.selfCheck() },
             Task { await PCNDataset.selfCheck() },
             Task { await PCNRouting.selfCheck() },
@@ -107,6 +107,7 @@ struct cyclingskibidiApp: App {
             Task { await RideRecorder.selfCheckWalk() },
             Task { await RideRecorder.selfCheckLateReroutes() },
             Task { await KitModel.selfCheck() },
+            Task { await Routing.selfCheckTimes() },
             Task { await Routing.selfCheckNoBike() },
             Task { await RestStops.selfCheckReal() },
             Task { await Routing.selfCheckScenic() },

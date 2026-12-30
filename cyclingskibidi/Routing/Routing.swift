@@ -15,6 +15,8 @@ struct RoutePlan: Sendable {
     var steps: [StoredStep] = []
     var distance: Double = 0
     var expected: Double = 0
+    var footpathMeters: Double?
+    var roadMeters: Double = 0
     var elevations: [Double] = []
     /// Sub-polylines that leave the PCN onto roads/paths (build-time only, not
     /// persisted). Drawn distinctly so the rider can reject or redirect them.
@@ -32,6 +34,13 @@ struct RoutePlan: Sendable {
     /// Park and walk: the line ends at this parking, then walks to the place. Saved by `Route.make` only.
     var walk: WalkLeg?
 
+    func seconds(mode: RideMode, bike today: BikeType, level: RiderLevel) -> Double {
+        let walk = today == .pab && bike == today
+            ? walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) } : 0
+        return Routing.duration(distance: distance, ascent: ascent, mode: mode, bike: today,
+                                level: level, footpath: footpathMeters ?? 0, walk: walk)
+    }
+
     var ascent: Double { Geo.climb(elevations).up }
     var descent: Double { Geo.climb(elevations).down }
 }
@@ -46,24 +55,20 @@ enum RoutingError: LocalizedError {
 
 enum Routing {
 
-    /// Expected ride duration: distance plus a climb penalty (10 m of extra
-    /// distance per metre of ascent), at the mode's planning speed. The
-    /// walking engine's own expectedTravelTime is a walking time and would
-    /// triple every estimate, hence a speed-based estimate of our own.
-    /// ponytail: one speed per mode for every rider. Learn it per rider from
-    /// their own finished rides once there are enough of them.
-    static func duration(distance: Double, ascent: Double, mode: RideMode, bike: BikeType = .regular, walk: Double = 0) -> Double {
-        let pace = speedKmh(mode, bike) * 1000 / 3600
-        // A PAB pushes along footpaths at walking pace; costing those metres as cycling
-        // made the ETA (and "left"/"arrival") optimistically short.
-        let travel = max(0, distance - walk) / pace + walk / (5 * 1000 / 3600) + ascent * 10 / pace
-        // Charge pickup and return once for the entire route, including multi-stop trips.
+    /// PABs push the same footpaths that other bikes ride. Keep the climb
+    /// penalty at riding pace and charge pickup and return once per trip.
+    nonisolated static func duration(distance: Double, ascent: Double, mode: RideMode, bike: BikeType = .regular,
+                                     level: RiderLevel = .regular, footpath: Double = 0, walk: Double = 0) -> Double {
+        let pace = speedKmh(mode, bike, level) * 1000 / 3600
+        let pushed = bike == .pab ? max(walk, footpath) : walk
+        let riddenPath = max(0, footpath - pushed)
+        let travel = (max(0, distance - pushed - riddenPath) + ascent * 10) / pace
+            + riddenPath / min(pace, 10 / 3.6) + pushed / (5 / 3.6)
         return travel + bike.rentalBufferSeconds
     }
 
-    /// The mode's planning speed for this bike, capped at its legal top speed.
-    nonisolated static func speedKmh(_ mode: RideMode, _ bike: BikeType) -> Double {
-        min(mode.planningSpeedKmh * bike.speedFactor, bike.maxKmh)
+    nonisolated static func speedKmh(_ mode: RideMode, _ bike: BikeType, _ level: RiderLevel) -> Double {
+        min(mode.planningSpeedKmh * bike.speedFactor * level.paceFactor, bike.maxKmh)
     }
 
     /// Assemble a ride through the rider's waypoints, entirely offline.
@@ -87,6 +92,7 @@ enum Routing {
                      scenic: Double = 0,
                      noBikeLines: [NoBikeLine] = NoBike.lines,
                      bike: BikeType = .regular,
+                     level: RiderLevel = .regular,
                      lit: Bool = false) async throws -> RoutePlan {
         guard waypoints.count >= 2 else { return RoutePlan() }
 
@@ -162,22 +168,29 @@ enum Routing {
         if bike.restricted, plan.offConnectorSegments.contains(where: {
             $0.count == 2 && Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon
         }) { throw RoutingError.noLegalWay(bike) }
+        // Overlap the edge scan with turns, crossings and elevation.
+        let connectors = await PCNDataset.graph()
+        let breakdown = Task.detached { [poly] in
+            RoutePathKind.distances(poly, connectors: connectors, roads: roads).paths
+        }
         plan.walkSegments = roads?.walkedRuns(poly, bike: bike) ?? []
         plan.noBikeCrossings = NoBike.crossings(inOffSegments: poly.count < 2 ? plan.offConnectorSegments : (straight ?? plan.offConnectorSegments), lines: noBikeLines)
 
         let cl = poly.coordinates
         plan.distance = Geo.cumulative(cl).last ?? 0
-        let pcn = mode == .fast ? nil : await PCNDataset.graph()
+        let pcn = mode == .fast ? nil : connectors
         plan.steps = PCNRouting.steps(from: poly, pcn: pcn, roads: roads)
         plan.elevations = Elevation.profile(along: cl)
-        let walkMeters = plan.walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
-        plan.expected = duration(distance: plan.distance, ascent: plan.ascent, mode: mode, bike: bike, walk: walkMeters)
+        let paths = await breakdown.value
+        plan.footpathMeters = paths[.footpath] ?? 0
+        plan.roadMeters = paths[.road] ?? 0
+        plan.expected = plan.seconds(mode: mode, bike: bike, level: level)
         plan.polyline = zip(cl, plan.elevations.isEmpty ? [] : resample(plan.elevations, to: cl.count))
             .map { Coord($0.0, alt: $0.1) }
         if plan.polyline.isEmpty { plan.polyline = poly }
         if lit {
             let plain = try await self.plan(through: waypoints, mode: mode, closures: closures, context: context, start: start,
-                                            scenic: scenic, noBikeLines: noBikeLines, bike: bike)
+                                            scenic: scenic, noBikeLines: noBikeLines, bike: bike, level: level)
             if plan.distance > PCNGraph.maxDetourRatio * plain.distance { return plain }
             plan.lit = true
         }
@@ -276,6 +289,7 @@ extension Route {
         polylineData = Blob.encode(plan.polyline)
         stepData = Blob.encode(plan.steps)
         distanceMeters = plan.distance
+        footpathMeters = plan.footpathMeters
         elevationData = Blob.encode(plan.elevations)
         ascentMeters = plan.ascent
         descentMeters = plan.descent
@@ -288,13 +302,12 @@ extension Route {
         // walkLegData is left alone: a re-plan (bike, lit, closure) still ends at the same parking.
     }
 
-    /// The mode's current-speed estimate for this route, recomputed from its
-    /// distance/ascent rather than read from the stored `expectedSeconds` —
-    /// so a route saved under an old speed table never shows a stale ETA.
-    /// `expectedSeconds` itself stays around for compatibility/new saves.
-    var currentExpectedSeconds: Double {
-        let walk = walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
-        return Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: bike, walk: walk)
+    /// Reprice the saved line without relying on its original estimate.
+    func currentExpectedSeconds(for today: BikeType, level: RiderLevel) -> Double {
+        let walk = today == .pab && bike == today
+            ? walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) } : 0
+        return Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: today,
+                                level: level, footpath: footpathMeters ?? 0, walk: walk)
     }
 }
 
@@ -327,7 +340,7 @@ extension Routing {
                "300 m of pushing must cost walking time, not cycling time")
         let rental = Route.make(name: "Rental", mode: .moderate, waypoints: [],
                                 plan: RoutePlan(distance: 1000, bike: .rental))
-        assert(rental.currentExpectedSeconds == 200 + 8 * 60,
+        assert(rental.currentExpectedSeconds(for: .rental, level: .regular) == 200 + 8 * 60,
                "A saved rental trip must include pickup and parking once at normal bicycle pace")
         var kidsPlan = RoutePlan(); kidsPlan.distance = 1000; kidsPlan.bike = .kids
         kidsPlan.expected = duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids)
@@ -342,14 +355,23 @@ extension Routing {
         legacy.distanceMeters = 1000
         legacy.ascentMeters = 0
         legacy.expectedSeconds = 999 // deliberately wrong, as if saved under an old formula
-        assert(legacy.currentExpectedSeconds == 288,
+        assert(legacy.currentExpectedSeconds(for: .regular, level: .regular) == 288,
                "a stored route should recompute its estimate at the mode's current speed, not read the stale stored value")
         assert(legacy.bike == .regular, "a route saved before bike types reads as a bicycle")
         assert(duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids) > duration(distance: 1000, ascent: 0, mode: .leisure, bike: .road),
                "a kids' bike takes longer than a road bike")
-        for bike in [BikeType.pab] {
-            for mode in RideMode.allCases { assert(speedKmh(mode, bike) <= 25, "\(bike) planned above 25 km/h") }
+        #if DEBUG
+        for mode in RideMode.allCases {
+            for bike in BikeType.allCases {
+                let path = duration(distance: 1000, ascent: 0, mode: mode, bike: bike, level: .strong, footpath: 1000)
+                assert(path - bike.rentalBufferSeconds >= 360 - 0.001, "\(mode) \(bike) exceeds 10 km/h on footpaths")
+            }
         }
+        let pushed = duration(distance: 1000, ascent: 0, mode: .fast, bike: .pab, level: .strong, footpath: 500, walk: 500)
+        assert(abs(pushed - (72 + 360)) < 0.001, "500 m at 25 km/h and 500 m pushing once at 5 km/h")
+        let slow = duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids, level: .beginner, footpath: 1000)
+        assert(abs(slow - 3600 / 6.375) < 0.001, "a footpath cap must not speed up a slower bike")
+        #endif
         var folded = RoutePlan(); folded.bike = .folding
         assert(Route.make(name: "F", mode: .moderate, waypoints: [], plan: folded).bike == .folding, "the bike is saved with the route")
         assert(legacy.expectedSeconds == 999,
@@ -358,6 +380,34 @@ extension Routing {
 }
 
 extension Routing {
+    #if DEBUG
+    static func selfCheckTimes() async {
+        let pins = [Coord(lat: 1.305, lon: 103.833), Coord(lat: 1.2847, lon: 103.8443)]
+        var sawFootpath = false
+        for (mode, speed) in [(RideMode.fast, 20.0), (.moderate, 18.0), (.leisure, 12.5)] {
+            guard let trip = try? await plan(through: pins, mode: mode, bike: .rental, level: .beginner) else {
+                return assertionFailure("timing plan failed for \(mode)")
+            }
+            let path = await RoutePathKind.distances(trip.polyline).paths[.footpath] ?? 0
+            sawFootpath = sawFootpath || path > 0
+            let saved = Route.make(name: "Times", mode: mode, waypoints: pins, plan: trip)
+            assert(saved.footpathMeters == path)
+            let other = trip.distance - path + 10 * trip.ascent
+            var previous = Double.infinity
+            for (level, factor) in [(RiderLevel.beginner, 0.85), (.regular, 1.0), (.strong, 1.15)] {
+                let seconds = path * 0.36 + other * 3.6 / (speed * factor)
+                let rental = saved.currentExpectedSeconds(for: .rental, level: level)
+                assert(abs(rental - seconds - 480) < 0.001 && rental < previous)
+                assert(abs(saved.currentExpectedSeconds(for: .regular, level: level) - seconds) < 0.001)
+                assert(abs(trip.seconds(mode: mode, bike: .rental, level: level) - rental) < 0.001)
+                if level == .beginner { assert(abs(trip.expected - rental) < 0.001) }
+                previous = rental
+            }
+        }
+        assert(sawFootpath, "the timing check needs a mixed route")
+    }
+    #endif
+
     /// Plan-level no-bike checks (spec 6a), async because planning is.
     static func selfCheckNoBike() async {
         // Pins out in the strait: no road within reach, so the leg is straight, across a toy expressway.

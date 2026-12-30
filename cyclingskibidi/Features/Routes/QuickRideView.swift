@@ -11,6 +11,7 @@ import SwiftData
 import CoreLocation
 
 struct QuickRideView: View {
+    @Environment(\.riderLevel) private var level
     let setupComplete: Bool
     @Environment(\.modelContext) private var context
     @Environment(Trip.self) private var trip
@@ -41,7 +42,7 @@ struct QuickRideView: View {
 
                 KitHeader("How fast?")
                 HStack(spacing: 10) { ForEach(RideMode.allCases) { modeTile($0) } }
-                Text(mode.subtitle(for: bike)).font(.footnote).foregroundStyle(KitColor.muted)
+                Text(mode.subtitle(for: bike, level: level)).font(.footnote).foregroundStyle(KitColor.muted)
                     .contentTransition(.opacity)
 
                 if query.isEmpty {
@@ -129,7 +130,7 @@ struct QuickRideView: View {
                 ForEach(recent.prefix(5)) { route in
                     Button { opened = route } label: {
                         card(Image(route.mode.kitIcon).renderingMode(.template), title: route.name,
-                             subtitle: "\(Fmt.km(route.distanceMeters)) · \(route.listTime(for: bike))")
+                             subtitle: "\(Fmt.km(route.distanceMeters)) · \(route.listTime(for: bike, level: level))")
                     }
                     .buttonStyle(.kitPress)
                 }

@@ -20,6 +20,7 @@ struct SheetView: View {
     var kitByModel = false
     /// "Re-planned for your folding bike", or why there's no legal way for it.
     var bikeNote: String? = nil
+    let bike: BikeType
     var restLevel: RiderLevel = .regular
     /// Kit's after-dark line (`nightLine`); nil by day. Grows the collapsed brief to `nightDetent`.
     var night: String? = nil
@@ -40,7 +41,7 @@ struct SheetView: View {
     @State private var selectedSight: Sight?
     @State private var roadMetres = 0.0
     private var kidsWarning: String? {
-        RoutePathKind.kidsWarning(bike: route.bike, mode: route.mode, roadMetres: roadMetres)
+        RoutePathKind.kidsWarning(bike: bike, mode: route.mode, roadMetres: roadMetres)
     }
     /// No-bike crossings and walk stretches, worked out once per line off the main actor.
     @State private var noBike: (crossings: [(line: NoBikeLine?, along: Double, legLength: Double)], walk: [(name: String, along: Double, length: Double)]) = ([], [])
@@ -72,7 +73,7 @@ struct SheetView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         if dynamicTypeSize.isAccessibilitySize {
-                            Text(Fmt.duration(route.currentExpectedSeconds)).font(.title2.bold())
+                            Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel))).font(.title2.bold())
                             Text(route.difficulty.rawValue).font(.title2.bold())
                             ModeTag(mode: route.mode)
                         } else {
@@ -82,8 +83,8 @@ struct SheetView: View {
                             Label(kidsWarning, systemImage: "exclamationmark.triangle").font(.subheadline)
                         }
                         nightBubble
-                        if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
-                        RentalTimeNote(bike: route.bike)
+                        if bike != .regular { KitChip(text: bike.label, icon: bike.kitIcon) }
+                        RentalTimeNote(bike: bike)
                         if let bikeNote { KitBubble(label: "Kit", text: bikeNote) }
                         parkBubble
                         returnBikeLine
@@ -153,14 +154,14 @@ struct SheetView: View {
             HStack(alignment: .firstTextBaseline, spacing: 16) {
                 Text(Fmt.km(route.distanceMeters))
                 summaryDivider
-                Text(Fmt.duration(route.currentExpectedSeconds))
+                Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel)))
                 summaryDivider
                 Text(route.difficulty.rawValue)
             }
             .lineLimit(1).minimumScaleFactor(0.7)
             VStack(alignment: .leading, spacing: 4) {
                 Text(Fmt.km(route.distanceMeters))
-                Text(Fmt.duration(route.currentExpectedSeconds))
+                Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel)))
                 Text(route.difficulty.rawValue)
             }
         }

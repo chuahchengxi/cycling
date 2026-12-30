@@ -12,6 +12,7 @@ import SwiftData
 import MapKit
 
 struct RouteBuilderView: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
@@ -295,7 +296,7 @@ struct RouteBuilderView: View {
             // Figma v3 · 02: three big figures.
             (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                 figure(Fmt.km(plan.distance), "Distance")
-                figure(Fmt.duration(plan.expected), "At \(mode.rawValue.lowercased()) pace")
+                figure(Fmt.duration(plan.seconds(mode: mode, bike: plan.bike, level: level)), "At \(mode.rawValue.lowercased()) pace")
                 figure(difficulty.rawValue, "Difficulty")
             }
             RentalTimeNote(bike: plan.bike)
@@ -572,12 +573,12 @@ struct RouteBuilderView: View {
             do {
                 let s = scenic
                 plannedScenic = s
-                let fresh = try await Routing.plan(through: currentWaypoints, mode: currentMode, context: profile.today, scenic: s, bike: profile.bike)
+                let fresh = try await Routing.plan(through: currentWaypoints, mode: currentMode, context: profile.today, scenic: s, bike: profile.bike, level: level)
                 guard gen == generation else { return }
                 // The extra-distance label needs the direct length once per pin set.
                 if currentMode == .leisure, direct?.waypoints != currentWaypoints {
                     // A failed comparison plan only loses the label, never the route.
-                    let d = s == 0 ? fresh : try? await Routing.plan(through: currentWaypoints, mode: .leisure, context: profile.today, bike: profile.bike)
+                    let d = s == 0 ? fresh : try? await Routing.plan(through: currentWaypoints, mode: .leisure, context: profile.today, bike: profile.bike, level: level)
                     guard gen == generation else { return }
                     if let d { direct = (currentWaypoints, d.distance) }
                 }

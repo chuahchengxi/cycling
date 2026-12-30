@@ -86,8 +86,8 @@ enum RideMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case fast = "Fast", moderate = "Moderate", leisure = "Leisure"
     var id: String { rawValue }
 
-    func subtitle(for bike: BikeType) -> String {
-        let speed = Routing.speedKmh(self, bike).formatted(.number.precision(.fractionLength(0...1)))
+    func subtitle(for bike: BikeType, level: RiderLevel) -> String {
+        let speed = Routing.speedKmh(self, bike, level).formatted(.number.precision(.fractionLength(0...1)))
         switch self {
         case .fast:     return "Fastest way there — roads allowed, higher risk. ~\(speed) km/h."
         case .moderate: return "A balance of speed and safety. ~\(speed) km/h."
@@ -181,6 +181,8 @@ final class Route {
     var difficultyRaw: String = Difficulty.easy.rawValue
     var modeRaw: String = RideMode.moderate.rawValue
     var distanceMeters: Double = 0
+    /// Nil for routes saved before footpath timing.
+    var footpathMeters: Double?
     /// Routing engine's own estimate, in seconds.
     var expectedSeconds: Double = 0
     var ascentMeters: Double = 0

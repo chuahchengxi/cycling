@@ -52,19 +52,14 @@ enum DifficultyFilter: String, CaseIterable, Identifiable {
 // MARK: - Screen
 
 extension Route {
-    func listSeconds(for today: BikeType) -> Double {
-        // Walk segments belong to the planned bike. The brief replans when the bike changes.
-        if bike == today { return currentExpectedSeconds }
-        return Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: today)
-    }
-
-    func listTime(for today: BikeType) -> String {
+    func listTime(for today: BikeType, level: RiderLevel) -> String {
         let lineMayChange = bike != today && (bike.restricted || today.restricted)
-        return (lineMayChange ? "~" : "") + Fmt.duration(listSeconds(for: today))
+        return (lineMayChange ? "~" : "") + Fmt.duration(currentExpectedSeconds(for: today, level: level))
     }
 }
 
 struct RouteListView: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @Query(filter: #Predicate<Route> { !$0.isQuick }, sort: \Route.createdAt, order: .reverse) private var routes: [Route]
@@ -79,7 +74,7 @@ struct RouteListView: View {
     private func filtered(for bike: BikeType) -> [Route] {
         routes.filter { r in
             distance.accepts(r.distanceMeters)
-                && duration.accepts(r.listSeconds(for: bike))
+                && duration.accepts(r.currentExpectedSeconds(for: bike, level: level))
                 && difficulty.accepts(r.difficulty)
                 && (search.isEmpty || r.name.localizedCaseInsensitiveContains(search))
         }
@@ -206,6 +201,7 @@ struct Pill: View {
 // MARK: - Card
 
 struct RouteCard: View {
+    @Environment(\.riderLevel) private var level
     let route: Route
     let bike: BikeType
 
@@ -222,7 +218,7 @@ struct RouteCard: View {
 
             FlowLayout {
                 KitChip(text: Fmt.km(route.distanceMeters), caps: false)
-                KitChip(text: route.listTime(for: bike), caps: false)
+                KitChip(text: route.listTime(for: bike, level: level), caps: false)
                 KitChip(text: route.difficulty.rawValue, caps: false)
                 ModeTag(mode: route.mode)
             }

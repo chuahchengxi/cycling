@@ -20,7 +20,7 @@ struct RouteDetailView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
-    @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
+    @Environment(\.riderLevel) private var level
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     private var profile: RiderProfile { RiderProfile.decode(profileRaw) ?? RiderProfile() }
 
@@ -54,7 +54,6 @@ struct RouteDetailView: View {
     /// What the Lit route re-plan did; set once it has run.
     @State private var litNote: String?
     @State private var kitByModel = false
-    @State private var restLevel: RiderLevel?
     /// Saving a quick route: it gets a name and joins Routes.
     @State private var naming = false
     @State private var saveName = ""
@@ -65,10 +64,10 @@ struct RouteDetailView: View {
 
     /// Kit's after-dark line for riding this now (Review: rides starting after dark get no sunset maths).
     private var night: String? {
-        route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds, at: $0) }
+        route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds(for: profile.bike, level: level), at: $0) }
     }
     private var lowDetent: PresentationDetent {
-        let kidsFast = RoutePathKind.kidsWarning(bike: route.bike, mode: route.mode) != nil
+        let kidsFast = RoutePathKind.kidsWarning(bike: profile.bike, mode: route.mode) != nil
         return dynamicTypeSize.isAccessibilitySize || night != nil || kidsFast ? SheetView.nightDetent : SheetView.collapsedDetent
     }
 
@@ -144,10 +143,10 @@ struct RouteDetailView: View {
             // Begin navigation only once the brief sheet is fully dismissed.
             // Presenting the navigate cover while this sheet is still up is the
             // "the current sheet is blocking the next one" failure.
-            if startPending { startPending = false; trip.begin(route) }
+            if startPending { startPending = false; trip.begin(route, bike: profile.bike, level: level) }
             if backPending { backPending = false; dismiss() }
         }) {
-            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: briefNote, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
+            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: briefNote, bike: profile.bike, restLevel: level,
                       night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
                       onRideToDoor: route.walkLeg == nil ? nil : { rideToDoor() },
                       currentDetent: $detent, onStart: {
@@ -261,7 +260,7 @@ struct RouteDetailView: View {
             defer { replanning = false }
             let plan: RoutePlan?
             do {
-                plan = try await Routing.plan(through: pins ?? route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike, lit: lit)
+                plan = try await Routing.plan(through: pins ?? route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike, level: level, lit: lit)
             } catch {
                 plan = nil
                 bikeNote = error.localizedDescription   // no legal way for this bike: say so, keep the old line
@@ -415,14 +414,12 @@ struct RouteDetailView: View {
     /// Kit's quick picks now, saved; the model's later if it answers for this same line.
     private func pick() async {
         guard route.mode != .fast, route.polyline.count > 1 else { return }
-        let (line, mode, profile) = (route.polyline, route.mode, profile)
-        let level = RiderLevel.effective(profile: profile, rides: rides)
+        let (line, mode, profile, level) = (route.polyline, route.mode, profile, level)
         let (found, stops) = await Task.detached {
             (Kit.picks(along: line, mode: mode, profile: profile), RestStops.along(line, mode: mode, level: level))
         }.value
         guard route.polyline == line else { return }
         kitByModel = false
-        restLevel = level
         route.sightData = found.quick.isEmpty ? nil : Blob.encode(found.quick)
         route.restStopData = stops.isEmpty ? nil : Blob.encode(stops)
         try? context.save()

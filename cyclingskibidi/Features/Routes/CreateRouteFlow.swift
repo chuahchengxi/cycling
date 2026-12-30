@@ -19,6 +19,7 @@ import UniformTypeIdentifiers
 /// NavigationStack, so SourceStep presents it as a fullScreenCover rather than
 /// pushing it here — nesting NavigationStacks is what we are avoiding.
 struct CreateRouteFlow: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.dismiss) private var dismiss
 
     @State private var path: [RideMode] = []
@@ -57,7 +58,7 @@ struct CreateRouteFlow: View {
                                 .environment(\.colorScheme, m == .moderate ? .light : colorScheme)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(m.rawValue).font(.headline)
-                                Text(m.subtitle(for: RiderProfile.stored.bike)).font(.subheadline).foregroundStyle(KitColor.muted)
+                                Text(m.subtitle(for: RiderProfile.stored.bike, level: level)).font(.subheadline).foregroundStyle(KitColor.muted)
                             }
                             Spacer(minLength: 4)
                             Image("kit-icon-chevron").renderingMode(.template).resizable()
@@ -98,6 +99,7 @@ extension RideMode {
 /// NavigationStack) as a fullScreenCover; the three import paths parse a track,
 /// plan it, and open a save preview.
 private struct SourceStep: View {
+    @Environment(\.riderLevel) private var level
     let mode: RideMode
     let onFinish: () -> Void
 
@@ -202,7 +204,7 @@ private struct SourceStep: View {
                 return
             }
             guard waypoints.count >= 2 else { message = "No usable track in that file."; return }
-            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike)
+            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike, level: level)
             activeSheet = .preview(PreviewBox(name: parsed.name, waypoints: waypoints, plan: plan))
         } catch {
             message = error.localizedDescription
@@ -222,6 +224,7 @@ private struct PreviewBox: Identifiable {
 /// Lists recent cycling workouts; the chosen one is thinned to waypoints and
 /// planned into a Route preview.
 private struct WorkoutPicker: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.dismiss) private var dismiss
     let mode: RideMode
     let onBuilt: (PreviewBox) -> Void
@@ -269,7 +272,7 @@ private struct WorkoutPicker: View {
         do {
             let waypoints = try await Providers.waypoints(for: workout)
             guard waypoints.count >= 2 else { error = "That ride has no GPS track."; return }
-            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike)
+            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike, level: level)
             // Parent swaps the sheet to the preview in place; do not dismiss here.
             onBuilt(PreviewBox(name: "\(workout.startDate.formatted(date: .abbreviated, time: .omitted)) ride",
                                waypoints: waypoints, plan: plan))
@@ -281,6 +284,7 @@ private struct WorkoutPicker: View {
 
 /// Confirm the built route, name it, and save. Reuses RouteSketch for the shape.
 private struct RoutePreview: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     let name: String
@@ -297,7 +301,7 @@ private struct RoutePreview: View {
                 RouteSketch(coords: plan.polyline).frame(height: 160)
                 FlowLayout {
                     Pill(text: Fmt.km(plan.distance))
-                    Pill(text: Fmt.duration(plan.expected))
+                    Pill(text: Fmt.duration(plan.seconds(mode: mode, bike: plan.bike, level: level)))
                     Pill(text: Difficulty.rated(distanceMeters: plan.distance, ascentMeters: plan.ascent).rawValue)
                     ModeTag(mode: mode)
                 }

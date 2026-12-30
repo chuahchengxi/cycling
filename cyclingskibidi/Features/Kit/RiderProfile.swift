@@ -190,6 +190,15 @@ nonisolated enum RiderLevel: String, Codable, CaseIterable, Sendable {
 
     var label: String { rawValue.capitalized }
 
+    /// ponytail: starting estimates, to be tuned from recorded rides.
+    var paceFactor: Double {
+        switch self {
+        case .beginner: 0.85
+        case .regular: 1
+        case .strong: 1.15
+        }
+    }
+
     var restDistance: String {
         switch self {
         case .beginner: "5–7 km"

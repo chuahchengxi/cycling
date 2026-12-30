@@ -178,6 +178,7 @@ final class RideRecorder {
     private var polyline: [CLLocationCoordinate2D] = []
     private var cumulative: [Double] = []
     private var plannedDuration: Double = 0
+    private var riderLevel: RiderLevel = .regular
     private(set) var plannedBike: BikeType = .regular
 
     private func setRideEstimate(_ seconds: Double, bike: BikeType) {
@@ -251,12 +252,14 @@ final class RideRecorder {
 
     // MARK: - Lifecycle
 
-    func load(route: Route) {
+    func load(route: Route, bike: BikeType? = nil, level: RiderLevel = .regular) {
         dropPendingPlans()
         polyline = route.polyline.coordinates
         cumulative = Geo.cumulative(polyline)
         steps = route.steps
-        setRideEstimate(route.currentExpectedSeconds, bike: route.bike)
+        riderLevel = level
+        let bike = bike ?? route.bike
+        setRideEstimate(route.currentExpectedSeconds(for: bike, level: level), bike: bike)
         routeName = route.name
         pinsAhead = route.waypoints.count >= 2 ? Array(route.waypoints.dropFirst()) : route.polyline.last.map { [$0] } ?? []
         mode = route.mode
@@ -952,7 +955,7 @@ final class RideRecorder {
     private func planBike(through pins: [Coord], avoiding nogo: [NoGoCircle] = []) async -> RoutePlan? {
         let profile = loadProfile()
         let plan = if let bikeReplan { await bikeReplan(pins, nogo) } else {
-            try? await Routing.plan(through: pins, mode: mode, closures: nogo, context: profile.today, scenic: scenic, bike: profile.bike)
+            try? await Routing.plan(through: pins, mode: mode, closures: nogo, context: profile.today, scenic: scenic, bike: profile.bike, level: riderLevel)
         }
         return plan.flatMap { $0.polyline.isEmpty ? nil : $0 }
     }
@@ -1452,7 +1455,7 @@ final class RideRecorder {
         let leg = WalkLeg(parking: parking, destination: at(1300), destinationName: "Cafe", polyline: walk,
                           steps: PCNRouting.steps(from: walk), distance: 300)
         var plan = RoutePlan(); plan.polyline = [at(0), at(1000)]; plan.walk = leg
-        plan.distance = 1000; plan.bike = .rental
+        plan.distance = 1000; plan.bike = .rental; plan.footpathMeters = 500
         let route = Route.make(name: "t", mode: .fast, waypoints: [at(0), at(1000)], plan: plan)
 
         let r = RideRecorder()
@@ -1462,8 +1465,8 @@ final class RideRecorder {
             t += 10
             r.consume(CLLocation(coordinate: c.cl, altitude: 5, horizontalAccuracy: 5, verticalAccuracy: 5, course: 0, speed: speed, timestamp: t))
         }
-        r.load(route: route)
-        let planned = route.currentExpectedSeconds
+        r.load(route: route, level: .beginner)
+        let planned = 500 * 3.6 / 17 + 180 + 480.0
         assert(abs(r.remainingSeconds - planned) < 0.01, "before starting, count rental time once")
         r.start()
         assert(abs(r.remainingSeconds - (planned - 300)) < 0.01, "starting removes only bike search")

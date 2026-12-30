@@ -16,9 +16,9 @@ final class Trip {
 
     let recorder = RideRecorder()
 
-    func begin(_ route: Route) {
+    func begin(_ route: Route, bike: BikeType, level: RiderLevel) {
         recorder.reset()
-        recorder.load(route: route)
+        recorder.load(route: route, bike: bike, level: level)
         self.route = route
     }
 
@@ -29,7 +29,17 @@ final class Trip {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var riderLevel: RiderLevel = .regular
+}
+
 struct ContentView: View {
+    @Query private var rides: [Ride]
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
+    private var level: RiderLevel {
+        RiderLevel.effective(profile: RiderProfile.decode(profileRaw) ?? RiderProfile(), rides: rides)
+    }
+
     @Environment(\.modelContext) private var context
     @State private var trip = Trip()
     @State private var path = NavigationPath()
@@ -96,6 +106,7 @@ struct ContentView: View {
             }
         }
         #endif
+        .environment(\.riderLevel, level)
     }
 
     #if DEBUG
@@ -103,23 +114,23 @@ struct ContentView: View {
         guard let screen = Demo.screen, let route = await Demo.seed(context) else { return }
         switch screen {
         case "detail", "detail-full", "detail-tap", "detail-ends":   tab = .routes; path.append(route)
-        case "navigate": trip.begin(route)
+        case "navigate": trip.begin(route, bike: route.bike, level: level)
         case "navigate-kit":   // a pass-by in the banner (v3 · 04)
-            trip.begin(route)
+            trip.begin(route, bike: route.bike, level: level)
             try? await Task.sleep(for: .seconds(3))
             var s = Sight(name: "Lorong Halus red bridge", category: "bridge", lat: 1.30, lon: 103.79)
             s.note = "Golden hour in 7 min, a good 2-minute photo stop"
             trip.recorder.passingSight = s
         case "navigate-crossing":   // a busy crossing 120 m on, under the turn
-            trip.begin(route)
+            trip.begin(route, bike: route.bike, level: level)
             try? await Task.sleep(for: .seconds(2))
             let at = Coord(lat: 1.30, lon: 103.79)
             trip.recorder.lineHazards = [(Hazard(kind: .crossing, name: "Portsdown Road", coord: at, roads: []), 120, at)]
             trip.recorder.checkAlarms(at: at.cl, speed: 5)
         case "finished":
-            trip.begin(route)
+            trip.begin(route, bike: route.bike, level: level)
             let plan = RoutePlan(polyline: route.polyline, steps: route.steps,
-                                 distance: route.distanceMeters, expected: route.currentExpectedSeconds,
+                                 distance: route.distanceMeters, expected: route.currentExpectedSeconds(for: route.bike, level: level),
                                  elevations: route.elevations)
             trip.finished = Demo.finishedRide(along: plan)
         default: break
