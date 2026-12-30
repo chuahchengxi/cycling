@@ -16,6 +16,8 @@ struct QuickRideView: View {
     @Environment(\.modelContext) private var context
     @Environment(Trip.self) private var trip
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var recent: [Route]
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var day = Closures.sg.startOfDay(for: Closures.now)
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     private var bike: BikeType { RiderProfile.decode(profileRaw)?.bike ?? .regular }
 
@@ -90,6 +92,8 @@ struct QuickRideView: View {
         // Ride over: back to this tab's start.
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .sensoryFeedback(.selection, trigger: mode)
+        .task(id: scenePhase) { try? await refreshRideDay($day) }
+        .onChange(of: day) { request = nil }
         .onChange(of: profileRaw) { request = nil }
         .onChange(of: query) { request = nil; if query.isEmpty { results = nil } }
         .task(id: [AnyHashable(query), AnyHashable(here.map { Coord($0) })]) { [query, here] in
@@ -138,6 +142,11 @@ struct QuickRideView: View {
     /// Nothing typed: draw your own, or ride a recent one again.
     private var start: some View {
         VStack(alignment: .leading, spacing: 14) {
+            RiderChoices(profile: Binding(
+                get: { RiderProfile.decode(profileRaw) ?? RiderProfile() },
+                set: { profileRaw = $0.encoded }
+            ), group: .context, contextTitle: "Anything special about today's ride?")
+            .id(day)
             KitButton(title: "Draw a route on the map", icon: "kit-icon-flag", style: .secondary) { drawing = true }
             if !recent.isEmpty {
                 KitHeader("Recent").padding(.top, 6)

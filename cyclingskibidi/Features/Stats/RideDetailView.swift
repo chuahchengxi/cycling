@@ -13,6 +13,7 @@ import MapKit
 
 struct RideDetailView: View {
     let ride: Ride
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
 
     var body: some View {
         List {
@@ -32,6 +33,9 @@ struct RideDetailView: View {
                         Text("Source: \(ride.source.rawValue)")
                             .font(.caption).foregroundStyle(KitColor.muted)
                             .accessibilityLabel("Source, \(ride.source.rawValue)")
+                        if let summary = RiderProfile.decode(profileRaw)?.contextSummary(on: ride.startedAt) {
+                            Text("That day: \(summary)").font(.subheadline)
+                        }
                     }
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
                         KitStat(value: Fmt.km(ride.distanceMeters), caption: "Distance")

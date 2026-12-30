@@ -64,6 +64,8 @@ struct RouteBuilderView: View {
     private var collapsed: PresentationDetent { .height(collapsedHeight) }
     /// The model's picks replaced the quick ones for the current line.
     @State private var kitByModel = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var day = Closures.sg.startOfDay(for: Closures.now)
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
 
     /// Search the bundled places, so a route can start from a name instead of a lucky tap.
@@ -119,6 +121,8 @@ struct RouteBuilderView: View {
             #if DEBUG
             .task { if Demo.screen == "builder-route", waypoints.isEmpty, let loop = PresetLoops.all.dropFirst().first { use(loop) } }
             #endif
+            .task(id: scenePhase) { try? await refreshRideDay($day) }
+            .onChange(of: day) { direct = nil; replan() }
             .onChange(of: profileRaw) { _, _ in direct = nil }   // today's context changes the direct line too
             .onChange(of: profileRaw) { _, _ in replan() }   // "For you" edits re-pick
         }
