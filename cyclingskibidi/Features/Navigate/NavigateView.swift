@@ -109,9 +109,9 @@ struct NavigateView: View {
             .overlay { tappedSightCard }
             .overlay(alignment: .bottom) { parkCard.padding(.bottom, clearance) }
             .overlay { arrivedCard }
+            .overlay(alignment: .bottom) { if placing { placementBar } }   // under the takeovers, or it covers their buttons
             .overlay { kitAlarm }
             .overlay { fallOverlay }
-            .overlay(alignment: .bottom) { if placing { placementBar } }
             .animation(.default, value: recorder.passingSight?.id)
             .animation(.default, value: tappedSight?.id)
             .animation(.default, value: placing)
@@ -144,6 +144,10 @@ struct NavigateView: View {
         .onChange(of: recorder.fallPhase) { _, phase in
             guard phase != .none else { return }
             pending = nil; placing = false; confirmEnd = false; ending = false   // the takeover must not sit under a form or question
+            showSheet = true   // placing had put the panel away; it's back after "I'm OK"
+        }
+        .onChange(of: recorder.alarm?.key) { _, key in
+            if key != nil { confirmEnd = false; ending = false }   // nor a warning under "End this ride?"
         }
         // The countdown's deadline lives on the recorder; the view just ticks it.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in

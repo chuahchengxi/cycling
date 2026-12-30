@@ -118,6 +118,7 @@ private struct SourceStep: View {
     }
 
     @State private var showingMap = false
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
     @State private var importingFile = false
     @State private var busy = false
     @State private var message: String?
@@ -173,7 +174,7 @@ private struct SourceStep: View {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.body)
-                    .frame(width: 24)
+                    .frame(width: iconWidth)
                     .foregroundStyle(KitColor.ink)
                 Text(title).font(.body)
                 Spacer(minLength: 4)
@@ -320,7 +321,7 @@ private struct RoutePreview: View {
     }
 
     private func save() {
-        let route = Route.make(name: editedName.isEmpty ? name : editedName,
+        let route = Route.make(name: editedName.trimmed.isEmpty ? name : editedName.trimmed,
                                mode: mode, waypoints: waypoints, plan: plan)
         route.scenicRaw = 0   // an imported ride is kept as ridden; re-plans don't bend it
         context.insert(route)

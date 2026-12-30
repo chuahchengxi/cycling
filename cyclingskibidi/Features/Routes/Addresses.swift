@@ -79,23 +79,26 @@ nonisolated enum Addresses {
         for s in streets {
             guard !Task.isCancelled else { return ([], false) }
             // Use up one street word per typed word; at most one is left, and it's the house number.
-            var free = s.words, left: [String] = []
+            var free = s.words, left: [String] = [], whole = true
             for w in typed {
                 let isNumber = w.first?.isNumber == true
-                if let i = free.firstIndex(where: { $0.full == w || $0.short == w })
-                    ?? (isNumber ? nil : free.firstIndex { $0.full.hasPrefix(w) }) { free.remove(at: i) } else { left.append(w) }
+                if let i = free.firstIndex(where: { $0.full == w || $0.short == w }) { free.remove(at: i) }
+                else if !isNumber, let i = free.firstIndex(where: { $0.full.hasPrefix(w) }) { free.remove(at: i); whole = false }
+                else { left.append(w) }
             }
+            // "East Coast Park" isn't East Coast Parkway: only whole words are an exact answer.
+            let part = !free.isEmpty || !whole
             guard left.count <= 1, left.allSatisfy({ $0.first?.isNumber == true }) else { continue }
             let all = houses(s)
             if let number = left.first?.uppercased() {
                 let same = all.filter { $0.number == number }
                 // "12" while still typing "123" (or 12A): the nearest few on that street.
                 for h in same.isEmpty ? Array(all.filter { $0.number.hasPrefix(number) }.prefix(3)) : same {
-                    found.append((sight(h, on: s), (same.isEmpty ? 2 : 0) + (free.isEmpty ? 0 : 1), Geo.distance(center, h.coordinate)))
+                    found.append((sight(h, on: s), (same.isEmpty ? 2 : 0) + (part ? 1 : 0), Geo.distance(center, h.coordinate)))
                 }
                 if same.isEmpty, free.isEmpty, let mid = middle(all, of: s) { found.append((mid, 4, 0)) }
             } else if let mid = middle(all, of: s) {
-                found.append((mid, free.isEmpty ? 0 : 3, Geo.distance(center, mid.coordinate)))
+                found.append((mid, !part ? 0 : free.isEmpty ? 1 : 3, Geo.distance(center, mid.coordinate)))
             }
         }
         let best = found.sorted { ($0.rank, $0.away) < ($1.rank, $1.away) }.prefix(limit)
@@ -156,6 +159,8 @@ nonisolated enum Addresses {
         assert(mixed.first?.name == block?.name, "an exact address comes before places")
         let mall = await Discovery.find("gardens by the bay", near: town)
         assert(mall.first?.category != "street", "a place's name still finds the place first")
+        let park = await Discovery.find("east coast park", near: town)
+        assert(park.first?.category == "park", "the park, not the expressway: \(park.prefix(3).map(\.name))")
         print("Addresses: \(streets.count) streets, first search \(ms) ms")
     }
     #endif

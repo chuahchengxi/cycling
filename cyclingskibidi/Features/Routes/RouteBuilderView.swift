@@ -41,7 +41,10 @@ struct RouteBuilderView: View {
     @State private var plannedScenic = Route.defaultScenic
     @State private var error: String?
     @State private var name = ""
+    /// Save tapped: the panel closes, then the screen asks for the name. A question on the panel would go when the phone turns.
     @State private var naming = false
+    @State private var askName = false
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 28
     @State private var planTask: Task<Void, Never>?
     /// Bumped on every replan; a background continuation only applies its result
     /// if this still matches, so a stale plan or sights fetch can never clobber
@@ -121,7 +124,12 @@ struct RouteBuilderView: View {
             .onDisappear { searchTask?.cancel() }
             .overlay(alignment: .top) { searchResults }
             // The panel is a native sheet: summary on top, drag up for Kit's places.
-            .mapPanel(isPresented: .constant(true)) { panelSheet }
+            .mapPanel(isPresented: Binding(get: { !naming }, set: { _ in }), onDismiss: { if naming { askName = true } }) { panelSheet }
+            .alert("Name this route", isPresented: $askName) {
+                TextField("Route name", text: $name)
+                Button("Save", action: save)   // leaves the screen, so the panel stays away
+                Button("Cancel", role: .cancel) { naming = false }
+            }
             .onChange(of: mode) { _, _ in replan() }
             #if DEBUG
             .task { if Demo.screen == "builder-route", waypoints.isEmpty, let loop = PresetLoops.all.dropFirst().first { use(loop) } }
@@ -314,11 +322,6 @@ struct RouteBuilderView: View {
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled()
         // Presented from the sheet: only the topmost sheet can present.
-        .alert("Name this route", isPresented: $naming) {
-            TextField("Route name", text: $name)
-            Button("Save", action: save)
-            Button("Cancel", role: .cancel) {}
-        }
         .alert("Couldn't route that leg", isPresented: .constant(error != nil)) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
@@ -536,14 +539,15 @@ struct RouteBuilderView: View {
                             Button { selectedSight = sight } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: Discovery.icon(for: sight.category).symbol)
-                                        .frame(width: 28).foregroundStyle(.secondary)
+                                        .frame(width: iconWidth).foregroundStyle(.secondary)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(sight.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                        Text(sight.name).font(.subheadline.weight(.semibold)).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                                         Text(sight.note ?? Discovery.icon(for: sight.category).label)
-                                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                                        if dynamicTypeSize.isAccessibilitySize { Text(Fmt.km(sight.offsetAlong)).font(.caption).foregroundStyle(.secondary) }   // beside it, the name has no room
                                     }
                                     Spacer(minLength: 8)
-                                    Text(Fmt.km(sight.offsetAlong)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    if !dynamicTypeSize.isAccessibilitySize { Text(Fmt.km(sight.offsetAlong)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                                 }
                                 .padding(.vertical, 10)
@@ -704,6 +708,7 @@ struct RouteBuilderView: View {
     }
 
     private func save() {
+        let name = name.trimmed
         let route = makeRoute(name: name.isEmpty ? "Route \(Date.now.formatted(date: .abbreviated, time: .shortened))" : name)
         context.insert(route)
         try? context.save()

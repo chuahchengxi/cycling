@@ -398,6 +398,11 @@ final class Ride {
 
 // MARK: - Formatting
 
+extension String {
+    /// A typed name without the spaces round it: one of only spaces is no name.
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
 enum Fmt {
     static func km(_ metres: Double) -> String {
         if metres < 1000 { return "\(Int(metres.rounded())) m" }

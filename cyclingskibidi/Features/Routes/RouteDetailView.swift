@@ -69,7 +69,9 @@ struct RouteDetailView: View {
     @State private var litNote: String?
     @State private var kitByModel = false
     /// Saving a quick route: it gets a name and joins Routes.
+    /// The brief closes first, then the screen asks: a question on the brief would go when the phone turns.
     @State private var naming = false
+    @State private var askName = false
     @State private var saveName = ""
     /// The title was tapped: where the route starts and ends, under the bar.
     @State private var showEnds = false
@@ -127,7 +129,7 @@ struct RouteDetailView: View {
                 MapTopBar(title: route.name, onBack: { backPending = true; sheetShown = false },
                           onTitle: { withAnimation(.snappy) { showEnds.toggle() } }, titleExpanded: showEnds) {
                     if route.isQuick {
-                        Button("Save") { saveName = ""; naming = true }
+                        Button("Save") { saveName = ""; naming = true; sheetShown = false }
                             .font(.headline).padding(.horizontal, 16).frame(minHeight: 48).mapGlass(.capsule)
                     }
                 }
@@ -176,6 +178,17 @@ struct RouteDetailView: View {
             guard route.mode != .fast, route.polyline.count > 1 else { return }
             await pick()
         }
+        .alert("Save this route", isPresented: $askName) {
+            TextField("Route name", text: $saveName)
+            Button("Save") {
+                let name = saveName.trimmed
+                route.name = name.isEmpty ? "Route \(route.createdAt.formatted(date: .abbreviated, time: .shortened))" : name
+                route.isQuick = false
+                try? context.save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("It moves from Quick routes to your Routes.") }
+        .onChange(of: askName) { if !askName { naming = false; sheetShown = true } }
         .mapPanel(isPresented: $sheetShown, onDismiss: {
             // Begin navigation only once the brief sheet is fully dismissed.
             // Presenting the navigate cover while this sheet is still up is the
@@ -186,6 +199,7 @@ struct RouteDetailView: View {
                 else { sheetShown = true }
             }
             if backPending { backPending = false; dismiss() }
+            else if naming { askName = true }
         }) {
             SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote,
                       startStatus: startStatus, bike: profile.bike, restLevel: level,
@@ -203,16 +217,6 @@ struct RouteDetailView: View {
                 Button("Ride anyway") { start() }
                 Button("Cancel", role: .cancel) {}
             }
-            // Presented from the brief: only the topmost sheet can present.
-            .alert("Save this route", isPresented: $naming) {
-                TextField("Route name", text: $saveName)
-                Button("Save") {
-                    route.name = saveName.isEmpty ? "Route \(route.createdAt.formatted(date: .abbreviated, time: .shortened))" : saveName
-                    route.isQuick = false
-                    try? context.save()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("It moves from Quick routes to your Routes.") }
             // From the brief: only the topmost sheet can present another.
             .sheet(item: $detailSight) { SightSheet(sight: $0) }
             .presentationDetents([lowDetent, .large], selection: $detent)

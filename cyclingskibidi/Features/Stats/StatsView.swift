@@ -144,7 +144,7 @@ struct StatsView: View {
 
     /// Distance summed per calendar day, for the heatmap. All rides: the grid is always 20 weeks.
     private var daily: [(day: Date, km: Double)] {
-        let cal = Calendar.current
+        let cal = Closures.sg
         let grouped = Dictionary(grouping: rides) { cal.startOfDay(for: $0.startedAt) }
         return grouped
             .map { (day: $0.key, km: $0.value.reduce(0) { $0 + $1.distanceKM }) }
@@ -153,7 +153,7 @@ struct StatsView: View {
 
     /// Twenty weeks of square cells, ending today, so the grid reads like the board.
     private var heatDays: [(day: Date, km: Double)] {
-        let cal = Calendar.current
+        let cal = Closures.sg
         let today = cal.startOfDay(for: .now)
         let byDay = Dictionary(uniqueKeysWithValues: daily.map { ($0.day, $0.km) })
         return (0..<140).compactMap { offset in
