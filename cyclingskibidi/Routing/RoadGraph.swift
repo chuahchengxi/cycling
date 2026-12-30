@@ -310,6 +310,10 @@ nonisolated struct RoadGraph: Sendable {
     /// ponytail: tuned on 411 test trips; tune against real rides.
     static let footpathFactor: Float = 1.3
 
+    /// Kids' bikes, and "With kids" or "Keep it quiet": how much dearer a big road gets.
+    /// ponytail: tuned on the test trips; tune against real rides.
+    static let avoidBigRoads: Float = 2
+
     private func allows(_ bike: BikeType, _ e: Int) -> Bool { bike.allowed(flags[e], cls: cls[e]) }
 
     /// Charge entry into a zone, including edges that pass through without a node inside.
@@ -346,17 +350,18 @@ nonisolated struct RoadGraph: Sendable {
     /// A* from the node nearest `a` to the node nearest `b`; the line runs from
     /// `a` itself to `b` itself. nil when either end is off the network or the
     /// two aren't connected on ways `bike` may legally use.
+    /// `bigRoads` (at least 1) makes tertiary roads and up that much dearer; they're still used when they're the only way.
     /// `scenic` nodes (with `scenicStrength` 0…1) make edges between two of them cheaper,
     /// as `PCNGraph.scenic` does; the heuristic is scaled to match.
     func route(_ a: Coord, _ b: Coord, profile: Profile, closed: [NoGoCircle] = [], walk: [NoGoCircle] = [],
-               scenic: Set<Int32> = [], scenicStrength: Double = 0, bike: BikeType = .regular, lit: Bool = false,
+               scenic: Set<Int32> = [], scenicStrength: Double = 0, bike: BikeType = .regular, lit: Bool = false, bigRoads: Float = 1,
                preferShelter: Bool = ShelterPreference.enabled) -> [Coord]? {
         guard let s = nearest(a, bike: bike, avoiding: closed),
               let t = nearest(b, bike: bike, avoiding: closed) else { return nil }
         let extra = penalties(closed: closed, walk: walk)
         func search(_ start: Int, _ end: Int) -> [Coord]? {
             path(from: start, to: end, profile: profile, extra: extra, scenic: scenic, scenicStrength: scenicStrength,
-                 bike: bike, lit: lit, preferShelter: preferShelter).map { [a] + $0 + [b] }
+                 bike: bike, lit: lit, bigRoads: bigRoads, preferShelter: preferShelter).map { [a] + $0 + [b] }
         }
         if let line = search(s, t) { return line }
         // Keep working island routes. Retry both ends just once on the mainland.
@@ -373,11 +378,12 @@ nonisolated struct RoadGraph: Sendable {
     }
 
     private func path(from s: Int, to t: Int, profile: Profile, extra: (nodes: [Int32: Float], edges: [Int: Float]),
-                      scenic: Set<Int32>, scenicStrength: Double, bike: BikeType, lit: Bool, preferShelter: Bool) -> [Coord]? {
+                      scenic: Set<Int32>, scenicStrength: Double, bike: BikeType, lit: Bool, bigRoads: Float, preferShelter: Bool) -> [Coord]? {
         if s == t { return [coord(s)] }
         let pretty = scenic.isEmpty ? Float(1) : Float(1 - PCNGraph.maxScenicDiscount * min(max(scenicStrength, 0), 1))
-        // PABs mostly ride on roads: paths cost a little more than any road below trunk.
-        let factors = bike.prefersRoads ? [1.25, 1.3, 1.0, 1.0, 1.0, 1.05, 1.2] : profile.factors
+        // PABs in a hurry ride on roads: paths cost a little more than any road below trunk.
+        var factors = bike.prefersRoads && profile == .fast ? [1.25, 1.3, 1.0, 1.0, 1.0, 1.05, 1.2] : profile.factors
+        for big in 3..<factors.count { factors[big] *= bigRoads }
         let coverFactor: Float = preferShelter ? 0.70 : (profile == .walk ? 0.85 : 1)
         let minFactor = (factors.min() ?? 1) * pretty * coverFactor
         let tl = Float(lat[t]) / 1e6, to0 = Float(lon[t]) / 1e6
@@ -470,6 +476,35 @@ extension RoadGraph {
         assert(g.route(p[5], p[6], profile: .fast) == [p[5], p[5], p[6], p[6]], "stay on the island")
     }
 
+    private static func selfCheckWeights() {
+        // A to B: straight on a big road, or round by a quieter way through C.
+        func toy(road: UInt8, metres: UInt16, quiet: UInt8, half: UInt16) -> (big: [Coord], quiet: [Coord], graph: RoadGraph)? {
+            var d = Data("RDG2".utf8)
+            func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
+            put([UInt32(3), 6])
+            put([Int32(1_300_000), 1_300_000, 1_301_000])
+            put([Int32(103_800_000), 103_804_000, 103_802_000])
+            put([UInt32(0), 2, 4, 6]); put([UInt32(1), 2, 0, 2, 0, 1])
+            put([metres * 2, half * 2, metres * 2, half * 2, half * 2, half * 2])
+            put([road, quiet, road, quiet, quiet, quiet]); put([UInt8](repeating: 0, count: 6))
+            guard let g = RoadGraph(data: d) else { return nil }
+            let a = g.coord(0), b = g.coord(1)
+            return ([a, a, b, b], [a, a, g.coord(2), b, b], g)
+        }
+        guard let pab = toy(road: 5, metres: 1000, quiet: 0, half: 600), let kids = toy(road: 3, metres: 1000, quiet: 2, half: 1000) else {
+            return assertionFailure("toy road graph did not load")
+        }
+        func way(_ t: (big: [Coord], quiet: [Coord], graph: RoadGraph), _ p: Profile, _ bike: BikeType = .regular, big: Float = 1) -> [Coord]? {
+            t.graph.route(t.big[0], t.big[3], profile: p, bike: bike, bigRoads: big)
+        }
+        assert(way(pab, .fast, .pab) == pab.big, "a power-assisted bike in Fast keeps to the road")
+        assert(way(pab, .quiet, .pab) == pab.quiet, "in Moderate it takes the cycling path")
+        assert(way(kids, .quiet) == kids.big, "twice as far is too far just to miss a small main road")
+        assert(way(kids, .quiet, big: 4) == kids.quiet, "but not when big roads are to be avoided")
+        guard let only = toy(road: 6, metres: 1000, quiet: 6, half: 1000) else { return }
+        assert(way(only, .quiet, big: 4) == only.big, "a big road is still ridden when it's the only way")
+    }
+
     private static func selfCheckClosures() {
         // A–B is 890 m long. A–C–D–B runs parallel 56 m away.
         var d = Data("RDG2".utf8)
@@ -504,6 +539,7 @@ extension RoadGraph {
         #if DEBUG
         selfCheckSnaps()
         selfCheckClosures()
+        selfCheckWeights()
         #endif
         let pts: [(Int32, Int32)] = [(1_300_000, 103_800_000), (1_300_000, 103_801_000), (1_300_500, 103_800_500)]
         // (from, to, half-metres, cls, flags), sorted by from

@@ -101,6 +101,8 @@ enum Routing {
         var (closed, walk) = Closures.activeCircles()
         closed += Closures.marked.filter { $0.isActive(on: Closures.now) }.flatMap(\.noGoCircles) + closures
         let roads = await RoadNetwork.graph()
+        // Kids' bikes stay off big roads in every mode; "With kids" and "Keep it quiet" do too, except in Fast.
+        let bigRoads = bike == .kids || mode != .fast && !context.isDisjoint(with: [.kids, .quiet]) ? RoadGraph.avoidBigRoads : 1
         var poly: [Coord]
         var straight: [[Coord]]? = nil   // what to test for no-bike crossings; nil = the off segments
         switch mode {
@@ -108,7 +110,7 @@ enum Routing {
             let (line, off, legs) = await Task.detached { [closed, walk] in
                 var line: [Coord] = [], off: [[Coord]] = [], legs: [[Coord]] = []
                 for (a, b) in zip(waypoints, waypoints.dropFirst()) {
-                    var leg = roads?.route(a, b, profile: .fast, closed: closed, walk: walk, bike: bike, lit: lit) ?? []
+                    var leg = roads?.route(a, b, profile: bike == .kids ? .quiet : .fast, closed: closed, walk: walk, bike: bike, lit: lit, bigRoads: bigRoads) ?? []
                     if leg.count < 2 { leg = [a, b]; off.append(leg) }
                     legs.append(leg)
                     if !line.isEmpty { leg.removeFirst() }
@@ -142,13 +144,13 @@ enum Routing {
             let result = await PCNRouting.stitched(
                 waypoints: waypoints, graph: graphs[0], base: base, fallbacks: Array(graphs.dropFirst()), closed: closed, avoid: avoid,
                 gap: { [closed, walk] a, b in
-                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, bike: bike, lit: lit) else { return [a, b] }
+                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, bike: bike, lit: lit, bigRoads: bigRoads) else { return [a, b] }
                     // A short stub can bend at most a few metres: not worth two more searches.
                     guard !roadPretty.isEmpty, (Geo.cumulative(plain.coordinates).last ?? 0) > 200 else { return plain }
                     // Scenic road legs keep the same +30 % cap, falling back to half strength, then plain.
                     let cap = PCNGraph.maxDetourRatio * (Geo.cumulative(plain.coordinates).last ?? 0)
                     for k in [s, s / 2] {
-                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k, bike: bike, lit: lit),
+                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k, bike: bike, lit: lit, bigRoads: bigRoads),
                            (Geo.cumulative(r.coordinates).last ?? 0) <= cap { return r }
                     }
                     return plain
