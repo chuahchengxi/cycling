@@ -123,6 +123,11 @@ struct NavigateView: View {
                 if recorder.kitNote == note { recorder.dismissKitNote() }
             }
         }
+        // The banner shows it; VoiceOver hears it once per approach.
+        .onChange(of: recorder.crossingAhead?.key) {
+            guard let c = recorder.crossingAhead else { return }
+            UIAccessibility.post(notification: .announcement, argument: "\(c.title) \(c.detail)")
+        }
         // A ride keeps the screen awake, so the HELP screen is there when someone picks the phone up.
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: recorder.fallPhase) { _, phase in
@@ -174,6 +179,7 @@ struct NavigateView: View {
         BannerMessage.pick(failure: recorder.rerouteFailure, blocked: recorder.rerouteBlockedReason,
                            walking: recorder.walkingThrough,
                            hazard: recorder.alarm == nil ? recorder.nearHazard : nil,   // the takeover replaces it
+                           crossing: recorder.crossingAhead,
                            sunset: sunsetBanner,
                            passing: recorder.passingSight,
                            kit: recorder.kitNote)
@@ -561,7 +567,7 @@ struct PassBySightCard: View {
 
 /// The Kit message that slides into the guidance banner. One at a time, most urgent first.
 nonisolated struct BannerMessage: Equatable {
-    enum Kind: Equatable { case failure, blocked, walking, hazard, kit, sunset, passing }
+    enum Kind: Equatable { case failure, blocked, walking, hazard, crossing, kit, sunset, passing }
     let kind: Kind
     let label: String
     let text: String
@@ -573,7 +579,7 @@ nonisolated struct BannerMessage: Equatable {
     /// Pass-bys hide on their own after this long (the pixel bar shows time left); warnings stay.
     static let passingSeconds = 8.0
 
-    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
+    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, crossing: KitAlarm? = nil, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
         if let failure { return .init(kind: .failure, label: "Kit · no way round", text: failure) }
         if let blocked {
             return .init(kind: .blocked, label: "Kit · keeping you off the expressway",
@@ -588,6 +594,9 @@ nonisolated struct BannerMessage: Equatable {
         if let hazard {
             let note = hazard.note.isEmpty ? "Slow down and go carefully." : hazard.note
             return .init(kind: .hazard, label: "Kit · \(hazard.kind.rawValue) in \(Fmt.km(hazard.distance))", text: note)
+        }
+        if let crossing {   // under the turn, which stays readable
+            return .init(kind: .crossing, label: "Kit · in \(Fmt.km(crossing.distance))", text: "\(crossing.title.hasSuffix(".") ? crossing.title : crossing.title + ".") \(crossing.detail)")
         }
         if let kit { return .init(kind: .kit, label: "Kit · found it", text: kit) }
         if sunset { return .init(kind: .sunset, label: "Kit · sunset", text: "Sunset: lights on, white at the front and red at the back.") }
@@ -606,6 +615,11 @@ nonisolated struct BannerMessage: Equatable {
         assert(pick(failure: nil, blocked: "y", walking: "z", hazard: hazard, passing: sight)?.kind == .blocked, "then the blocked reroute")
         assert(pick(failure: nil, blocked: nil, walking: "Henderson Waves", hazard: hazard, passing: sight)?.headline == "Walk your bike")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: sight)?.kind == .hazard, "a hazard beats a pass-by")
+        let crossing = KitAlarm(key: "x", kind: .crossing, title: "Busy crossing ahead: no lights", detail: "Slow down and look both ways.", distance: 50, coordinate: Coord(lat: 1.3, lon: 103.8))
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, crossing: crossing, passing: sight)?.kind == .hazard, "a marked hazard beats a crossing")
+        let c = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, crossing: crossing, sunset: true, passing: sight, kit: "x")
+        assert(c?.kind == .crossing && c?.text == "Busy crossing ahead: no lights. Slow down and look both ways.", "a crossing beats Kit's chat")
+        assert(c?.headline == nil && c?.subtitle == nil, "the next turn stays readable under a crossing")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: nil)?.text == "Slow down and go carefully.")
         let p = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight)
         assert(p?.kind == .passing && p?.mood == .happy && p?.text == "Red bridge", "pass-by: happy Kit, the place's name")

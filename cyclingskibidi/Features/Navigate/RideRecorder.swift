@@ -144,6 +144,9 @@ final class RideRecorder {
     static let dismountRadius = 30.0
     /// The first warning (sound + haptic) for an alarm still `warnDistance` away.
     var onAlarmWarn: ((KitAlarm) -> Void)?
+    /// The next busy crossing, zone or ramp within `warnDistance` along the line. These never take
+    /// over the screen, so the banner shows them, whatever the sound and speech settings.
+    private(set) var crossingAhead: KitAlarm?
 
     // Night (plan 10): dark from sunset to sunrise, worked out on the phone.
     private(set) var isDark = false
@@ -222,8 +225,13 @@ final class RideRecorder {
     private(set) var walkLeg: WalkLeg?
     private(set) var arrived = false
     private var parkAnnounced = false
+    /// Bumped when the ride or stage changes: a plan asked for before that is dropped when it arrives.
+    private var planToken = 0
+    private func dropPendingPlans() { planToken += 1; rerouting = false }
     /// Re-plans the walk when the rider strays off it; a seam for the checks.
     var walkReplan: (Coord, Coord) async -> [Coord]? = { await RoadNetwork.walk($0, $1) }
+    /// Plans a new bike route through these pins, round these circles; a seam for the checks. nil = the real planner.
+    var bikeReplan: (([Coord], [NoGoCircle]) async -> RoutePlan?)?
     /// The walk line changed (a walk re-plan), for the map.
     var onWalkLine: (([Coord]) -> Void)?
     static let parkRadius = 30.0, arriveRadius = 20.0
@@ -236,6 +244,7 @@ final class RideRecorder {
     // MARK: - Lifecycle
 
     func load(route: Route) {
+        dropPendingPlans()
         polyline = route.polyline.coordinates
         cumulative = Geo.cumulative(polyline)
         steps = route.steps
@@ -258,7 +267,7 @@ final class RideRecorder {
         rerouteFailure = nil; rerouteBlockedReason = nil
         nearHazard = nil
         warnedHazards.removeAll()
-        obstacleAlarm = nil; warnedAlarms = []; shownAlarms = []
+        obstacleAlarm = nil; crossingAhead = nil; warnedAlarms = []; shownAlarms = []
         refreshAlarmZones()
         sunsetNudged = false
         walkLeg = route.walkLeg; stage = .riding; arrived = false; parkAnnounced = false
@@ -269,6 +278,7 @@ final class RideRecorder {
     func startWalking() {
         guard stage == .riding, let leg = walkLeg else { return }
         stage = .walking
+        dropPendingPlans()
         clearAutoPause()
         endFall(stopMonitor: true)
         useWalkLine(leg.polyline, steps: leg.steps)
@@ -276,7 +286,7 @@ final class RideRecorder {
         plannedDuration = leg.distance / (5000.0 / 3600)
         rollingSpeed = 0
         sights = []; passingSight = nil
-        nearHazard = nil; obstacleAlarm = nil; noBikeAhead = nil; walkingThrough = nil
+        nearHazard = nil; obstacleAlarm = nil; crossingAhead = nil; noBikeAhead = nil; walkingThrough = nil
         footpaths = []; walkZones = []; alarmZones = []; lineHazards = []
     }
 
@@ -317,11 +327,14 @@ final class RideRecorder {
     private func replanWalk(from fix: CLLocationCoordinate2D, to destination: Coord) {
         guard !rerouting else { return }
         rerouting = true
+        let token = planToken
         Task { [weak self] in
             guard let self else { return }
-            defer { self.rerouting = false }
-            guard let line = await self.walkReplan(Coord(fix), destination), line.count > 1, self.stage == .walking else { return }
-            self.useWalkLine(line, steps: PCNRouting.steps(from: line, roads: await RoadNetwork.walkGraph()))
+            defer { if token == self.planToken { self.rerouting = false } }
+            guard let line = await self.walkReplan(Coord(fix), destination), line.count > 1 else { return }
+            let roads = await RoadNetwork.walkGraph()
+            guard token == self.planToken else { return }
+            self.useWalkLine(line, steps: PCNRouting.steps(from: line, roads: roads))
             self.onWalkLine?(line)
         }
     }
@@ -406,6 +419,8 @@ final class RideRecorder {
     func finish() -> Ride {
         task?.cancel(); task = nil
         phase = .finished
+        dropPendingPlans()
+        crossingAhead = nil
         clearAutoPause()
         endFall(stopMonitor: true)
         speaker.stop()
@@ -441,6 +456,7 @@ final class RideRecorder {
 
     func reset() {
         task?.cancel(); task = nil
+        dropPendingPlans()
         phase = .idle
         clearAutoPause()
         latestGPS = nil
@@ -455,7 +471,7 @@ final class RideRecorder {
         rerouteFailure = nil; rerouteBlockedReason = nil; kitNote = nil
         noBikeAhead = nil; silencedNoBike = []; walkingThrough = nil; entranceLast = [:]; entranceAlarmed = []; noBikeLastFix = nil
         nearHazard = nil; warnedHazards.removeAll()
-        obstacleAlarm = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []
+        obstacleAlarm = nil; crossingAhead = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []
         // A ride cannot inherit the previous ride's pace or distance.
         rollingSpeed = 0; lastRecorded = nil; offRouteStreak = 0
         stage = .riding; walkLeg = nil; arrived = false; parkAnnounced = false
@@ -846,6 +862,12 @@ final class RideRecorder {
                                        distance: Geo.distance(fix, x.at.cl), coordinate: x.at, radius: dismount ? Self.dismountRadius : 0))
         }
         for c in candidates where c.distance > Self.alarmRearm { warnedAlarms.remove(c.key); shownAlarms.remove(c.key) }
+        // Measured along the line, so the way back past a crossing doesn't count as near it. Off the line there's nothing to measure.
+        crossingAhead = offRouteStreak > 0 ? nil : lineHazards.first {
+            !$0.hazard.mustWalk && !silencedAlarms.contains($0.hazard.key)
+                && $0.along >= distanceAlong - Self.awayMetres && $0.along - distanceAlong <= Self.warnDistance
+        }.map { KitAlarm(key: $0.hazard.key, kind: .crossing, title: $0.hazard.title, detail: $0.hazard.rideDetail,
+                         distance: max(0, $0.along - distanceAlong), coordinate: $0.at) }
 
         if let showing = obstacleAlarm {
             guard let now = candidates.first(where: { $0.key == showing.key }) else { obstacleAlarm = nil; return }
@@ -902,20 +924,29 @@ final class RideRecorder {
 
     private static func key(_ h: Obstacle) -> String { "\(h.latitude),\(h.longitude),\(h.reportedAt.timeIntervalSince1970)" }
 
+    /// Every bike reroute plans here, with the ride's own settings. nil when there's no way.
+    private func planBike(through pins: [Coord], avoiding nogo: [NoGoCircle] = []) async -> RoutePlan? {
+        let profile = loadProfile()
+        let plan = if let bikeReplan { await bikeReplan(pins, nogo) } else {
+            try? await Routing.plan(through: pins, mode: mode, closures: nogo, context: profile.today, scenic: scenic, bike: profile.bike)
+        }
+        return plan.flatMap { $0.polyline.isEmpty ? nil : $0 }
+    }
+
     /// `manual`: the rider asked for a way round, so a failed plan must say so (automatic ones stay quiet).
     private func markOffRoute(from fix: CLLocationCoordinate2D, manual: Bool = false) {
         offRoute = true
         guard !pinsAhead.isEmpty, !rerouting else { return }
         rerouting = true
-        let ahead = pinsAhead
+        let ahead = pinsAhead, token = planToken
         Task { [weak self] in
-            defer { self?.rerouting = false }
+            guard let self else { return }
             // Routing.plan always avoids every "Path closed" the rider has marked.
-            guard let plan = try? await Routing.plan(through: [Coord(fix)] + ahead, mode: self?.mode ?? .moderate,
-                                                      context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0,
-                                                      bike: self?.loadProfile().bike ?? .regular),
-                  !plan.polyline.isEmpty, let self else {
-                if manual { self?.rerouteFailed("Couldn't find a way round from here. Keep to your route and go carefully.") }
+            let found = await self.planBike(through: [Coord(fix)] + ahead)
+            guard token == self.planToken else { return }
+            self.rerouting = false
+            guard let plan = found else {
+                if manual { self.rerouteFailed("Couldn't find a way round from here. Keep to your route and go carefully.") }
                 return
             }
             _ = self.applyReroute(plan)
@@ -939,14 +970,14 @@ final class RideRecorder {
         guard !rerouting else { rerouteFailure = "Already finding a new route. Try again in a moment."; return }
         rerouteFailure = nil
         rerouting = true
-        let ahead = (via.map { [$0] } ?? []) + pinsAhead
+        let ahead = (via.map { [$0] } ?? []) + pinsAhead, token = planToken
         Task { [weak self] in
-            defer { self?.rerouting = false }
-            guard let plan = try? await Routing.plan(through: [Coord(start)] + ahead, mode: self?.mode ?? .moderate,
-                                                      closures: nogo, context: self?.loadProfile().today ?? [], scenic: self?.scenic ?? 0,
-                                                      bike: self?.loadProfile().bike ?? .regular),
-                  !plan.polyline.isEmpty, let self else {
-                self?.rerouteFailure = failure + "."
+            guard let self else { return }
+            let found = await self.planBike(through: [Coord(start)] + ahead, avoiding: nogo)
+            guard token == self.planToken else { return }
+            self.rerouting = false
+            guard let plan = found else {
+                self.rerouteFailure = failure + "."
                 return
             }
             // On route, so a refused reroute isn't "turn back": say there's no safe way round.
@@ -1215,6 +1246,20 @@ final class RideRecorder {
                "a dismount point takes over: \(String(describing: r.alarm))")
         r.dismissAlarm()
 
+        // ...and shows on screen, with no callback and no speech, until it's behind.
+        r.reset(); r.onAlarmWarn = nil
+        r.polyline = [south(0), south(-1000)]; r.cumulative = Geo.cumulative(r.polyline)
+        r.lineHazards = [(cross, 300, cross.coord)]
+        r.follow(south(-40))
+        assert(r.crossingAhead == nil, "260 m before a crossing is too early")
+        r.follow(south(-250))
+        assert(r.crossingAhead?.key == cross.key && abs((r.crossingAhead?.distance ?? 0) - 50) < 1,
+               "50 m before a crossing it's on screen: \(String(describing: r.crossingAhead))")
+        r.follow(south(-330))
+        assert(r.crossingAhead == nil, "30 m past, it's gone")
+        r.follow(south(-250)); r.phase = .running; _ = r.finish()
+        assert(r.crossingAhead == nil, "a finished ride shows no crossing")
+
         // A hazard on a parallel path 90 m off the line doesn't take over; on the line it does.
         let east = 90 * metre / cos(1.3 * .pi / 180)
         let r5 = RideRecorder(); r5.hazards = [pothole]
@@ -1389,6 +1434,55 @@ final class RideRecorder {
         r.reset()
         assert(r.stage == .riding && !r.arrived && r.walkLeg == nil, "reset clears the walk")
         print("RideRecorder walk check passed")
+    }
+
+    /// A route asked for by one ride or stage must never land on the next (late reroutes).
+    static func selfCheckLateReroutes() async {
+        let m = 1 / PCNGraph.metresPerDegree
+        func at(_ north: Double, east: Double = 0) -> Coord { Coord(lat: 1.30 + north * m, lon: 103.80 + east * m) }
+        func ride(_ north: Double) -> Route {
+            var plan = RoutePlan(); plan.polyline = [at(north), at(north + 1000)]; plan.distance = 1000
+            plan.walk = WalkLeg(parking: ParkingSpot(name: "Racks", lat: at(north + 1000).lat, lon: 103.80, racks: 8, sheltered: true),
+                                destination: at(north + 1300), destinationName: "Cafe", polyline: [at(north + 1000), at(north + 1300)], steps: [], distance: 300)
+            return Route.make(name: "t", mode: .fast, waypoints: [at(north), at(north + 1000)], plan: plan)
+        }
+        var late = RoutePlan(); late.polyline = [at(0, east: 500), at(1000, east: 500)]
+        for found in [late, nil] {
+            for next in ["walk", "reset", "load"] {
+                for ask in ["water", "off route"] {
+                    let r = RideRecorder(); r.startSensors = { _ in }; r.loadProfile = { RiderProfile() }; r.saveProfile = { _ in }
+                    var answers: [CheckedContinuation<RoutePlan?, Never>] = []
+                    r.bikeReplan = { _, _ in await withCheckedContinuation { answers.append($0) } }
+                    r.load(route: ride(0)); r.location = at(900).cl
+                    func start() { if ask == "water" { r.reroute(avoiding: [], via: at(500, east: 500)) } else { r.markOffRoute(from: at(900).cl, manual: true) } }
+                    start()
+                    while answers.count < 1 { await Task.yield() }
+                    switch next { case "walk": r.startWalking(); case "reset": r.reset(); r.load(route: ride(5000)); default: r.load(route: ride(5000)) }
+                    let line = r.polyline.map(\.latitude), pins = r.pinsAhead
+                    assert(!r.rerouting, "\(next) must free the recorder to plan again")
+                    // A second request in the new ride must not be unlocked by the first one's answer.
+                    if next != "walk" { start(); while answers.count < 2 { await Task.yield() } }
+                    answers[0].resume(returning: found)
+                    try? await Task.sleep(for: .milliseconds(20))
+                    assert(r.polyline.map(\.latitude) == line && r.pinsAhead == pins && r.rerouteFailure == nil,
+                           "a late answer (\(ask), then \(next)) changed the new line")
+                    assert(r.rerouting == (next != "walk"), "a late answer unlocked the new ride's own reroute")
+                    if answers.count > 1 { answers[1].resume(returning: found); try? await Task.sleep(for: .milliseconds(20)); assert(!r.rerouting && (r.polyline.map(\.latitude) != line) == (found != nil), "the current request still lands") }
+                }
+            }
+        }
+        // The same for a walk re-plan.
+        let r = RideRecorder(); r.startSensors = { _ in }; r.loadProfile = { RiderProfile() }
+        var answer: CheckedContinuation<[Coord]?, Never>?
+        r.walkReplan = { _, _ in await withCheckedContinuation { answer = $0 } }
+        r.load(route: ride(0)); r.startWalking(); r.replanWalk(from: at(1100).cl, to: at(1300))
+        while answer == nil { await Task.yield() }
+        r.load(route: ride(5000)); r.startWalking()
+        let line = r.polyline.map(\.latitude)
+        answer?.resume(returning: [at(0), at(1300)])
+        try? await Task.sleep(for: .milliseconds(20))
+        assert(r.polyline.map(\.latitude) == line, "a late walk re-plan replaced the next ride's walk")
+        print("Late reroutes check passed")
     }
 
     private static func selfCheckRecording() {

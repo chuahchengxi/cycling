@@ -101,6 +101,7 @@ struct cyclingskibidiApp: App {
             Task { await RoadNetwork.selfCheckLTAPaths() },
             Task { await ParkAndWalk.selfCheck() },
             Task { await RideRecorder.selfCheckWalk() },
+            Task { await RideRecorder.selfCheckLateReroutes() },
             Task { await KitModel.selfCheck() },
             Task { await Routing.selfCheckNoBike() },
             Task { await RestStops.selfCheckReal() },
