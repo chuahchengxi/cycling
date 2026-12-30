@@ -28,10 +28,7 @@ struct QuickRideView: View {
     @State private var showingInterests = false
     @State private var showingMarks = false
     @State private var showingSettings = false
-
-    private var results: [Sight] {
-        query.isEmpty ? [] : Discovery.search(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
-    }
+    @State private var results: [Sight]?
 
     var body: some View {
         ScrollView {
@@ -46,7 +43,13 @@ struct QuickRideView: View {
                 Text(mode.subtitle).font(.footnote).foregroundStyle(KitColor.muted)
                     .contentTransition(.opacity)
 
-                if query.isEmpty { start.transition(appear) } else { found.transition(appear) }
+                if query.isEmpty {
+                    start.transition(appear)
+                } else if let results {
+                    found(results).transition(appear)
+                } else {
+                    ProgressView("Searching…")
+                }
             }
             .padding(20)
             .padding(.bottom, 60)   // keep the last row clear of the glass tab bar
@@ -72,7 +75,13 @@ struct QuickRideView: View {
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .sensoryFeedback(.selection, trigger: mode)
         .onChange(of: profileRaw) { request = nil }
-        .onChange(of: query) { request = nil }
+        .onChange(of: query) { request = nil; if query.isEmpty { results = nil } }   // the old list stays until the new one lands
+        .task(id: [AnyHashable(query), AnyHashable(here.map { Coord($0) })]) { [query, here] in
+            guard !query.isEmpty else { return }
+            let hits = await Discovery.searchPlaces(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
+            guard !Task.isCancelled, query == self.query else { return }
+            results = hits
+        }
         .onDisappear { request = nil }
         .sheet(item: $request, onDismiss: openPending) { ride in
             QuickRideComparison(request: ride) { waypoints, selected, plan in
@@ -98,7 +107,11 @@ struct QuickRideView: View {
         #if DEBUG
         .onAppear { if Demo.screen == "ride-search" { query = "park" } else if Demo.screen == "ride-search-parking" { query = "bike parking" } }
         // -demo:ride-park[-full]: plan a park-and-walk trip to Chinatown MRT, walking to an exit (set the sim location first).
-        .onAppear { if Demo.screen?.hasPrefix("ride-park") == true, let s = Discovery.search("Chinatown", near: .init(latitude: 1.2847, longitude: 103.8443)).first(where: { $0.category == "station" }) { go(to: s) } }
+        .task {
+            guard Demo.screen?.hasPrefix("ride-park") == true else { return }
+            let hits = await Discovery.searchPlaces("Chinatown", near: .init(latitude: 1.2847, longitude: 103.8443))
+            if !Task.isCancelled, let s = hits.first(where: { $0.category == "station" }) { go(to: s) }
+        }
         #endif
     }
 
@@ -124,8 +137,9 @@ struct QuickRideView: View {
     }
 
     /// Search results, each dropping in just after the one above.
-    private var found: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private func found(_ results: [Sight]) -> some View {
+        let ids = results.map(\.id)
+        return VStack(alignment: .leading, spacing: 12) {
             KitHeader("From your location")
             if results.isEmpty {
                 KitBubble(label: "Kit · Nothing yet", text: "I don't know a place called \u{201C}\(query)\u{201D}. Try a park, a hawker centre or an MRT station.", mood: .alarmed)
@@ -141,7 +155,7 @@ struct QuickRideView: View {
                 }
                 .buttonStyle(.kitPress)
                 .transition(appear)
-                .animation(.snappy.delay(reduceMotion ? 0 : Double(min(i, 8)) * 0.03), value: results.map(\.id))
+                .animation(.snappy.delay(reduceMotion ? 0 : Double(min(i, 8)) * 0.03), value: ids)
             }
         }
     }

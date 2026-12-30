@@ -224,14 +224,27 @@ nonisolated enum Discovery {
         return picked.map { sights[$0] }.sorted { $0.offsetAlong < $1.offsetAlong }
     }
 
+    static func prepareSearch() {
+        _ = searchIndex
+    }
+
+    // A first query can arrive while the launch task is still building the index.
+    @concurrent nonisolated static func searchPlaces(_ query: String, near center: CLLocationCoordinate2D,
+                                                    within metres: Double = .infinity, leisureOnly: Bool = false) async -> [Sight] {
+        search(query, near: center, within: metres, leisureOnly: leisureOnly)
+    }
+
     /// Places whose name or category matches every word of `query`, nearest `center` first.
     /// `leisureOnly` limits it to sights (the taste panel); place search uses everything.
-    static func search(_ query: String, near center: CLLocationCoordinate2D, within metres: Double = .infinity,
-                       leisureOnly: Bool = false, in places: [Sight]? = nil, limit: Int = 20) -> [Sight] {
+    private static func search(_ query: String, near center: CLLocationCoordinate2D, within metres: Double = .infinity,
+                               leisureOnly: Bool = false, in places: [Sight]? = nil, limit: Int = 20) -> [Sight] {
+        assert(!Thread.isMainThread, "Place search must run off the main thread")
         let folded = searchWords(query).map(fold)
         // 604 station exits would bury "Chinatown" (the station) under its own exits: only "… exit" finds them.
         let exits = folded.contains("exit")
-        return (places.map { $0.map(searchEntry) } ?? searchIndex)
+        let index = places.map { $0.map(searchEntry) } ?? searchIndex
+        guard !Task.isCancelled else { return [] }
+        return index
             .compactMap { e -> (Sight, Bool, Double)? in
                 guard !leisureOnly || leisureCategories.contains(e.sight.category) else { return nil }
                 guard exits || e.sight.category != "stationExit" else { return nil }
@@ -258,7 +271,10 @@ nonisolated enum Discovery {
         return (p, hay, Set(searchWords(hay)))
     }
     /// Every bundled place's search text, built once (36k places with LTA parking: per keystroke was too slow).
-    private static let searchIndex = places.map(searchEntry)
+    private static let searchIndex = {
+        assert(!Thread.isMainThread, "Build the place index off the main thread")
+        return places.map(searchEntry)
+    }()
 
     /// Lat/lon box round a line, padded by `pad` metres.
     private static func box(_ line: [CLLocationCoordinate2D], pad: Double) -> ((CLLocationCoordinate2D) -> Bool)? {
@@ -326,7 +342,7 @@ nonisolated enum Discovery {
         }
     }
 
-    static func selfCheck() {
+    @concurrent nonisolated static func selfCheck() async {
         assert(places.count > 1000, "places.json missing from the bundle: \(places.count)")
         // Corridor filter: a short west→east line; a point ~90 m off it is kept
         // and stamped with its offset, one ~2 km off is dropped, and a duplicate
@@ -372,7 +388,11 @@ nonisolated enum Discovery {
         assert(parkingDetail(ParkingSpot(name: "x", lat: 0, lon: 0, racks: 1, sheltered: true)) == "1 rack · covered")
         let t1 = Date.now
         _ = search("chinatown", near: hillview)
-        print("Discovery: \(places.count) places, first search \(ms) ms (builds the index), next \(Int(Date.now.timeIntervalSince(t1) * 1000)) ms")
+        print("Discovery: \(places.count) places, bike parking \(ms) ms, Chinatown \(Int(Date.now.timeIntervalSince(t1) * 1000)) ms")
+
+        let cafes = await searchPlaces("cafe", near: hillview)
+        assert(!cafes.isEmpty && cafes.map(\.id) == search("café", near: hillview).map(\.id),
+               "Ride search must preserve the same places and order")
 
         // Old saves (no osmID) still decode.
         let old = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Park","category":"park","lat":1.3,"lon":103.8,"offsetAlong":0,"address":"","phone":"","url":""}"#
@@ -459,6 +479,7 @@ struct DiscoveryPanel: View {
 
     @AppStorage("leisureTastes") private var tastes = ""
     @State private var results: [Sight] = []
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -494,15 +515,20 @@ struct DiscoveryPanel: View {
             }
         }
         .onAppear(perform: search)   // auto-search on first show
+        .onDisappear { searchTask?.cancel() }
     }
 
     /// Leisure places on screen, matching the tastes typed (all of them when blank).
     private func search() {
         let radius = max(region.span.latitudeDelta, region.span.longitudeDelta) * PCNGraph.metresPerDegree / 2
         // Many parks share a name ("Playground"): one chip each, the first (nearest) kept.
-        var seen = Set<String>()
-        results = Discovery.search(tastes, near: region.center, within: max(radius, 1000), leisureOnly: true)
-            .filter { seen.insert($0.name).inserted }
+        searchTask?.cancel()
+        searchTask = Task { [tastes] in
+            let hits = await Discovery.searchPlaces(tastes, near: region.center, within: max(radius, 1000), leisureOnly: true)
+            guard !Task.isCancelled, tastes == self.tastes else { return }
+            var seen = Set<String>()
+            results = hits.filter { seen.insert($0.name).inserted }
+        }
     }
 }
 

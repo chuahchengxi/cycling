@@ -22,6 +22,7 @@ struct cyclingskibidiApp: App {
     init() {
         // 1.7 MB of no-bike ways: decode it off the main actor before the first plan needs it.
         Task.detached { _ = NoBike.lines }
+        Task.detached { Discovery.prepareSearch() }
         #if DEBUG
         // Only on request (the test script passes -selfcheck): on a phone they hold up launch.
         if ProcessInfo.processInfo.arguments.contains("-selfcheck") { Self.runSelfChecks() }
@@ -73,7 +74,6 @@ struct cyclingskibidiApp: App {
         RideRecorder.selfCheckFall()
         RideRecorder.speechOff = false
         FlowLayout.selfCheck()
-        Discovery.selfCheck()
         CreateRouteFlow.selfCheck()
         Obstacle.selfCheck()
         FallDetector.selfCheck()
@@ -95,6 +95,7 @@ struct cyclingskibidiApp: App {
         KitFont.selfCheck()
         NoBike.selfCheck()
         let checks = [
+            Task { await Discovery.selfCheck() },
             Task { await PCNDataset.selfCheck() },
             Task { await PCNRouting.selfCheck() },
             Task { await RoadNetwork.selfCheck() },
