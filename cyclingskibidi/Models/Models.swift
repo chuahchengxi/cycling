@@ -18,6 +18,15 @@ nonisolated struct Coord: Codable, Hashable, Sendable {
     var lat: Double
     var lon: Double
     var alt: Double
+    /// A waypoint on the route can stand in for a place whose centre is unreachable: that place's
+    /// OSM id as a number (`stopNumber`). Not a String: planning copies millions of these, and that cost 25 %.
+    var stopID: Int?
+
+    /// "w692147571" as one number: the id, then which of node, way or relation it is.
+    static func stopNumber(_ osmID: String?) -> Int? {
+        guard let osmID, let kind = "nwr".firstIndex(of: osmID.first ?? " "), let id = Int(osmID.dropFirst()) else { return nil }
+        return id * 3 + "nwr".distance(from: "nwr".startIndex, to: kind)
+    }
 
     init(lat: Double, lon: Double, alt: Double = 0) {
         self.lat = lat; self.lon = lon; self.alt = alt

@@ -66,6 +66,7 @@ struct cyclingskibidiApp: App {
         TilePack.selfCheck()
         RideMode.selfCheck()
         Route.selfCheckWalkClosures()
+        RoutePathKind.selfCheckKidsWarning()
         Routing.selfCheck()
         RideRecorder.speechOff = true
         RideRecorder.selfCheckState()

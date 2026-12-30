@@ -116,6 +116,11 @@ nonisolated enum Discovery {
     static let smallCorridor: Double = 100
     static let largeCorridor: Double = 300
 
+    static func closestApproach(_ sight: Sight, shape: [Coord], line: [CLLocationCoordinate2D], cumulative: [Double]) -> Geo.Snap? {
+        let points = [sight.coordinate] + shape.map(\.cl)
+        return points.compactMap { Geo.snap($0, to: line, cumulative: cumulative) }.min { $0.lateral < $1.lateral }
+    }
+
     /// Pure corridor filter: keep candidates whose nearest point is within the
     /// corridor (300 m for large places, 100 m otherwise), stamp each with how far
     /// along the route that point sits, drop duplicates (same name at the same
@@ -129,8 +134,7 @@ nonisolated enum Discovery {
             guard !c.name.isEmpty else { continue }
             let f = c.osmID.flatMap { facts[$0] }
             let corridor = f?.isLarge == true ? max(largeCorridor, small) : small
-            let points = [c.coordinate] + (f?.shape ?? []).map(\.cl)
-            guard let s = points.compactMap({ Geo.snap($0, to: polyline, cumulative: cumulative) }).min(by: { $0.lateral < $1.lateral }),
+            guard let s = closestApproach(c, shape: f?.shape ?? [], line: polyline, cumulative: cumulative),
                   s.lateral <= corridor else { continue }
             let key = "\(c.name.lowercased())|\(Int(c.lat * 1000))|\(Int(c.lon * 1000))"
             guard seen.insert(key).inserted else { continue }

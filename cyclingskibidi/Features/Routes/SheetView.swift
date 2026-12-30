@@ -38,6 +38,10 @@ struct SheetView: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedSight: Sight?
+    @State private var roadMetres = 0.0
+    private var kidsWarning: String? {
+        RoutePathKind.kidsWarning(bike: route.bike, mode: route.mode, roadMetres: roadMetres)
+    }
     /// No-bike crossings and walk stretches, worked out once per line off the main actor.
     @State private var noBike: (crossings: [(line: NoBikeLine?, along: Double, legLength: Double)], walk: [(name: String, along: Double, length: Double)]) = ([], [])
 
@@ -59,7 +63,7 @@ struct SheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20).padding(.top, 24)
             }
-            if collapsed && !dynamicTypeSize.isAccessibilitySize {
+            if collapsed && !dynamicTypeSize.isAccessibilitySize && kidsWarning == nil {
                 summary.padding(.top, 24)
                 nightBubble.padding(.horizontal, 20).padding(.top, 16)
                 startButton.padding(.horizontal, 20).padding(.top, 16)
@@ -74,6 +78,9 @@ struct SheetView: View {
                         } else {
                             summary
                         }
+                        if let kidsWarning {
+                            Label(kidsWarning, systemImage: "exclamationmark.triangle").font(.subheadline)
+                        }
                         nightBubble
                         if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
                         RentalTimeNote(bike: route.bike)
@@ -83,7 +90,7 @@ struct SheetView: View {
                         heatHint
                         climb
                         elevationGraph
-                        RoutePathBreakdown(route: route)
+                        RoutePathBreakdown(route: route, roadMetres: $roadMetres)
                         if !noBike.crossings.isEmpty || !noBike.walk.isEmpty { noBikeList }
                         if let line = Hazards.briefLine(hazards.map(\.hazard)) { hazardList(line) }
                         if closures.active.contains(where: { $0.kind == .closure }) || !closures.expired.isEmpty { closureList }
@@ -429,7 +436,9 @@ struct SheetView: View {
 
     @ViewBuilder
     private func stopActions(_ sight: Sight) -> some View {
-        if let onAddStop { Button("Add as a stop", systemImage: "plus.circle") { onAddStop(sight) } }
+        if let onAddStop, !RouteDetailView.isPin(sight, in: route.waypoints) {
+            Button("Add as a stop", systemImage: "plus.circle") { onAddStop(sight) }
+        }
         if let onRemoveStop { Button("Remove from the route", systemImage: "minus.circle", role: .destructive) { onRemoveStop(sight) } }
     }
 

@@ -68,7 +68,8 @@ struct RouteDetailView: View {
         route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds, at: $0) }
     }
     private var lowDetent: PresentationDetent {
-        dynamicTypeSize.isAccessibilitySize || night != nil ? SheetView.nightDetent : SheetView.collapsedDetent
+        let kidsFast = RoutePathKind.kidsWarning(bike: route.bike, mode: route.mode) != nil
+        return dynamicTypeSize.isAccessibilitySize || night != nil || kidsFast ? SheetView.nightDetent : SheetView.collapsedDetent
     }
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
@@ -269,9 +270,9 @@ struct RouteDetailView: View {
                 // Commit edits only once their replacement geometry is available.
                 if let pins { route.waypointData = Blob.encode(pins) }
                 if dropWalk { route.walkLegData = nil }
+                litNote = lit ? Self.litMessage(plan, previous: route.polyline) : nil
                 route.apply(plan)   // new line, turns and climb chart together
                 if forBike { bikeNote = "Re-planned for your \(bike.phrase)." }
-                if lit { litNote = plan.lit ? "I've moved it onto lit ways." : "A lit way would be over 30 % longer, so I kept this one." }
                 // Sights follow the new line: found afresh for Leisure, offline.
                 await pick()
                 checkClosures()
@@ -284,6 +285,12 @@ struct RouteDetailView: View {
         }
     }
 
+    private static func litMessage(_ plan: RoutePlan, previous: [Coord]) -> String {
+        guard plan.lit else { return "A lit way would be over 30 % longer, so I kept this one." }
+        let same = previous.elementsEqual(plan.polyline) { $0.lat == $1.lat && $0.lon == $1.lon }
+        return same ? "This is already the best-lit way I know." : "I've moved it onto lit ways."
+    }
+
     /// Drop the park-and-walk: the last pin moves from the parking to the place itself.
     private func rideToDoor() {
         var pins = route.waypoints
@@ -294,8 +301,33 @@ struct RouteDetailView: View {
 
     /// Ride to a sight: it becomes a pin between the two pins it falls between, then re-plan.
     private func addStop(_ sight: Sight) {
-        let line = route.polyline.map(\.cl), cum = Geo.cumulative(line), pins = route.waypoints
-        guard pins.count >= 2, !Self.isPin(sight, in: pins) else { return }
+        Task {
+            let roads = await RoadNetwork.graph()
+            let pins = route.waypoints, line = route.polyline, bike = profile.bike
+            guard !replanning, pins.count >= 2, !Self.isPin(sight, in: pins) else { return }
+            let updated = await Task.detached {
+                let shape = sight.osmID.flatMap { Discovery.facts[$0] }.flatMap {
+                    $0.isLarge || !$0.shape.isEmpty ? $0.shape : nil
+                }
+                // Use the router's 15 m tolerance for treating a point as already on the network.
+                let near = roads?.nearest(Coord(sight.coordinate), radius: PCNRouting.gapEpsilon, bike: bike) != nil
+                return Self.adding(sight, to: pins, line: line.coordinates, shape: shape, nearRoad: near)
+            }.value
+            guard route.waypoints == pins, route.polyline == line else { return }
+            replan(pins: updated)
+        }
+    }
+
+    nonisolated private static func adding(_ sight: Sight, to pins: [Coord], line: [CLLocationCoordinate2D],
+                                          shape: [Coord]?, nearRoad: Bool) -> [Coord] {
+        let cum = Geo.cumulative(line)
+        var stop = Coord(sight.coordinate), along = sight.offsetAlong
+        if !nearRoad, let shape,
+           let snap = Discovery.closestApproach(sight, shape: shape, line: line, cumulative: cum) {
+            stop = Coord(snap.coordinate)
+            stop.stopID = Coord.stopNumber(sight.osmID)
+            along = snap.along
+        }
         // Snap each pin forward from the last, so an out-and-back's return pins get return-leg distances.
         var from = 0
         let alongs = pins.map { p -> Double in
@@ -304,15 +336,15 @@ struct RouteDetailView: View {
             return s.along
         }
         var updated = pins
-        updated.insert(Coord(sight.coordinate), at: Self.stopIndex(along: sight.offsetAlong, pinAlongs: alongs))
-        replan(pins: updated)
+        updated.insert(stop, at: stopIndex(along: along, pinAlongs: alongs))
+        return updated
     }
 
     /// Drop a sight: a pin placed on it goes (never the start or finish), else it leaves the picks.
     private func removeStop(_ sight: Sight) {
         let pins = route.waypoints
         let kept = pins.enumerated().filter { i, p in
-            i == 0 || i == pins.count - 1 || Geo.distance(p.cl, sight.coordinate) > Self.pinRadius
+            i == 0 || i == pins.count - 1 || !Self.matches(p, sight)
         }.map(\.element)
         if kept.count < pins.count {
             replan(pins: kept)
@@ -325,7 +357,12 @@ struct RouteDetailView: View {
 
     nonisolated static let pinRadius: Double = 30
     nonisolated static func isPin(_ sight: Sight, in pins: [Coord]) -> Bool {
-        pins.contains { Geo.distance($0.cl, sight.coordinate) <= pinRadius }
+        pins.contains { matches($0, sight) }
+    }
+
+    nonisolated private static func matches(_ pin: Coord, _ sight: Sight) -> Bool {
+        if let id = pin.stopID { return id == Coord.stopNumber(sight.osmID) }
+        return Geo.distance(pin.cl, sight.coordinate) <= pinRadius
     }
     /// Where a stop `along` metres into the ride goes among pins at `pinAlongs`: after the
     /// last pin before it, never before the start or after the finish.
@@ -343,17 +380,37 @@ struct RouteDetailView: View {
         }
     }
 
+    #if DEBUG
     static func selfCheck() {
-        let a = Coord(lat: 1.3, lon: 103.8), b = Coord(lat: 1.3, lon: 103.81), c = Coord(lat: 1.3, lon: 103.82)
-        let connectors = PCNGraph(polylines: [[a, b]])
-        assert(!hasLongGap([a, b], connectors: connectors, roads: nil), "a long mapped edge is fine")
-        assert(hasLongGap([a, b, c], connectors: connectors, roads: nil), "warn about a gap within a longer trip")
+        let a = Coord(lat: 1.30, lon: 103.8), b = Coord(lat: 1.31, lon: 103.8)
+        let line = [a, b]
+        let lit = RoutePlan(polyline: line, lit: true)
+        assert(litMessage(lit, previous: [Coord(a.cl, alt: 4), b]) == "This is already the best-lit way I know.")
+        assert(litMessage(lit, previous: [a, Coord(lat: 1.305, lon: 103.81), b]) == "I've moved it onto lit ways.")
+
+        let lake = Sight(name: "Lake", lat: 1.307, lon: 103.81, osmID: "w692147571")
+        let shore = Coord(lat: 1.304, lon: 103.8001)
+        let pins = adding(lake, to: line, line: line.coordinates, shape: [shore], nearRoad: false)
+        assert(Geo.distance(pins[1].cl, Coord(lat: 1.304, lon: 103.8).cl) < 1)
+        let saved = Blob.decode([Coord].self, Blob.encode(pins))!
+        assert(isPin(lake, in: saved) && saved.filter { !matches($0, lake) } == line)
+        let cafe = Sight(name: "Cafe", lat: 1.304, lon: 103.8001, osmID: "n692147571")
+        assert(!isPin(cafe, in: saved), "a nearby place must not remove the lake stop")
+        assert(adding(cafe, to: line, line: line.coordinates, shape: nil, nearRoad: false)[1] == Coord(cafe.coordinate))
+        assert(adding(lake, to: line, line: line.coordinates, shape: [shore], nearRoad: true)[1] == Coord(lake.coordinate))
+        do {
+            let a = Coord(lat: 1.3, lon: 103.8), b = Coord(lat: 1.3, lon: 103.81), c = Coord(lat: 1.3, lon: 103.82)
+            let connectors = PCNGraph(polylines: [[a, b]])
+            assert(!hasLongGap([a, b], connectors: connectors, roads: nil), "a long mapped edge is fine")
+            assert(hasLongGap([a, b, c], connectors: connectors, roads: nil), "warn about a gap within a longer trip")
+        }
         assert(stopIndex(along: 500, pinAlongs: [0, 1000]) == 1, "between start and finish")
         assert(stopIndex(along: 1000, pinAlongs: [0, 1000, 2000]) == 1, "insert before an equal offset")
         assert(stopIndex(along: 1500, pinAlongs: [0, 1000, 2000]) == 2, "after the middle pin")
         assert(stopIndex(along: 200, pinAlongs: [0, 1000, 2000]) == 1, "before the middle pin")
         assert(stopIndex(along: 9000, pinAlongs: [0, 1000, 2000]) == 2, "never after the finish")
     }
+    #endif
 
     /// Kit's quick picks now, saved; the model's later if it answers for this same line.
     private func pick() async {

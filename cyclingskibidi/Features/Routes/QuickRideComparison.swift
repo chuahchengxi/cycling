@@ -30,6 +30,7 @@ struct QuickRideComparison: View {
     @State private var plans: [RideMode: RoutePlan] = [:]
     @State private var failures: [RideMode: String] = [:]
     @State private var selected: RideMode?
+    @State private var roadMetres = 0.0
     @State private var locationError = false
 
     var body: some View {
@@ -83,6 +84,13 @@ struct QuickRideComparison: View {
                     if let plan = plans[mode] {
                         Text("\(Fmt.duration(plan.expected)) · \(Fmt.km(plan.distance)) · \(Int(plan.ascent.rounded())) m climb")
                             .font(.subheadline)
+                        if let warning = RoutePathKind.kidsWarning(bike: plan.bike, mode: mode, roadMetres: roadMetres) {
+                            Label(warning, systemImage: "exclamationmark.triangle").font(.footnote)
+                                .task {
+                                    let measured = await RoutePathKind.distances(plan.polyline)
+                                    if !Task.isCancelled { roadMetres = measured.paths[.road] ?? 0 }
+                                }
+                        }
                         if !plan.noBikeCrossings.isEmpty {
                             Label("Check crossings", systemImage: "exclamationmark.triangle").font(.footnote)
                         }

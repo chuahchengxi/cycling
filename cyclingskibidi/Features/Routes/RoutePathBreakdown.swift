@@ -29,6 +29,32 @@ nonisolated enum RoutePathKind: String, CaseIterable, Sendable {
     case road = "Main roads"
     case unknown = "Unknown"
 
+    @MainActor static func kidsWarning(bike: BikeType, mode: RideMode, roadMetres: Double = 0) -> String? {
+        guard bike == .kids, mode == .fast else { return nil }
+        let warning = "Fast can use busy roads. Moderate is safer for kids."
+        return roadMetres > 0 ? "\(warning) This ride includes \(Fmt.km(roadMetres)) on main roads." : warning
+    }
+
+    #if DEBUG
+    @MainActor static func selfCheckKidsWarning() {
+        let warning = "Fast can use busy roads. Moderate is safer for kids."
+        assert(kidsWarning(bike: .kids, mode: .fast) == warning)
+        assert(kidsWarning(bike: .kids, mode: .fast, roadMetres: 420) == "\(warning) This ride includes 420 m on main roads.")
+        assert(kidsWarning(bike: .kids, mode: .moderate, roadMetres: 420) == nil)
+        assert(kidsWarning(bike: .tricycle, mode: .fast, roadMetres: 420) == nil)
+    }
+    #endif
+
+    static func distances(_ line: [Coord]) async
+        -> (paths: [Self: Double], surfaces: [RouteSurface: Double], covered: Double) {
+        let connectors = await PCNDataset.graph()
+        let roads = await RoadNetwork.graph()
+        guard !Task.isCancelled else { return ([:], [:], 0) }
+        return await Task.detached {
+            distances(line, connectors: connectors, roads: roads)
+        }.value
+    }
+
     static func distances(_ line: [Coord], connectors: PCNGraph, roads: RoadGraph?)
         -> (paths: [Self: Double], surfaces: [RouteSurface: Double], covered: Double) {
         var paths: [Self: Double] = [:], surfaces: [RouteSurface: Double] = [:]
@@ -64,6 +90,7 @@ nonisolated enum RoutePathKind: String, CaseIterable, Sendable {
 
 struct RoutePathBreakdown: View {
     let route: Route
+    @Binding var roadMetres: Double
     @State private var distances: [RoutePathKind: Double] = [:]
 
     @State private var surfaces: [RouteSurface: Double] = [:]
@@ -108,16 +135,13 @@ struct RoutePathBreakdown: View {
         }
         .task(id: route.polylineData) {
             distances = [:]
+            roadMetres = 0
             let line = route.polyline
             guard line.count > 1 else { return }
-            let connectors = await PCNDataset.graph()
-            let roads = await RoadNetwork.graph()
-            guard !Task.isCancelled else { return }
-            let measured = await Task.detached {
-                RoutePathKind.distances(line, connectors: connectors, roads: roads)
-            }.value
+            let measured = await RoutePathKind.distances(line)
             if !Task.isCancelled {
                 distances = measured.paths
+                roadMetres = measured.paths[.road] ?? 0
                 surfaces = measured.surfaces
                 covered = measured.covered
             }
