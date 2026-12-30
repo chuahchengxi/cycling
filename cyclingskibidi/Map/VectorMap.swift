@@ -113,7 +113,7 @@ nonisolated final class VectorMap: @unchecked Sendable {
     }
 
     func tile(z: Int, x: Int, y: Int, dark: Bool) -> Data? {
-        guard (16...20).contains(z), x >= 0, y >= 0, x < 1 << z, y < 1 << z else { return nil }
+        guard (16...22).contains(z), x >= 0, y >= 0, x < 1 << z, y < 1 << z else { return nil }
         let key = NSNumber(value: (dark ? 1 << 52 : 0) | z << 44 | x << 22 | y)
         if let image = images.object(forKey: key) { return image as Data }
         let shift = z - 16, n = 1 << shift

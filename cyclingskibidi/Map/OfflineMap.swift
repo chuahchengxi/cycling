@@ -558,7 +558,7 @@ nonisolated final class TilePack: @unchecked Sendable {
         let y = Int((1 - asinh(tan(1.29 * .pi / 180)) / .pi) / 2 * Double(n))
         assert(p.index[key(14, x, y)] != nil, "central Singapore tile missing at z14")
         assert(p.tile(z: 14, x: x, y: y).flatMap(UIImage.init(data:)) != nil, "tile bytes aren't a PNG")
-        for zoom in 16...20 {
+        for zoom in 16...22 {
             let shift = zoom - 14
             let day = VectorMap.shared.tile(z: zoom, x: x << shift, y: y << shift, dark: false)
             let night = VectorMap.shared.tile(z: zoom, x: x << shift, y: y << shift, dark: true)
@@ -593,9 +593,12 @@ nonisolated final class OfflineTileOverlay: MKTileOverlay, @unchecked Sendable {
         super.init(urlTemplate: nil)
         canReplaceMapContent = true
         minimumZ = TilePack.minZ
-        maximumZ = 20
+        maximumZ = 22   // the closest camera (150 m) asks for z21 on a phone; past the maximum MapKit asks for nothing and the map is blank
     }
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
-        result(TilePack.shared.tile(z: path.z, x: path.x, y: path.y, dark: dark), nil)
+        // Never answer before this call returns: MapKit then leaves some tiles undrawn for good.
+        DispatchQueue.global(qos: .userInitiated).async { [dark] in
+            result(TilePack.shared.tile(z: path.z, x: path.x, y: path.y, dark: dark), nil)
+        }
     }
 }
