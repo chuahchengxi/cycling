@@ -12,6 +12,7 @@ import SwiftData
 import MapKit
 
 struct RouteBuilderView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
 
@@ -57,7 +58,9 @@ struct RouteBuilderView: View {
     /// The collapsed sheet's content, measured: the small detent fits it exactly.
     @State private var topHeight: CGFloat = 200
     @State private var detent: PresentationDetent = .height(226)
-    private var collapsed: PresentationDetent { .height(topHeight + 26) }
+    // Leave room for map taps when the figures stack. The rest scrolls.
+    private var collapsedHeight: CGFloat { dynamicTypeSize.isAccessibilitySize ? min(topHeight + 26, 240) : topHeight + 26 }
+    private var collapsed: PresentationDetent { .height(collapsedHeight) }
     /// The model's picks replaced the quick ones for the current line.
     @State private var kitByModel = false
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
@@ -65,6 +68,7 @@ struct RouteBuilderView: View {
     /// Search the bundled places, so a route can start from a name instead of a lucky tap.
     @State private var query = ""
     @State private var results: [Sight] = []
+    @State private var searchTask: Task<Void, Never>?
 
     init(mode: RideMode = .moderate, onSaved: (() -> Void)? = nil, onQuick: ((Route) -> Void)? = nil) {
         _mode = State(initialValue: mode)
@@ -105,7 +109,8 @@ struct RouteBuilderView: View {
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search for a place")
             .onSubmit(of: .search, runSearch)
-            .onChange(of: query) { if query.isEmpty { results = [] } }
+            .onChange(of: query) { searchTask?.cancel(); results = [] }
+            .onDisappear { searchTask?.cancel() }
             .overlay(alignment: .top) { searchResults }
             // The panel is a native sheet: summary on top, drag up for Kit's places.
             .sheet(isPresented: .constant(true)) { panelSheet }
@@ -258,7 +263,7 @@ struct RouteBuilderView: View {
         VStack(spacing: 12) {
             if waypoints.count >= 2 {
                 summary
-                HStack {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())) {
                     Picker("Mode", selection: $mode) {
                         ForEach(RideMode.allCases) { Text($0.rawValue).tag($0) }
                     }
@@ -288,7 +293,7 @@ struct RouteBuilderView: View {
             Text("No route between those pins yet.").font(.footnote).foregroundStyle(.secondary)
         } else {
             // Figma v3 · 02: three big figures.
-            HStack(alignment: .firstTextBaseline) {
+            (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                 figure(Fmt.km(plan.distance), "Distance")
                 figure(Fmt.duration(plan.expected), "At \(mode.rawValue.lowercased()) pace")
                 figure(difficulty.rawValue, "Difficulty")
@@ -420,7 +425,7 @@ struct RouteBuilderView: View {
     private func figure(_ value: String, _ caption: String) -> some View {
         VStack(spacing: 2) {
             Text(value).font(.title3.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-            Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
@@ -521,7 +526,7 @@ struct RouteBuilderView: View {
 
     private func frameLoop() {
         let points = plan.polyline.isEmpty ? waypoints : plan.polyline
-        focus = .fit(points.coordinates, sheetHeight: max(240, topHeight + 26))
+        focus = .fit(points.coordinates, sheetHeight: max(240, collapsedHeight))
     }
 
     private func use(_ loop: PresetLoop) {
@@ -633,7 +638,12 @@ struct RouteBuilderView: View {
 
     private func runSearch() {
         let centre = mapRegion?.center ?? .init(latitude: 1.3521, longitude: 103.8198)
-        results = Discovery.search(query, near: centre)
+        searchTask?.cancel()
+        searchTask = Task { [query] in
+            let hits = await Discovery.searchPlaces(query, near: centre)
+            guard !Task.isCancelled, query == self.query else { return }
+            results = hits
+        }
     }
 }
 

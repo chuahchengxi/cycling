@@ -52,6 +52,7 @@ enum DifficultyFilter: String, CaseIterable, Identifiable {
 // MARK: - Screen
 
 struct RouteListView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Query(filter: #Predicate<Route> { !$0.isQuick }, sort: \Route.createdAt, order: .reverse) private var routes: [Route]
 
     @State private var search = ""
@@ -106,7 +107,7 @@ struct RouteListView: View {
     // MARK: Pieces
 
     private var filterBar: some View {
-        HStack(spacing: 8) {
+        (dynamicTypeSize.isAccessibilitySize ? AnyLayout(FlowLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))) {
             FilterChip(title: "Distance", value: $distance)
             FilterChip(title: "Difficulty", value: $difficulty)
             FilterChip(title: "Duration", value: $duration)

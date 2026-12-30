@@ -10,6 +10,7 @@ import SwiftUI
 import Charts
 
 struct FinishedView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let ride: Ride
     /// What Kit learned on this ride, e.g. "More bridges, fewer cafés next time".
     var kitNote: String? = nil
@@ -23,7 +24,7 @@ struct FinishedView: View {
                 Image("kit-happy").resizable().interpolation(.none).frame(width: 96, height: 96).accessibilityHidden(true)
                 Text("Nice ride.").font(.largeTitle.bold())
                 Text(subtitle).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2), spacing: 10) {
                     stat("Distance", Fmt.km(ride.distanceMeters))
                     stat("Moving", Fmt.duration(ride.movingSeconds))
                     stat("Avg speed", Fmt.speed(ride.averageSpeed))
@@ -31,7 +32,7 @@ struct FinishedView: View {
                 }
                 speedGraph
                 if let kitNote { KitBubble(label: "Kit · noted", text: kitNote) }
-                HStack(spacing: 12) {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))) {
                     ShareLink(item: shareText) { KitButtonLabel(title: "Share", icon: "kit-icon-share") }
                         .buttonStyle(.plain)
                     KitButton(title: "Done", icon: "kit-icon-check", style: .primary, action: onDone)
@@ -75,9 +76,9 @@ struct FinishedView: View {
             let fastest = bars.indices.max { bars[$0] < bars[$1] }
             let minutes = max((sampled.last?.t ?? 0) / 60, 0.1)
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                     Text("Speed · max \(Int((ride.maxSpeed * 3.6).rounded())) km/h").font(.footnote.weight(.semibold))
-                    Spacer()
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer() }
                     Text(Fmt.duration(ride.movingSeconds)).font(.kitNumber(.headline))
                 }
                 Chart(Array(bars.enumerated()), id: \.offset) { i, kmh in

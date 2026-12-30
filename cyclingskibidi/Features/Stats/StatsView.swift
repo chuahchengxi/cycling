@@ -10,6 +10,7 @@ import SwiftUI
 import SwiftData
 
 struct StatsView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
@@ -96,7 +97,7 @@ struct StatsView: View {
     }
 
     private var totalsGrid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2),
                   spacing: 12) {
             let distance = splitValueUnit(Fmt.km(totalDistance))
             statTile(caption: "Distance", value: distance.0, unit: distance.1)
@@ -179,17 +180,19 @@ struct StatsView: View {
     private var chartSection: some View {
         if ridingDays > 0 {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))) {
                     Text("Rides, last 20 weeks").font(.footnote.weight(.semibold))
-                    Spacer(minLength: 4)
-                    Text("Less").font(.caption2).foregroundStyle(KitColor.muted)
-                    HStack(spacing: 2) {
-                        ForEach([KitColor.line, KitColor.sage.opacity(0.45), KitColor.sage, KitColor.accentStrong],
-                                id: \.self) { color in
-                            Rectangle().fill(color).frame(width: 10, height: 10)
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 4) }
+                    HStack(spacing: 8) {
+                        Text("Less").font(.caption2).foregroundStyle(KitColor.muted)
+                        HStack(spacing: 2) {
+                            ForEach([KitColor.line, KitColor.sage.opacity(0.45), KitColor.sage, KitColor.accentStrong],
+                                    id: \.self) { color in
+                                Rectangle().fill(color).frame(width: 10, height: 10)
+                            }
                         }
+                        Text("More").font(.caption2).foregroundStyle(KitColor.muted)
                     }
-                    Text("More").font(.caption2).foregroundStyle(KitColor.muted)
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 20),
                           spacing: 3) {
@@ -265,10 +268,11 @@ struct StatsView: View {
 }
 
 struct RideRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let ride: Ride
 
     var body: some View {
-        HStack(spacing: 12) {
+        (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 12))) {
             Image("kit-icon-bike").renderingMode(.template).resizable()
                 .frame(width: 22, height: 22)
                 .foregroundStyle(KitColor.ink)
@@ -279,10 +283,10 @@ struct RideRow: View {
                 Text(ride.routeName.isEmpty ? "Ride" : ride.routeName)
                     .font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text("\(ride.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(ride.source.rawValue)")
-                    .font(.footnote).foregroundStyle(KitColor.muted).lineLimit(2)
+                    .font(.footnote).foregroundStyle(KitColor.muted).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             }
-            Spacer(minLength: 4)
-            VStack(alignment: .trailing, spacing: 2) {
+            if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 4) }
+            VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
                 Text(Fmt.km(ride.distanceMeters))
                     .font(.kitNumber(.headline)).lineLimit(1).minimumScaleFactor(0.7)
                 Text(Fmt.clock(ride.movingSeconds))

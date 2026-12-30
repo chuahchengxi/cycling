@@ -17,6 +17,7 @@ struct RouteDetailView: View {
 
     @Environment(Trip.self) private var trip
     @Environment(\.modelContext) private var context
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
@@ -61,7 +62,9 @@ struct RouteDetailView: View {
     private var night: String? {
         route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds, at: $0) }
     }
-    private var lowDetent: PresentationDetent { night == nil ? SheetView.collapsedDetent : SheetView.nightDetent }
+    private var lowDetent: PresentationDetent {
+        dynamicTypeSize.isAccessibilitySize || night != nil ? SheetView.nightDetent : SheetView.collapsedDetent
+    }
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
 
@@ -353,7 +356,7 @@ struct RouteDetailView: View {
 
     /// Fit the whole route on screen with a little air around it.
     private func frameRoute() {
-        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: night == nil ? 160 : 320)
+        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: lowDetent == SheetView.collapsedDetent ? 160 : 320)
     }
 }
 

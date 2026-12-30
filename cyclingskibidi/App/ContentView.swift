@@ -110,6 +110,12 @@ struct ContentView: View {
             var s = Sight(name: "Lorong Halus red bridge", category: "bridge", lat: 1.30, lon: 103.79)
             s.note = "Golden hour in 7 min, a good 2-minute photo stop"
             trip.recorder.passingSight = s
+        case "navigate-crossing":   // a busy crossing 120 m on, under the turn
+            trip.begin(route)
+            try? await Task.sleep(for: .seconds(2))
+            let at = Coord(lat: 1.30, lon: 103.79)
+            trip.recorder.lineHazards = [(Hazard(kind: .crossing, name: "Portsdown Road", coord: at, roads: []), 120, at)]
+            trip.recorder.checkAlarms(at: at.cl, speed: 5)
         case "finished":
             trip.begin(route)
             let plan = RoutePlan(polyline: route.polyline, steps: route.steps,

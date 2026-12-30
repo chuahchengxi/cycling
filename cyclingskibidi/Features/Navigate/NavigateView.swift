@@ -19,6 +19,7 @@ struct NavigateView: View {
     let route: Route
 
     @Environment(Trip.self) private var trip
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
@@ -66,38 +67,36 @@ struct NavigateView: View {
 
     private var navigating: some View {
         GeometryReader { geo in
+            let clearance = geo.safeAreaInsets.bottom + Self.collapsedSheet + 12
             ZStack(alignment: .top) {
                 map
-                VStack(alignment: .leading, spacing: 8) {
-                    GuidanceBanner(step: recorder.currentStep,
-                               distance: recorder.distanceToManeuver,
-                               offRoute: recorder.offRoute,
-                               rerouting: recorder.rerouting,
-                               approachingRoute: recorder.approachingRoute,
-                               message: bannerMessage,
-                               onStop: {
-                                   if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: true) }
-                                   recorder.passingSight = nil
-                                   // Stopping is a break: pause the clock and show Resume.
-                                   recorder.pause()
-                                   detent = .fraction(0.5)
-                               },
-                               onSkip: { if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: false) }; recorder.passingSight = nil },
-                               onDismiss: { recorder.dismissRerouteFailure(); recorder.dismissKitNote() },
-                               onTimeout: { recorder.passingSight = nil })
-                    RideStatusView(recorder: recorder, batterySaver: batterySaver)
-                    if bannerMessage == nil && !placing && !recorder.autoPaused && !recorder.approachingRoute {
-                        UpcomingClimbView(recorder: recorder)
-                            .environment(\.climbRouteLine, line)
+                if dynamicTypeSize.isAccessibilitySize {
+                    // Leave room below the scrollable guidance for the map and its buttons.
+                    VStack(alignment: .trailing, spacing: 10) {
+                        ScrollView { guidance }
+                            .scrollBounceBehavior(.basedOnSize)
+                            .frame(maxHeight: max(0, geo.size.height - Self.collapsedSheet) / 2)
+                        if bannerMessage?.kind == .passing {
+                            HStack(spacing: 8) {
+                                KitButton(title: "Stop here", style: .primary, action: stopHere)
+                                KitButton(title: "Skip", action: skip)
+                            }
+                            .lineLimit(1).minimumScaleFactor(0.5)
+                            .padding(.horizontal, 12)
+                        }
+                        Spacer(minLength: 0)
+                        sideButtons
                     }
+                    .padding(.bottom, clearance)
+                } else {
+                    guidance
                 }
-                .padding(.horizontal, 12)
             }
             .overlay(alignment: .bottomTrailing) {
-                sideButtons.padding(.bottom, geo.safeAreaInsets.bottom + Self.collapsedSheet + 12)
+                if !dynamicTypeSize.isAccessibilitySize { sideButtons.padding(.bottom, clearance) }
             }
             .overlay { tappedSightCard }
-            .overlay(alignment: .bottom) { parkCard.padding(.bottom, geo.safeAreaInsets.bottom + Self.collapsedSheet + 12) }
+            .overlay(alignment: .bottom) { parkCard.padding(.bottom, clearance) }
             .overlay { arrivedCard }
             .overlay { kitAlarm }
             .overlay { fallOverlay }
@@ -172,6 +171,45 @@ struct NavigateView: View {
         } message: {
             Text("Turn-by-turn needs your location while you ride.")
         }
+    }
+
+    private var guidance: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let message = bannerMessage
+            // Show the pass-by separately so the banner never starts its countdown at large sizes.
+            let persistent = dynamicTypeSize.isAccessibilitySize && message?.kind == .passing
+            if persistent, let message {
+                KitBubble(label: message.label, text: message.text, mood: message.mood)
+            }
+            GuidanceBanner(step: recorder.currentStep,
+                           distance: recorder.distanceToManeuver,
+                           offRoute: recorder.offRoute,
+                           rerouting: recorder.rerouting,
+                           approachingRoute: recorder.approachingRoute,
+                           message: persistent ? nil : message,
+                           onStop: stopHere, onSkip: skip,
+                           onDismiss: { recorder.dismissRerouteFailure(); recorder.dismissKitNote() },
+                           onTimeout: { if !Task.isCancelled { recorder.passingSight = nil } })
+            RideStatusView(recorder: recorder, batterySaver: batterySaver)
+            if message == nil && !placing && !recorder.autoPaused && !recorder.approachingRoute {
+                UpcomingClimbView(recorder: recorder)
+                    .environment(\.climbRouteLine, line)
+            }
+        }
+        .padding(.horizontal, 12)
+    }
+
+    private func stopHere() {
+        if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: true) }
+        recorder.passingSight = nil
+        // Stopping is a break: pause the clock and show Resume.
+        recorder.pause()
+        detent = .fraction(0.5)
+    }
+
+    private func skip() {
+        if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: false) }
+        recorder.passingSight = nil
     }
 
     /// The one Kit message in the guidance banner (Figma v3 · 04, 05, 14, 16).
@@ -317,7 +355,9 @@ struct NavigateView: View {
 
     /// Map controls (Kit, Figma 217:340): square icon buttons; hazards are caution gold.
     private var sideButtons: some View {
-        VStack(spacing: 10) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(HStackLayout(spacing: 10)) : AnyLayout(VStackLayout(spacing: 10))
+        return layout {
             KitIconButton(icon: "kit-icon-hazard", label: "Mark obstacle", caution: true, size: 52) {
                 placing = true
                 showSheet = false
@@ -596,7 +636,9 @@ nonisolated struct BannerMessage: Equatable {
             return .init(kind: .hazard, label: "Kit · \(hazard.kind.rawValue) in \(Fmt.km(hazard.distance))", text: note)
         }
         if let crossing {   // under the turn, which stays readable
-            return .init(kind: .crossing, label: "Kit · in \(Fmt.km(crossing.distance))", text: "\(crossing.title.hasSuffix(".") ? crossing.title : crossing.title + ".") \(crossing.detail)")
+            // What it is goes in the label ("Busy crossing", "School zone"), so it's first at any text size.
+            let what = crossing.title.prefix { $0 != ":" }.replacing(" ahead", with: "")
+            return .init(kind: .crossing, label: "Kit · \(what) in \(Fmt.km(crossing.distance))", text: "\(crossing.title.hasSuffix(".") ? crossing.title : crossing.title + ".") \(crossing.detail)")
         }
         if let kit { return .init(kind: .kit, label: "Kit · found it", text: kit) }
         if sunset { return .init(kind: .sunset, label: "Kit · sunset", text: "Sunset: lights on, white at the front and red at the back.") }
@@ -619,6 +661,7 @@ nonisolated struct BannerMessage: Equatable {
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, crossing: crossing, passing: sight)?.kind == .hazard, "a marked hazard beats a crossing")
         let c = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, crossing: crossing, sunset: true, passing: sight, kit: "x")
         assert(c?.kind == .crossing && c?.text == "Busy crossing ahead: no lights. Slow down and look both ways.", "a crossing beats Kit's chat")
+        assert(c?.label == "Kit · Busy crossing in 50 m", "the label says what it is: \(c?.label ?? "")")
         assert(c?.headline == nil && c?.subtitle == nil, "the next turn stays readable under a crossing")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: nil)?.text == "Slow down and go carefully.")
         let p = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight)

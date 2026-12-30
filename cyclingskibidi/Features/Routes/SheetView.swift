@@ -36,6 +36,7 @@ struct SheetView: View {
     var onAddStop: ((Sight) -> Void)? = nil
     var onRemoveStop: ((Sight) -> Void)? = nil
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedSight: Sight?
     /// No-bike crossings and walk stretches, worked out once per line off the main actor.
     @State private var noBike: (crossings: [(line: NoBikeLine?, along: Double, legLength: Double)], walk: [(name: String, along: Double, length: Double)]) = ([], [])
@@ -46,13 +47,19 @@ struct SheetView: View {
 
     /// Just the summary line and Start: no empty space above the button.
     static let collapsedDetent = PresentationDetent.height(160)
-    /// Collapsed with Kit's night bubble between the summary and Start.
+    /// Room for Kit's night bubble or the pinned distance and Start at large text sizes.
     static let nightDetent = PresentationDetent.height(320)
     private var collapsed: Bool { currentDetent != .large }
 
     var body: some View {
         VStack(spacing: 0) {
-            if collapsed {
+            if dynamicTypeSize.isAccessibilitySize {
+                Text(Fmt.km(route.distanceMeters)).font(.title2.bold())
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.top, 24)
+            }
+            if collapsed && !dynamicTypeSize.isAccessibilitySize {
                 summary.padding(.top, 24)
                 nightBubble.padding(.horizontal, 20).padding(.top, 16)
                 startButton.padding(.horizontal, 20).padding(.top, 16)
@@ -60,7 +67,13 @@ struct SheetView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        summary
+                        if dynamicTypeSize.isAccessibilitySize {
+                            Text(Fmt.duration(route.currentExpectedSeconds)).font(.title2.bold())
+                            Text(route.difficulty.rawValue).font(.title2.bold())
+                            ModeTag(mode: route.mode)
+                        } else {
+                            summary
+                        }
                         nightBubble
                         if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
                         RentalTimeNote(bike: route.bike)
@@ -236,11 +249,11 @@ struct SheetView: View {
     }
 
     private var uphill: some View {
-        Label("Uphill \(Int(route.ascentMeters)) m", systemImage: "arrow.up.right").lineLimit(2)
+        Label("Uphill \(Int(route.ascentMeters)) m", systemImage: "arrow.up.right").lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
     }
 
     private var downhill: some View {
-        Label("Downhill \(Int(route.descentMeters)) m", systemImage: "arrow.down.right").lineLimit(2)
+        Label("Downhill \(Int(route.descentMeters)) m", systemImage: "arrow.down.right").lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
     }
 
     /// Kit/chart · elevation (Figma v3 · 03): board fill, 2 pt ink border, sage bars, ochre steepest climb.
@@ -252,9 +265,9 @@ struct SheetView: View {
             // Floor just under the lowest point, so a 30 m climb still reads as a climb.
             let low = bars.min() ?? 0, high = max(bars.max() ?? 1, low + 1), floor = low - (high - low) * 0.25
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                     Text("Elevation · climbs \(Int(route.ascentMeters)) m").font(.footnote.weight(.semibold))
-                    Spacer()
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer() }
                     Text(Fmt.km(route.distanceMeters)).font(.kitNumber(.headline))
                 }
                 Chart(Array(bars.enumerated()), id: \.offset) { i, metres in
