@@ -192,8 +192,12 @@ enum Geo {
         guard let first = coords.first, coords.count >= 2 else { return nil }
         var travelled = 0.0
         for i in 1..<coords.count {
-            travelled += distance(coords[i - 1], coords[i])
-            if travelled >= span { return bearing(from: first, to: coords[i]) }
+            let length = distance(coords[i - 1], coords[i])
+            if length > 0, travelled + length >= span {
+                let sample = interpolate(coords[i - 1], coords[i], (span - travelled) / length)
+                return bearing(from: first, to: sample)
+            }
+            travelled += length
         }
         return bearing(from: first, to: coords[coords.count - 1])
     }
@@ -203,8 +207,12 @@ enum Geo {
         guard let last = coords.last, coords.count >= 2 else { return nil }
         var travelled = 0.0
         for i in stride(from: coords.count - 2, through: 0, by: -1) {
-            travelled += distance(coords[i], coords[i + 1])
-            if travelled >= span { return bearing(from: coords[i], to: last) }
+            let length = distance(coords[i + 1], coords[i])
+            if length > 0, travelled + length >= span {
+                let sample = interpolate(coords[i + 1], coords[i], (span - travelled) / length)
+                return bearing(from: sample, to: last)
+            }
+            travelled += length
         }
         return bearing(from: coords[0], to: last)
     }
@@ -293,7 +301,7 @@ enum Geo {
     }
 
     /// Coordinate at `metres` along the line, for placing maneuver pins.
-    static func point(at metres: Double, on poly: [CLLocationCoordinate2D], cumulative cum: [Double]) -> CLLocationCoordinate2D? {
+    nonisolated static func point(at metres: Double, on poly: [CLLocationCoordinate2D], cumulative cum: [Double]) -> CLLocationCoordinate2D? {
         guard let last = cum.last, !poly.isEmpty else { return nil }
         if metres <= 0 { return poly.first }
         if metres >= last { return poly.last }
@@ -301,9 +309,12 @@ enum Geo {
         while i + 1 < cum.count && cum[i + 1] < metres { i += 1 }
         let span = cum[i + 1] - cum[i]
         let t = span > 0 ? (metres - cum[i]) / span : 0
-        return CLLocationCoordinate2D(
-            latitude: poly[i].latitude + (poly[i + 1].latitude - poly[i].latitude) * t,
-            longitude: poly[i].longitude + (poly[i + 1].longitude - poly[i].longitude) * t)
+        return interpolate(poly[i], poly[i + 1], t)
+    }
+
+    private nonisolated static func interpolate(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D, _ t: Double) -> CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: a.latitude + (b.latitude - a.latitude) * t,
+                               longitude: a.longitude + (b.longitude - a.longitude) * t)
     }
 
     /// Ascent and descent from an altitude series.
@@ -383,6 +394,14 @@ extension Geo {
         ]
         let entry = entryBearing(jitter, span: 20)!
         assert(abs(turn(from: 90, to: entry)) < 5, "entry bearing followed the jitter: \(entry)")
+
+        // Go 10 m east, then 20 m north before bending west at 30 m.
+        // Sampling at 20 m gives equal east and north components.
+        let bend = [a, CLLocationCoordinate2D(latitude: 1.30, longitude: 103.80009),
+                    CLLocationCoordinate2D(latitude: 1.30018, longitude: 103.80009),
+                    CLLocationCoordinate2D(latitude: 1.30018, longitude: 103.799)]
+        assert(abs(entryBearing(bend)! - 45) < 1, "entry sampled the second bend")
+        assert(abs(exitBearing(Array(bend.reversed()))! - 225) < 1, "exit sampled the second bend")
 
         // The wording wins where it is unambiguous, geometry covers the rest.
         assert(Maneuver.read("Cross Portsdown Rd and bear left") == .slightLeft)

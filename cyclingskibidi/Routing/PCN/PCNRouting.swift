@@ -111,6 +111,7 @@ enum PCNRouting {
     /// dense connector vertices don't spam the turn list. Both tuned on-device.
     static let minTurn: Double = 25       // degrees
     static let minSpacing: Double = 30    // metres
+    static let quickSpacing: Double = 20, quickTurn: Double = 45
     /// A bend this close to a junction (along the line) is that junction's turn:
     /// windowed bearings put the bend a few metres off the junction vertex.
     static let junctionWindow: Double = 15
@@ -166,7 +167,11 @@ enum PCNRouting {
             guard let inB = Geo.exitBearing(Array(coords[...i])),
                   let outB = Geo.entryBearing(Array(coords[i...])) else { continue }
             let angle = Geo.turn(from: inB, to: outB)
-            guard abs(angle) >= minTurn, cum[i] - lastAt >= minSpacing, nearChoice(i) else { continue }
+            // A second turn soon after the first still speaks when it's a clear turn at a junction. Past
+            // `quickSpacing` the bearings no longer overlap the first bend, so one corner can't count twice.
+            let since = cum[i] - lastAt
+            guard abs(angle) >= minTurn, nearChoice(i),
+                  since >= minSpacing || (since >= quickSpacing && abs(angle) >= quickTurn && choice[i]) else { continue }
             let m = Maneuver.classify(turn: angle)
             var text = phrase(m), road = ""
             if m != .uTurn, let (target, name) = onto(i) {
@@ -235,6 +240,16 @@ extension PCNRouting {
                "junction turn unnamed: \(t.map(\.instruction))")
         let u = PCNRouting.steps(from: [w, j, s], pcn: tee)
         assert(u[1].instruction == "Turn right onto the park connector", "unnamed connector: \(u.map(\.instruction))")
+
+        // Two real junction turns 24 m apart both speak; one corner drawn over a few metres speaks once.
+        let k = 1 / PCNGraph.metresPerDegree
+        func p(_ e: Double, _ n: Double) -> Coord { Coord(lat: 1.30 + n * k, lon: 103.80 + e * k) }
+        let zig = PCNGraph(polylines: [[p(0, 0), p(200, 0)], [p(200, 0), p(200, 24)], [p(200, 24), p(400, 24)],
+                                       [p(200, 0), p(200, -100)], [p(200, 24), p(200, 100)]])
+        assert(PCNRouting.steps(from: [p(0, 0), p(200, 0), p(200, 24), p(400, 24)], pcn: zig).map(\.maneuver) == [.depart, .left, .right, .arrive],
+               "a quick second turn at a junction went missing")
+        let round = PCNGraph(polylines: [[p(0, 0), p(200, 0)], [p(200, 0), p(206, 6)], [p(206, 6), p(206, 200)], [p(200, 0), p(300, 0)], [p(206, 6), p(300, 6)]])
+        assert(PCNRouting.steps(from: [p(0, 0), p(200, 0), p(206, 6), p(206, 200)], pcn: round).count == 3, "one corner must be one turn")
 
         // Closures.
         let west = Coord(lat: 1.300, lon: 103.800), corner = Coord(lat: 1.300, lon: 103.802), north = Coord(lat: 1.302, lon: 103.802)

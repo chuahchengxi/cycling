@@ -87,11 +87,12 @@ nonisolated struct RoadGraph: Sendable {
         var degree = [UInt8](repeating: 0, count: n)
         for u in 0..<n {
             let row = Int(first[u])..<Int(first[u + 1])
-            degree[u] = UInt8(min(255, Set(row.map { to[$0] }).count))
+            let neighbours = Set(row.map { to[$0] })
+            degree[u] = UInt8(clamping: Int(degree[u]) + neighbours.count)
             // u -> v with no v -> u: one-way, so v gains u as a neighbour too.
-            for e in row {
-                let v = Int(to[e])
-                if !(Int(first[v])..<Int(first[v + 1])).contains(where: { to[$0] == UInt32(u) }) { degree[v] &+= 1 }
+            for neighbour in neighbours {
+                let v = Int(neighbour)
+                if degree[v] < .max, !(Int(first[v])..<Int(first[v + 1])).contains(where: { to[$0] == UInt32(u) }) { degree[v] += 1 }
             }
         }
         self.degree = degree
@@ -391,9 +392,10 @@ extension RoadGraph {
                                      (1_300_000, 103_800_400), (1_300_130, 103_800_400), (1_300_260, 103_800_400)]
         let A = 0, X = 1, B = 2, A2 = 3, Y = 4, B2 = 5
         let ways: [(Int, Int, UInt8)] = [(A, X, 1), (X, B, 1), (A, A2, 1), (B, B2, 1), (A2, Y, 1), (Y, B2, 1), (X, Y, 5)]
-        func toy() -> RoadGraph? {
+        func toy(oneWay: Bool = false) -> RoadGraph? {
             let c = pts.map { Coord(lat: Double($0.0) / 1e6, lon: Double($0.1) / 1e6) }
-            let edges = ways.flatMap { [($0.0, $0.1, $0.2), ($0.1, $0.0, $0.2)] }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+            var edges = ways.flatMap { [($0.0, $0.1, $0.2), ($0.1, $0.0, $0.2)] }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }
+            if oneWay { edges.removeAll { $0.0 == X && $0.1 == A } }
             var first = [UInt32](repeating: 0, count: pts.count + 1)
             for e in edges { first[e.0 + 1] += 1 }
             for i in 0..<pts.count { first[i + 1] += first[i] }
@@ -406,6 +408,7 @@ extension RoadGraph {
             put(edges.map(\.2)); put(edges.map { _ in UInt8(0) })
             return RoadGraph(data: d)
         }
+        assert(toy(oneWay: true)?.degree[X] == 3, "incoming A → X must count at the junction")
         guard var g = toy() else { return assertionFailure("toy crossing graph did not load") }
         let a = g.coord(A), b = g.coord(B)
         assert(g.route(a, b, profile: .fast)?.contains(g.coord(X)) == true, "with no hazard data, straight over")
