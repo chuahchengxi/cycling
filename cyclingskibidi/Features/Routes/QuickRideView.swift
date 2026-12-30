@@ -75,7 +75,7 @@ struct QuickRideView: View {
         }
         .kitScreen()
         .navigationTitle("Ride")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Where to?")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -98,7 +98,7 @@ struct QuickRideView: View {
         .onChange(of: query) { request = nil; if query.isEmpty { results = nil } }
         .task(id: [AnyHashable(query), AnyHashable(here.map { Coord($0) })]) { [query, here] in
             guard !query.isEmpty else { return }
-            let hits = await Discovery.searchPlaces(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
+            let hits = await Discovery.find(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
             guard !Task.isCancelled, query == self.query else { return }
             results = (query, hits)
         }
@@ -167,7 +167,7 @@ struct QuickRideView: View {
         return VStack(alignment: .leading, spacing: 12) {
             KitHeader("From your location")
             if results.isEmpty {
-                KitBubble(label: "Kit · Nothing yet", text: "I don't know a place called \u{201C}\(query)\u{201D}. Try a park, a hawker centre or an MRT station.", mood: .alarmed)
+                KitBubble(label: "Kit · Nothing yet", text: "I don't know a place called \u{201C}\(query)\u{201D}. Try a street address, a postal code, a park or an MRT station.", mood: .alarmed)
                     .transition(.opacity)
             }
             ForEach(Array(results.enumerated()), id: \.element.id) { i, place in
@@ -175,7 +175,7 @@ struct QuickRideView: View {
                     let icon = Discovery.icon(for: place.category)
                     card(Image(systemName: icon.symbol), title: place.name,
                          // Bike parking adds its racks and cover ("30 racks · covered").
-                         subtitle: [icon.label, place.category == "bikeParking" && !place.address.isEmpty ? place.address : nil,
+                         subtitle: [icon.label, ["bikeParking", "address"].contains(place.category) && !place.address.isEmpty ? place.address : nil,
                                     here.map { "\(Fmt.km(Geo.distance($0, place.coordinate))) away" }].compactMap { $0 }.joined(separator: " · "))
                 }
                 .buttonStyle(.kitPress)

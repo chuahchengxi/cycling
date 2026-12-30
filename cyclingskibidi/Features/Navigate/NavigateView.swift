@@ -355,7 +355,7 @@ struct NavigateView: View {
         }
         pins += recorder.sights.map { sight in
             MapPin(id: sight.id.uuidString, coordinate: sight.coordinate, title: sight.name,
-                   look: .view(AnyView(SightBadge(sight: sight))), onTap: { tappedSight = sight })
+                   look: .view(AnyView(SightBadge(sight: sight))), onTap: placing ? nil : { tappedSight = sight })
         }
         return pins
     }

@@ -248,7 +248,9 @@ struct RouteDetailView: View {
         }
         pins += route.restStops.map { r in
             MapPin(id: "rest-\(r.id.uuidString)", coordinate: r.coordinate, title: "Rest stop, \(r.name)",
-                   look: .marker(symbol: r.amenities.contains("drinkingWater") ? "drop.fill" : Discovery.icon(for: r.amenities.first ?? "").symbol, tint: UIColor(KitColor.accentStrong)))
+                   look: .view(AnyView(PlacePin(category: r.amenities.contains("drinkingWater") ? "drinkingWater" : r.amenities.first ?? "", name: r.name))),
+                   onTap: { tapped = Sight(name: r.name, category: r.amenities.first ?? "", lat: r.coordinate.latitude, lon: r.coordinate.longitude,
+                                           note: "Rest stop: " + r.amenities.map { Discovery.icon(for: $0).label.lowercased() }.formatted()) })
         }
         pins += route.sights.map { s in
             MapPin(id: s.id.uuidString, coordinate: s.coordinate, title: s.name, look: .view(AnyView(SightBadge(sight: s))), onTap: { tapped = s })

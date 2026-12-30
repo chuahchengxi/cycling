@@ -55,6 +55,8 @@ struct RouteBuilderView: View {
     @State private var selectedSight: Sight?
     /// A place tapped on the map: Kit's card over the map, Details opens the full sheet.
     @State private var tapped: Sight?
+    /// A numbered stop tapped on the map, with the place it's at.
+    @State private var tappedStop: (index: Int, place: String?)?
     @State private var editingInterests = false
     /// The collapsed sheet's content, measured: the small detent fits it exactly.
     @State private var topHeight: CGFloat = 200
@@ -110,9 +112,8 @@ struct RouteBuilderView: View {
                     }
                 }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search for a place")
-            .onSubmit(of: .search, runSearch)
-            .onChange(of: query) { searchTask?.cancel(); results = [] }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
+            .onChange(of: query) { runSearch() }
             .onDisappear { searchTask?.cancel() }
             .overlay(alignment: .top) { searchResults }
             // The panel is a native sheet: summary on top, drag up for Kit's places.
@@ -132,7 +133,7 @@ struct RouteBuilderView: View {
 
     private var map: some View {
         OfflineMap(lines: mapLines, pins: mapPins, focus: focus, showsUser: true, showsUserButton: true,
-                   onTap: { coord in tapped = nil; waypoints.append(Coord(coord)); replan() },
+                   onTap: { coord in waypoints.append(Coord(coord)); replan() },
                    onRegionChange: { mapRegion = $0 },
                    onUserMove: { movedMap = true; framingLoop = false })
             .task {
@@ -184,12 +185,46 @@ struct RouteBuilderView: View {
     private var mapPins: [MapPin] {
         let pins = waypoints.enumerated().map { index, point in
             MapPin(id: "wp\(index)", coordinate: point.cl, title: "Pin \(index + 1)",
-                   look: .view(AnyView(WaypointPin(index: index, last: index == waypoints.count - 1))), onTop: true)
+                   look: .view(AnyView(WaypointPin(index: index, last: index == waypoints.count - 1))),
+                   onTap: { showStop(index) }, onTop: true)
         }
         return pins + (sights ?? []).map { sight in
             MapPin(id: sight.id.uuidString, coordinate: sight.coordinate, title: sight.name,
-                   look: .view(AnyView(SightBadge(sight: sight))), onTap: { tapped = sight })
+                   look: .view(AnyView(SightBadge(sight: sight))), onTap: { tappedStop = nil; tapped = sight })
         } + (tapped.map { s in [.callout(for: s, onClose: { tapped = nil }, onMore: { tapped = nil; selectedSight = s })] } ?? [])
+            + (tappedStop.map { [stopCallout($0.index, place: $0.place)] } ?? [])
+    }
+
+    private func showStop(_ index: Int) {
+        guard waypoints.indices.contains(index) else { return }
+        let stop = waypoints[index]
+        Task {
+            let place = await Discovery.nearestName(to: stop.cl)
+            guard waypoints.indices.contains(index), waypoints[index] == stop else { return }
+            tapped = nil
+            tappedStop = (index, place)
+        }
+    }
+
+    private func stopCallout(_ index: Int, place: String?) -> MapPin {
+        let title = index == 0 ? "Start" : index == waypoints.count - 1 ? "Finish" : "Stop \(index + 1)"
+        return MapPin(id: "callout-stop\(index)", coordinate: waypoints[index].cl, title: title,
+                      look: .view(AnyView(VStack(spacing: -2) {
+                          VStack(alignment: .leading, spacing: 12) {
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text(title).font(.title3.bold())
+                                  Text(place.map { "Near \($0)" } ?? "A point on the map").font(.subheadline).foregroundStyle(KitColor.muted)
+                              }
+                              KitButton(title: "Remove this stop", icon: "kit-icon-close", style: .tertiary) {
+                                  guard waypoints.indices.contains(index) else { return }
+                                  waypoints.remove(at: index); replan()
+                              }
+                          }
+                          .foregroundStyle(KitColor.ink)
+                          .kitCard(shadow: true, padding: 16)
+                          CalloutTail().fill(KitColor.ink).frame(width: 20, height: 11)
+                      }.frame(width: 260))),
+                      onDismiss: { tappedStop = nil }, callout: true)
     }
 
     private var searchResults: some View {
@@ -563,6 +598,7 @@ struct RouteBuilderView: View {
         sights = nil
         sightsLoading = false
         tapped = nil
+        tappedStop = nil
         guard waypoints.count >= 2 else {
             plan = RoutePlan()
             planning = false
@@ -644,8 +680,9 @@ struct RouteBuilderView: View {
     private func runSearch() {
         let centre = mapRegion?.center ?? .init(latitude: 1.3521, longitude: 103.8198)
         searchTask?.cancel()
+        guard !query.isEmpty else { results = []; return }
         searchTask = Task { [query] in
-            let hits = await Discovery.searchPlaces(query, near: centre)
+            let hits = await Discovery.find(query, near: centre)
             guard !Task.isCancelled, query == self.query else { return }
             results = hits
         }
