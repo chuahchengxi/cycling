@@ -171,6 +171,8 @@ struct OfflineMap: UIViewRepresentable {
             coordinator.applyTheme(map)
         }
 
+        map.registerForTraitChanges([UITraitVerticalSizeClass.self]) { (map: MKMapView, _) in coordinator.turned(map) }
+
         // The native control, left as iOS draws it (restyling the tracking button made it
         // flip between pill and square).
         if showsUserButton {
@@ -424,10 +426,28 @@ struct OfflineMap: UIViewRepresentable {
 
         /// A callout near the edge pans the map just enough to show all of it.
         func mapView(_ map: MKMapView, didAdd views: [MKAnnotationView]) {
-            guard let v = views.first(where: { ($0.annotation as? PinAnnotation)?.pin.callout == true }) else { return }
+            showCard(views.first { ($0.annotation as? PinAnnotation)?.pin.callout == true }, on: map)
+        }
+
+        private var turnedAt = Date.distantPast
+        /// The phone turned: an open card goes back in the clear, now and after any reframing that follows.
+        func turned(_ map: MKMapView) {
+            turnedAt = .now
+            Task { [weak self, weak map] in
+                try? await Task.sleep(for: .milliseconds(700))
+                if let self, let map { self.showOpenCard(on: map) }
+            }
+        }
+        private func showOpenCard(on map: MKMapView) {
+            let card = map.annotations.first { ($0 as? PinAnnotation)?.pin.callout == true }
+            showCard(card.flatMap(map.view(for:)), on: map)
+        }
+
+        private func showCard(_ v: MKAnnotationView?, on map: MKMapView) {
+            guard let v else { return }
             let clear = map.bounds.inset(by: map.safeAreaInsets).inset(by: parent?.covered ?? .zero).insetBy(dx: 8, dy: 8)
             let d = OfflineMap.pan(v.convert(v.bounds, to: map), into: clear)
-            guard d != .zero else { return }
+            guard abs(d.x) >= 1 || abs(d.y) >= 1 else { return }
             let now = map.convert(map.centerCoordinate, toPointTo: map)
             let mid = CGPoint(x: now.x + d.x, y: now.y + d.y)
             map.setCenter(map.convert(mid, toCoordinateFrom: map), animated: true)
@@ -435,6 +455,7 @@ struct OfflineMap: UIViewRepresentable {
 
         func mapView(_ map: MKMapView, regionDidChangeAnimated animated: Bool) {
             parent?.onRegionChange?(map.region)
+            if Date.now.timeIntervalSince(turnedAt) < 2 { showOpenCard(on: map) }
         }
     }
 }

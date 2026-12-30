@@ -188,7 +188,7 @@ struct ContentView: View {
                         Button("Continue ride") { trip.resume(saved, route: route, in: context) }
                     }
                     Button("Save ride") { trip.end(in: context, saved: saved) }
-                    Button("Discard") {
+                    Button("Discard", role: .destructive) {
                         trip.recorder.store?.delete()
                         trip.pending = nil
                     }

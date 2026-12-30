@@ -41,6 +41,8 @@ struct NavigateView: View {
     /// A sight the rider tapped on the map: its full brief in a Kit card. (Passing one goes in the banner.)
     @State private var tappedSight: Sight?
     @State private var confirmEnd = false
+    /// End ride tapped: the panel closes, then the ride screen asks. A question on the panel would go when the phone turns.
+    @State private var ending = false
     /// "Sunset: lights on" in the banner for 8 s, once per ride.
     @State private var sunsetBanner = false
 
@@ -78,7 +80,7 @@ struct NavigateView: View {
         GeometryReader { geo in
             let clearance = geo.safeAreaInsets.bottom + sheetHeight + 12
             ZStack(alignment: .top) {
-                map.ignoresSafeArea(edges: .trailing)
+                map.ignoresSafeArea(edges: showSheet && !ending ? [.top, .trailing] : [.top, .horizontal])   // beside the side panel, if it's there
                 if dynamicTypeSize.isAccessibilitySize {
                     // Leave room below the scrollable guidance for the map and its buttons.
                     VStack(alignment: .trailing, spacing: 10) {
@@ -141,7 +143,7 @@ struct NavigateView: View {
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: recorder.fallPhase) { _, phase in
             guard phase != .none else { return }
-            pending = nil; placing = false   // the takeover must not sit under the obstacle form
+            pending = nil; placing = false; confirmEnd = false; ending = false   // the takeover must not sit under a form or question
         }
         // The countdown's deadline lives on the recorder; the view just ticks it.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
@@ -155,8 +157,9 @@ struct NavigateView: View {
         // Every marked hazard warns on approach, whatever route is being ridden.
         .onChange(of: obstacles, initial: true) { recorder.hazards = obstacles.filter(\.isActive) }
         .mapPanel(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
-            get: { showSheet && !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none },
-            set: { if !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } })) {
+            get: { showSheet && !ending && !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none },
+            set: { if !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } }),
+                  onDismiss: { if ending { confirmEnd = true } }) {
             Group { if sideways { ScrollView { navSheet } } else { navSheet } }
                 // The 190 pt detent can't grow, so its numbers stop at AX1 and shrink rather than truncate.
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
@@ -172,6 +175,11 @@ struct NavigateView: View {
             ObstacleReportView(coordinate: item.coordinate, onSaveClosed: { recorder.rerouteAround(closed: $0) })
                 .presentationDetents([.medium])
         }
+        .alert("End this ride?", isPresented: $confirmEnd) {
+            Button("End ride", role: .destructive, action: end)
+            Button("Keep riding", role: .cancel) {}
+        } message: { Text("Your ride is saved to your stats.") }
+        .onChange(of: confirmEnd) { if !confirmEnd { ending = false } }
         .alert("Location is off", isPresented: .constant(recorder.authorizationDenied)) {
             Button("Open Settings") {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -456,11 +464,7 @@ struct NavigateView: View {
                     }
                 }
                 // A hold, so a bump or a wet glove can't end the ride.
-                KitButton(title: "End ride", icon: "kit-icon-stop", style: .destructive) { confirmEnd = true }
-                    .confirmationDialog("End this ride?", isPresented: $confirmEnd, titleVisibility: .visible) {
-                        Button("End ride", role: .destructive, action: end)
-                        Button("Keep riding", role: .cancel) {}
-                    } message: { Text("Your ride is saved to your stats.") }
+                KitButton(title: "End ride", icon: "kit-icon-stop", style: .destructive) { ending = true }
             }
             if recorder.stage == .riding {
                 // Answered from the bundled places, then ridden to as the next stop.

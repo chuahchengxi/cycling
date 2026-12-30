@@ -75,6 +75,8 @@ struct RouteBuilderView: View {
     @State private var query = ""
     @State private var searching = false
     @State private var results: [Sight] = []
+    /// The last search that has finished: with no results, it says so.
+    @State private var searched = ""
     @State private var searchTask: Task<Void, Never>?
 
     init(mode: RideMode = .moderate, onSaved: (() -> Void)? = nil, onQuick: ((Route) -> Void)? = nil) {
@@ -138,7 +140,9 @@ struct RouteBuilderView: View {
                    onTap: { coord in waypoints.append(Coord(coord)); replan() },
                    onRegionChange: { mapRegion = $0 },
                    onUserMove: { movedMap = true; framingLoop = false },
-                   covered: UIEdgeInsets(top: 0, left: 0, bottom: verticalSizeClass == .compact ? 0 : collapsedHeight + 14, right: 0))
+                   // The locate button, top right: beside a card sideways, above it upright.
+                   covered: verticalSizeClass == .compact ? UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 60)
+                                                          : UIEdgeInsets(top: 60, left: 0, bottom: collapsedHeight + 14, right: 0))
             .task {
                 guard focus == nil, !movedMap, waypoints.isEmpty,
                       let here = await Here.coordinate(), !Task.isCancelled,
@@ -246,6 +250,10 @@ struct RouteBuilderView: View {
                 }
                 .background(.regularMaterial)
                 .frame(maxHeight: 300, alignment: .top)
+            } else if !query.isEmpty, searched == query {
+                Text("I don't know a place called \u{201C}\(query)\u{201D}. Try a street address, a postal code, a park or an MRT station.")
+                    .font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16).background(.regularMaterial)
             }
         }
     }
@@ -329,7 +337,11 @@ struct RouteBuilderView: View {
                     }
                     .pickerStyle(.segmented)
                     if mode != .fast {
-                        Button { editingInterests = true } label: { Label("For you", systemImage: "heart") }
+                        Button { editingInterests = true } label: {
+                            // Just the heart in the narrow side panel, so "Moderate" fits.
+                            if verticalSizeClass == .compact { Image(systemName: "heart").accessibilityLabel("For you") }
+                            else { Label("For you", systemImage: "heart") }
+                        }
                             .buttonStyle(.bordered)
                     }
                 }
@@ -338,10 +350,10 @@ struct RouteBuilderView: View {
                 Text(waypoints.isEmpty ? "Tap the map where you'll start, or search for a place." : "Now tap where you'll finish.")
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
-                    .padding(.bottom, waypoints.isEmpty ? 14 : 0)   // nothing under it yet: keep it off the sheet's edge
             }
             if !waypoints.isEmpty { undoClear }
         }
+        .padding(.bottom, waypoints.count < 2 ? 14 : 0)   // nothing under it yet: keep it off the sheet's edge
         .animation(.snappy, value: waypoints.count)
     }
 
@@ -706,6 +718,7 @@ struct RouteBuilderView: View {
             let hits = await Discovery.find(query, near: centre)
             guard !Task.isCancelled, query == self.query else { return }
             results = hits
+            searched = query
         }
     }
 }

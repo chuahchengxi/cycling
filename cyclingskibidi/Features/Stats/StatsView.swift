@@ -106,8 +106,7 @@ struct StatsView: View {
             let distance = splitValueUnit(Fmt.km(totalDistance))
             statTile(caption: "Distance", value: distance.0, unit: distance.1)
 
-            let moving = totalTime
-            statTile(caption: "Moving", value: moving > 0 ? Fmt.duration(moving) : "0 min")
+            statTile(caption: "Moving", value: Fmt.duration(totalTime))
 
             let speed = splitValueUnit(Fmt.speed(averageSpeed))
             statTile(caption: "Avg speed", value: speed.0, unit: speed.1)

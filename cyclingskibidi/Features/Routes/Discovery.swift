@@ -267,18 +267,22 @@ nonisolated enum Discovery {
         let folded = searchWords(query).map(fold)
         // 604 station exits would bury "Chinatown" (the station) under its own exits: only "… exit" finds them.
         let exits = folded.contains("exit")
+        // So would the bike racks bury every town: they come last unless asked for.
+        let racks = folded.contains { ["bike", "bicycle", "parking", "rack"].contains($0) }
+        let name = folded.filter { !["mrt", "lrt", "station"].contains($0) }
         let index = places.map { $0.map(searchEntry) } ?? searchIndex
         guard !Task.isCancelled else { return [] }
         return index
-            .compactMap { e -> (Sight, Bool, Double)? in
+            .compactMap { e -> (Sight, Int, Double)? in
                 guard !leisureOnly || leisureCategories.contains(e.sight.category) else { return nil }
                 guard exits || e.sight.category != "stationExit" else { return nil }
                 guard folded.allSatisfy(e.hay.contains) else { return nil }
-                // Whole words rank first, so "park" isn't buried under "Bike parking".
-                return (e.sight, folded.allSatisfy(e.words.contains), Geo.distance(center, e.sight.coordinate))
+                // The place called exactly that, then whole words, so "park" isn't buried under "Bike parking".
+                let rank = e.name == name ? 0 : !racks && e.sight.category == "bikeParking" ? 3 : folded.allSatisfy(e.words.contains) ? 1 : 2
+                return (e.sight, rank, Geo.distance(center, e.sight.coordinate))
             }
             .filter { $0.2 <= metres }
-            .sorted { ($0.1 ? 0 : 1, $0.2) < ($1.1 ? 0 : 1, $1.2) }
+            .sorted { ($0.1, $0.2) < ($1.1, $1.2) }
             .prefix(limit).map(\.0)
     }
 
@@ -288,12 +292,12 @@ nonisolated enum Discovery {
         s.lowercased().split { !$0.isLetter && !$0.isNumber }.map { w in w.count > 3 && w.hasSuffix("s") ? String(w.dropLast()) : String(w) }
     }
     /// What a place answers to: name, label, keywords and our research, folded once.
-    private static func searchEntry(_ p: Sight) -> (sight: Sight, hay: String, words: Set<String>) {
+    private static func searchEntry(_ p: Sight) -> (sight: Sight, name: [String], hay: String, words: Set<String>) {
         let note = facts[p.osmID ?? ""]?.note
         let researched = [note?.note ?? "", (note?.dishes ?? []).joined(separator: " "),
                           (note?.stalls ?? []).map(\.name).joined(separator: " "), note?.best_time ?? ""].joined(separator: " ")
         let hay = fold(p.name + " " + icon(for: p.category).label + " " + keywords(p.category) + " " + researched)
-        return (p, hay, Set(searchWords(hay)))
+        return (p, searchWords(fold(p.name)), hay, Set(searchWords(hay)))
     }
     /// Every bundled place's search text, built once (36k places with LTA parking: per keystroke was too slow).
     private static let searchIndex = {
@@ -400,6 +404,11 @@ nonisolated enum Discovery {
         let farPark = Sight(name: "Telok Kurau Park", category: "park", lat: 1.31, lon: 103.81)
         assert(search("park", near: line[0], in: [rack, farPark]).map(\.name) == ["Telok Kurau Park", "Bike parking"], "whole words first")
         assert(search("parki", near: line[0], in: [rack, farPark]).map(\.name) == ["Bike parking"], "prefix typing still works")
+        // A town's name finds its station first, not the bike racks round it.
+        for town in ["tampines", "bishan", "bedok", "punggol", "Tampines MRT"] {
+            let first = search(town, near: .init(latitude: 1.2995, longitude: 103.7872)).first
+            assert(first?.category == "station" && town.lowercased().hasPrefix(first?.name.lowercased() ?? "-"), "\(town) → \(first?.name ?? "nothing")")
+        }
         assert(icon(for: "MKPOICategoryPark").label == "Park", "old MapKit categories must still map")
         // Real data: the bundle knows Gardens by the Bay.
         assert(!search("gardens by the bay", near: line[0]).isEmpty, "Gardens by the Bay missing from places.json")

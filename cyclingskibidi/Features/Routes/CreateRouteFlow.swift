@@ -207,7 +207,7 @@ private struct SourceStep: View {
             let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike, level: level)
             activeSheet = .preview(PreviewBox(name: parsed.name, waypoints: waypoints, plan: plan))
         } catch {
-            message = error.localizedDescription
+            message = (error as? RoutingError)?.errorDescription ?? "I couldn't read that file. Is it a GPX file?"
         }
     }
 }
@@ -297,7 +297,7 @@ private struct RoutePreview: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            ScrollView { VStack(spacing: 16) {   // scrolls, so the keyboard never covers the name
                 RouteSketch(coords: plan.polyline).frame(height: 160)
                 FlowLayout {
                     Pill(text: Fmt.km(plan.distance))
@@ -307,9 +307,8 @@ private struct RoutePreview: View {
                 }
                 RentalTimeNote(bike: plan.bike)
                 TextField("Route name", text: $editedName).textFieldStyle(.roundedBorder)
-                Spacer()
             }
-            .padding(20)
+            .padding(20) }
             .navigationTitle("Save route")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

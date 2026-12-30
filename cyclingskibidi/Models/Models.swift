@@ -408,7 +408,7 @@ enum Fmt {
 
     /// "1:05 H" for long rides, "15:00" for short ones — matches the board.
     static func duration(_ seconds: Double) -> String {
-        let m = max(1, Int((seconds / 60).rounded()))
+        let m = seconds > 0 ? max(1, Int((seconds / 60).rounded())) : 0
         return m >= 60 ? String(format: "%d h %02d", m / 60, m % 60) : "\(m) min"
     }
 

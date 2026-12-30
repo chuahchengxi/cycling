@@ -23,6 +23,7 @@ struct QuickRideView: View {
     private var bike: BikeType { RiderProfile.decode(profileRaw)?.bike ?? .regular }
 
     @State private var query = ""
+    @State private var searching = false
     @State private var mode: RideMode = .moderate
     @State private var here: CLLocationCoordinate2D?
     @State private var request: QuickRideRequest?
@@ -46,6 +47,7 @@ struct QuickRideView: View {
         assert(visibleResults(("xyz", []), for: "park") == nil, "Hide the old no-match message too")
         assert(visibleResults(("park", [park]), for: "park")?.first?.id == park.id)
         assert(visibleResults(("xyz", []), for: "xyz")?.isEmpty == true)
+        assert(Fmt.duration(0) == "0 min" && Fmt.duration(5) == "1 min", "no movement is no time")
     }
     #endif
 
@@ -78,7 +80,7 @@ struct QuickRideView: View {
         }
         .kitScreen()
         .navigationTitle("Ride")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
+        .searchable(text: $query, isPresented: $searching, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -118,6 +120,7 @@ struct QuickRideView: View {
                 pendingOpen = route
                 request = nil
                 query = ""
+                searching = false
             }
             .id(ride.id)
         }

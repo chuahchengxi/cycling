@@ -109,6 +109,7 @@ struct MapTopBar<Trailing: View>: View {
             Spacer(minLength: 0)
             trailing.frame(minWidth: 48, minHeight: 48)
         }
+        .fixedSize(horizontal: false, vertical: true)   // an empty trailing side must not stretch the bar down the map
         .foregroundStyle(.primary)
         .padding(.horizontal, 16)
         // Like the system's bars: capped, with a long press showing it large.
@@ -147,9 +148,21 @@ private struct MapPanel<Panel: View>: ViewModifier {
     @ViewBuilder let panel: () -> Panel
     @Environment(\.verticalSizeClass) private var height
     private var sideways: Bool { height == .compact }
+    /// What the sheet is told. iOS loses a "close" asked for while the sheet is still sliding up and
+    /// leaves it stuck open over the whole screen, so a close waits until the sheet is up.
+    @State private var presented = false
+    @State private var opened = false
 
     func body(content: Content) -> some View {
+        let wanted = isPresented && !sideways
         content
+            .task(id: wanted) {
+                let giveUp = Date.now.addingTimeInterval(5)   // the sheet never arrived
+                while !wanted, presented, !opened, Date.now < giveUp {
+                    do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                }
+                presented = wanted
+            }
             .safeAreaInset(edge: .leading, spacing: 0) {
                 if sideways && isPresented {
                     panel().frame(width: 340).frame(maxHeight: .infinity)
@@ -157,9 +170,20 @@ private struct MapPanel<Panel: View>: ViewModifier {
                 }
             }
             // Only code closes these sheets (no swipe), so iOS's own "closed" on a turn of the phone isn't written back.
-            .sheet(isPresented: Binding(get: { isPresented && !sideways }, set: { _ in }),
-                   onDismiss: onDismiss, content: panel)
+            .sheet(isPresented: Binding(get: { presented }, set: { _ in }),
+                   onDismiss: { opened = false; onDismiss() }) { panel().background(DidAppear { opened = true }) }
             .onChange(of: isPresented) { if sideways && !isPresented { onDismiss() } }
+    }
+}
+
+/// Tells when the screen it's on has finished arriving; SwiftUI's `onAppear` comes at the start of the slide.
+private struct DidAppear: UIViewControllerRepresentable {
+    let action: () -> Void
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ c: Controller, context: Context) { c.action = action }
+    final class Controller: UIViewController {
+        var action: () -> Void = {}
+        override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); action() }
     }
 }
 
