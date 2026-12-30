@@ -46,11 +46,21 @@ struct RouteDetailView: View {
     /// The last re-plan still crossed a closure (no way round).
     @State private var replanFailed = false
     @State private var bikeNote: String?
-    @State private var gapNote: String?
-    private var briefNote: String? {
-        guard let gapNote else { return bikeNote }
-        return bikeNote.map { "\(gapNote)\n\($0)" } ?? gapNote
+    @State private var gapCheck: (id: [AnyHashable], gap: Bool, reverse: Bool)?
+    @State private var startWhenChecked: [AnyHashable]?
+    private var gapID: [AnyHashable] { [route.polylineData, route.waypointData, route.fallbackData, route.bike, profile.bike] }
+    private var startStatus: (allowed: Bool, warning: String?) {
+        Self.startStatus(planned: route.bike, bike: profile.bike, gap: gapCheck?.id == gapID ? gapCheck?.gap : nil,
+                         reverse: gapCheck?.reverse == true)
     }
+
+    private static func startStatus(planned: BikeType, bike: BikeType, gap: Bool?, reverse: Bool = false) -> (allowed: Bool, warning: String?) {
+        if bike.restricted && planned != bike { return (false, "No route for this bike.") }
+        guard let gap else { return (false, nil) }
+        if reverse { return (false, "This route goes against traffic.") }
+        return (true, gap ? "Straight line with no mapped path." : nil)
+    }
+
     /// What the Lit route re-plan did; set once it has run.
     @State private var litNote: String?
     @State private var kitByModel = false
@@ -68,7 +78,7 @@ struct RouteDetailView: View {
     }
     private var lowDetent: PresentationDetent {
         let kidsFast = RoutePathKind.kidsWarning(bike: profile.bike, mode: route.mode) != nil
-        return dynamicTypeSize.isAccessibilitySize || night != nil || kidsFast ? SheetView.nightDetent : SheetView.collapsedDetent
+        return dynamicTypeSize.isAccessibilitySize || night != nil || kidsFast || startStatus.warning != nil ? SheetView.nightDetent : SheetView.collapsedDetent
     }
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
@@ -111,13 +121,21 @@ struct RouteDetailView: View {
             }
         }
         .task { let found = await RoutePlace.ends(of: route); withAnimation(.smooth) { ends = found } }
-        .task(id: route.polylineData) {
-            gapNote = nil
-            let line = route.polyline
+        .task(id: gapID) {
+            let id = gapID, line = route.polyline, bike = profile.bike
+            let pins = route.waypoints, fallbacks = route.fallbackData
             let connectors = await PCNDataset.graph()
             let roads = await RoadNetwork.graph()
-            let gap = await Task.detached { Self.hasLongGap(line, connectors: connectors, roads: roads) }.value
-            if gap && !Task.isCancelled { gapNote = "Part of this route is a straight line with no mapped path. Check it before you ride." }
+            let (gap, reverse) = await Task.detached {
+                let reverse = zip(line, line.dropFirst()).contains { roads?.reversesOneWay($0, $1, bike: bike) == true }
+                return (fallbacks != nil || Self.hasLongGap(line, waypoints: pins, connectors: connectors, roads: roads), reverse)
+            }.value
+            guard !Task.isCancelled, gapID == id else { return }
+            gapCheck = (id, gap, reverse)
+            if startWhenChecked == id {
+                startWhenChecked = nil
+                if !gap && !reverse { start() }
+            }
         }
         .sensoryFeedback(.selection, trigger: showEnds)
         #if DEBUG
@@ -143,10 +161,15 @@ struct RouteDetailView: View {
             // Begin navigation only once the brief sheet is fully dismissed.
             // Presenting the navigate cover while this sheet is still up is the
             // "the current sheet is blocking the next one" failure.
-            if startPending { startPending = false; trip.begin(route, bike: profile.bike, level: level) }
+            if startPending {
+                startPending = false
+                if startStatus.allowed { trip.begin(route, bike: profile.bike, level: level) }
+                else { sheetShown = true }
+            }
             if backPending { backPending = false; dismiss() }
         }) {
-            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: briefNote, bike: profile.bike, restLevel: level,
+            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote,
+                      startStatus: startStatus, bike: profile.bike, restLevel: level,
                       night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
                       onRideToDoor: route.walkLeg == nil ? nil : { rideToDoor() },
                       currentDetent: $detent, onStart: {
@@ -242,6 +265,7 @@ struct RouteDetailView: View {
     }
 
     private func start() {
+        guard startStatus.allowed else { return }
         startPending = true
         sheetShown = false
     }
@@ -250,12 +274,18 @@ struct RouteDetailView: View {
         closureHits = Closures.hits(route.polyline, in: Closures.bundled() + Closures.marked + route.walkClosures, on: Closures.now)
     }
 
+    private static func replanLit(_ requested: Bool?, saved: Bool?) -> Bool {
+        requested ?? saved ?? false
+    }
+
     /// Re-plan the saved route through its waypoints; routing now bends round active closures.
-    private func replan(thenStart: Bool = false, forBike: Bool = false, lit: Bool = false,
+    private func replan(thenStart: Bool = false, forBike: Bool = false, lit requested: Bool? = nil,
                         pins: [Coord]? = nil, dropWalk: Bool = false) {
         guard !replanning else { return }
         replanning = true
+        startWhenChecked = nil
         let bike = profile.bike
+        let lit = Self.replanLit(requested, saved: route.lit)
         Task {
             defer { replanning = false }
             let plan: RoutePlan?
@@ -269,10 +299,10 @@ struct RouteDetailView: View {
                 // Commit edits only once their replacement geometry is available.
                 if let pins { route.waypointData = Blob.encode(pins) }
                 if dropWalk { route.walkLegData = nil }
-                litNote = lit ? Self.litMessage(plan, previous: route.polyline) : nil
+                litNote = requested == true ? Self.litMessage(plan, previous: route.polyline) : nil
                 route.lit = lit
                 route.apply(plan)   // new line, turns and climb chart together
-                if forBike { bikeNote = "Re-planned for your \(bike.phrase)." }
+                bikeNote = forBike ? "Re-planned for your \(bike.phrase)." : nil
                 // Sights follow the new line: found afresh for Leisure, offline.
                 await pick()
                 checkClosures()
@@ -281,7 +311,9 @@ struct RouteDetailView: View {
             guard thenStart else { return }
             // Only start if the new line is actually clear; otherwise ask again, honestly.
             checkClosures()
-            if blockingClosures.isEmpty { start() } else { replanFailed = true; confirmClosedStart = true }
+            if !blockingClosures.isEmpty { replanFailed = true; confirmClosedStart = true }
+            else if gapCheck?.id != gapID { startWhenChecked = gapID }
+            else if startStatus.warning == nil { start() }
         }
     }
 
@@ -371,19 +403,34 @@ struct RouteDetailView: View {
         return max(1, min(after, pinAlongs.count - 1))
     }
 
-    /// Saved routes keep the vertices but not the gap list. Exclude pin links (up to 500 m)
-    /// and genuine long edges on either network.
-    nonisolated static func hasLongGap(_ line: [Coord], connectors: PCNGraph, roads: RoadGraph?) -> Bool {
+    /// Older saves have no fallback list. Check each straight waypoint leg, ignoring stored altitude and stop IDs.
+    nonisolated static func hasLongGap(_ line: [Coord], waypoints: [Coord] = [], connectors: PCNGraph, roads: RoadGraph?) -> Bool {
         zip(line, line.dropFirst()).contains { a, b in
-            Geo.distance(a.cl, b.cl) > 500 &&
-            RoutePathKind.distances([a, b], connectors: connectors, roads: roads).paths[.unknown] != nil
+            let distance = Geo.distance(a.cl, b.cl)
+            guard distance > PCNRouting.gapEpsilon else { return false }
+            guard distance > 500 || line.count == 2 || zip(waypoints, waypoints.dropFirst()).contains(where: {
+                $0.lat == a.lat && $0.lon == a.lon && $1.lat == b.lat && $1.lon == b.lon
+            }) else { return false }
+            return RoutePathKind.distances([a, b], connectors: connectors, roads: roads).paths[.unknown] != nil
         }
     }
 
     #if DEBUG
     static func selfCheck() {
+        let failed = startStatus(planned: .regular, bike: .pab, gap: false)
+        assert(!failed.allowed && failed.warning != nil, "a failed bike change must explain why Start is disabled")
+        assert(!startStatus(planned: .pab, bike: .tricycle, gap: false).allowed)
+        assert(startStatus(planned: .pab, bike: .pab, gap: false).allowed)
+        assert(!startStatus(planned: .regular, bike: .regular, gap: nil).allowed, "wait for the current line's gap check")
+        assert(!startStatus(planned: .regular, bike: .regular, gap: true, reverse: true).allowed, "block a saved route against traffic")
+        let fallback = startStatus(planned: .regular, bike: .regular, gap: true)
+        assert(fallback.allowed && fallback.warning != nil, "warn beside Start without blocking a straight fallback")
+
         let a = Coord(lat: 1.30, lon: 103.8), b = Coord(lat: 1.31, lon: 103.8)
         let line = [a, b]
+        assert(replanLit(nil, saved: true), "editing a lit route must keep its lighting preference")
+        assert(!replanLit(false, saved: true) && replanLit(true, saved: nil))
+        assert(!replanLit(nil, saved: nil))
         let lit = RoutePlan(polyline: line, lit: true)
         assert(litMessage(lit, previous: [Coord(a.cl, alt: 4), b]) == "This is already the best-lit way I know.")
         assert(litMessage(lit, previous: [a, Coord(lat: 1.305, lon: 103.81), b]) == "I've moved it onto lit ways.")
@@ -403,6 +450,11 @@ struct RouteDetailView: View {
             let connectors = PCNGraph(polylines: [[a, b]])
             assert(!hasLongGap([a, b], connectors: connectors, roads: nil), "a long mapped edge is fine")
             assert(hasLongGap([a, b, c], connectors: connectors, roads: nil), "warn about a gap within a longer trip")
+            let stops = [103.800, 103.803, 103.805].map { Coord(lat: 1.380, lon: $0) }
+            let elevated = stops.map { Coord($0.cl, alt: 5) }
+            assert(hasLongGap(elevated, waypoints: stops, connectors: connectors, roads: nil), "warn for short unmapped legs on an old save")
+            let short = [Coord(lat: 1.380, lon: 103.800), Coord(lat: 1.380, lon: 103.801)]
+            assert(hasLongGap(short, connectors: connectors, roads: nil), "a short straight fallback still needs a warning")
         }
         assert(stopIndex(along: 500, pinAlongs: [0, 1000]) == 1, "between start and finish")
         assert(stopIndex(along: 1000, pinAlongs: [0, 1000, 2000]) == 1, "insert before an equal offset")

@@ -21,10 +21,13 @@ struct RoutePlan: Sendable {
     /// Sub-polylines that leave the PCN onto roads/paths (build-time only, not
     /// persisted). Drawn distinctly so the rider can reject or redirect them.
     var offConnectorSegments: [[Coord]] = []
+    /// Road routes include their snapped vertices. Two points mean a straight fallback.
+    var fallbackSegments: [[Coord]] { offConnectorSegments.filter { $0.count == 2 } }
     /// Total off-connector distance, for the "1.2 km off-connector" summary.
     var offConnectorMeters: Double = 0
     /// Where a straight fallback leg crosses an expressway or another no-bike way (spec 6a).
     var noBikeCrossings: [Coord] = []
+    var reversesOneWay = false
     /// The bike it was planned for.
     var bike: BikeType = .regular
     /// Footpath stretches a PAB must push along (LTA: no riding PABs on footpaths).
@@ -179,9 +182,10 @@ enum Routing {
             plan.offConnectorMeters = Geo.cumulative(poly.coordinates).last ?? 0
         }
         // A straight leg (two points, only ever a fallback) is not a legal way for a restricted bike.
-        if bike.restricted, plan.offConnectorSegments.contains(where: {
-            $0.count == 2 && Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon
+        if bike.restricted, plan.fallbackSegments.contains(where: {
+            Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon
         }) { throw RoutingError.noLegalWay(bike) }
+        plan.reversesOneWay = plan.fallbackSegments.contains { roads?.reversesOneWay($0[0], $0[1], bike: bike) == true }
         // Overlap the edge scan with turns, crossings and elevation.
         let connectors = await PCNDataset.graph()
         let breakdown = Task.detached { [poly] in
@@ -301,6 +305,8 @@ extension Route {
     /// always follows the new line, never the old one.
     func apply(_ plan: RoutePlan) {
         polylineData = Blob.encode(plan.polyline)
+        let gaps = plan.fallbackSegments.filter { Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon }
+        fallbackData = gaps.isEmpty ? nil : Blob.encode(gaps)
         stepData = Blob.encode(plan.steps)
         distanceMeters = plan.distance
         footpathMeters = plan.footpathMeters
@@ -396,6 +402,13 @@ extension Routing {
 extension Routing {
     #if DEBUG
     static func selfCheckTimes() async {
+        let stops = [103.800, 103.803, 103.805].map { Coord(lat: 1.380, lon: $0) }
+        guard let gaps = try? await plan(through: stops, mode: .fast) else { return assertionFailure("missing fallback plan") }
+        let unmapped = Route.make(name: "Gaps", mode: .fast, waypoints: stops, plan: gaps)
+        assert(Blob.decode([[Coord]].self, unmapped.fallbackData) == [[stops[0], stops[1]], [stops[1], stops[2]]])
+        unmapped.apply(RoutePlan())
+        assert(unmapped.fallbackData == nil, "a new plan must clear old gaps")
+
         let pins = [Coord(lat: 1.305, lon: 103.833), Coord(lat: 1.2847, lon: 103.8443)]
         var sawFootpath = false
         for (mode, speed) in [(RideMode.fast, 20.0), (.moderate, 18.0), (.leisure, 12.5)] {
@@ -424,6 +437,12 @@ extension Routing {
 
     /// Plan-level no-bike checks (spec 6a), async because planning is.
     static func selfCheckNoBike() async {
+        #if DEBUG
+        let from = Coord(lat: 1.398549, lon: 103.906509)
+        let to = Coord(lat: 1.398236, lon: 103.906258)
+        let reverse = try? await plan(through: [from, to], mode: .fast)
+        assert(reverse?.reversesOneWay == true, "flag a fallback against traffic")
+        #endif
         // Pins out in the strait: no road within reach, so the leg is straight, across a toy expressway.
         let toy = [NoBikeLine(kind: "expressway", name: "Toy", pts: [Coord(lat: 1.19, lon: 103.905), Coord(lat: 1.21, lon: 103.905)])]
         let sea = try? await plan(through: [Coord(lat: 1.20, lon: 103.90), Coord(lat: 1.20, lon: 103.91)], mode: .fast, noBikeLines: toy)

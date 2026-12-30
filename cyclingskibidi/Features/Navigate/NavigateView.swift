@@ -122,7 +122,7 @@ struct NavigateView: View {
             if !Task.isCancelled, recorder.kitNote == note { recorder.dismissKitNote() }
         }
         // The banner shows it; VoiceOver hears it once per approach.
-        .onChange(of: recorder.crossingAhead?.key) {
+        .onChange(of: recorder.crossingAnnouncementID) {
             guard let c = recorder.crossingAhead else { return }
             UIAccessibility.post(notification: .announcement, argument: "\(c.title) \(c.detail)")
         }
@@ -239,7 +239,7 @@ struct NavigateView: View {
     /// Park and walk: at the parking, where to lock up and the walk on (Kit, voice says it once).
     @ViewBuilder
     private var parkCard: some View {
-        if recorder.atParking, let leg = recorder.walkLeg, recorder.alarm == nil, recorder.fallPhase == .none {
+        if !placing, recorder.atParking, let leg = recorder.walkLeg, recorder.alarm == nil, recorder.fallPhase == .none {
             KitBubble(label: "Kit · park here", text: "\(leg.parkLine)\n\(leg.walkLine)") {
                 KitButton(title: "Start walking", icon: "kit-icon-play", style: .primary) {
                     recorder.startWalking()
@@ -371,9 +371,11 @@ struct NavigateView: View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(HStackLayout(spacing: 10)) : AnyLayout(VStackLayout(spacing: 10))
         return layout {
-            KitIconButton(icon: "kit-icon-hazard", label: "Mark obstacle", caution: true, size: 52) {
-                placing = true
-                showSheet = false
+            if recorder.stage == .riding {
+                KitIconButton(icon: "kit-icon-hazard", label: "Mark obstacle", caution: true, size: 52) {
+                    placing = true
+                    showSheet = false
+                }
             }
             KitIconButton(icon: "kit-icon-locate", label: "Recenter map", size: 52) {
                 recenter()
@@ -461,18 +463,20 @@ struct NavigateView: View {
                         Button("Keep riding", role: .cancel) {}
                     } message: { Text("Your ride is saved to your stats.") }
             }
-            // Answered from the bundled places, then ridden to as the next stop.
-            HStack(spacing: 12) {
-                KitButton(title: "Nearest water", style: .tertiary) {
-                    detent = .height(190)
-                    recorder.rideToNearest("drinkingWater", called: "water")
+            if recorder.stage == .riding {
+                // Answered from the bundled places, then ridden to as the next stop.
+                HStack(spacing: 12) {
+                    KitButton(title: "Nearest water", style: .tertiary) {
+                        detent = .height(190)
+                        recorder.rideToNearest("drinkingWater", called: "water")
+                    }
+                    KitButton(title: "Nearest toilet", style: .tertiary) {
+                        detent = .height(190)
+                        recorder.rideToNearest("toilets", called: "toilet")
+                    }
                 }
-                KitButton(title: "Nearest toilet", style: .tertiary) {
-                    detent = .height(190)
-                    recorder.rideToNearest("toilets", called: "toilet")
-                }
+                .disabled(recorder.rerouting)
             }
-            .disabled(recorder.rerouting)
             #if DEBUG
             KitButton(title: "Simulate fall", icon: "kit-icon-hazard", style: .tertiary) { recorder.fallDetected() }
             #endif
@@ -660,7 +664,7 @@ nonisolated struct BannerMessage: Equatable {
         if let failure { return .init(kind: .failure, label: "Kit · no way round", text: failure) }
         if let blocked {
             return .init(kind: .blocked, label: "Kit · no way round",
-                         text: "The detour crosses a new no-bike area. I'll try again in 100 m.",
+                         text: "Bikes aren't allowed on the way round I found. I'll try again in 100 m.",
                          headline: "Off route", subtitle: blocked)
         }
         if let hazard, walking == nil {

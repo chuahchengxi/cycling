@@ -137,12 +137,55 @@ nonisolated struct RoadGraph: Sendable {
     }
     #endif
 
+    private func directedFlags(_ u: Int, _ v: Int) -> EdgeFlags? {
+        (Int(first[u])..<Int(first[u + 1])).first { to[$0] == UInt32(v) }.map { flags[$0] }
+    }
+
     /// Flags of the edge u -> v, if there is one either way.
     func edgeFlags(_ u: Int, _ v: Int) -> EdgeFlags? {
-        func find(_ a: Int, _ b: Int) -> EdgeFlags? {
-            (Int(first[a])..<Int(first[a + 1])).first { to[$0] == UInt32(b) }.map { flags[$0] }
+        directedFlags(u, v) ?? directedFlags(v, u)
+    }
+
+    private func reversesOneWay(_ u: Int, _ v: Int, bike: BikeType) -> Bool {
+        guard u != v, directedFlags(u, v) == nil, let reverse = directedFlags(v, u) else { return false }
+        return !bike.walks(reverse)
+    }
+
+    func reversesOneWay(_ a: Coord, _ b: Coord, bike: BikeType) -> Bool {
+        reversedEdge(a, b, bike: bike) != nil
+    }
+
+    /// Return the legal direction. A pin can lie partway along an edge, including
+    /// when neither end of a straight fallback is a graph vertex.
+    private func reversedEdge(_ a: Coord, _ b: Coord, bike: BikeType) -> (from: Int, to: Int)? {
+        if a.lat == b.lat && a.lon == b.lon { return nil }
+        let start = node(at: a), end = node(at: b)
+        if let start, let end {
+            return reversesOneWay(start, end, bike: bike) ? (end, start) : nil
         }
-        return find(u, v) ?? find(v, u)
+        // Short edges start within 201 m. Longer ones are indexed along their length.
+        let sources = end.map { [Int32($0)] } ?? candidates(near: b, radius: 203, includeLongEdges: true)
+        for id in sources {
+            let u = Int(id)
+            for e in Int(first[u])..<Int(first[u + 1]) {
+                let v = Int(to[e])
+                if let start, start != v { continue }
+                let origin = coord(u).cl
+                let edge = Geo.project(coord(v).cl, origin: origin)
+                let length = hypot(edge.x, edge.y)
+                guard length > 0 else { continue }
+                // Allow for rounding both pins and nodes to six decimal places.
+                func along(_ pin: Coord) -> Double? {
+                    let p = Geo.project(pin.cl, origin: origin)
+                    guard abs(p.x * edge.y - p.y * edge.x) <= 0.15 * length else { return nil }
+                    let d = (p.x * edge.x + p.y * edge.y) / length
+                    return d >= -0.1 && d <= length + 0.1 ? d : nil
+                }
+                if let x = along(a), let y = along(b), x - y > 0.1,
+                   reversesOneWay(v, u, bike: bike) { return (u, v) }
+            }
+        }
+        return nil
     }
 
     /// Include the unsnapped ends in total distance, but count only known covered edges.
@@ -360,8 +403,43 @@ nonisolated struct RoadGraph: Sendable {
               let t = nearest(b, bike: bike, avoiding: closed) else { return nil }
         let extra = penalties(closed: closed, walk: walk)
         func search(_ start: Int, _ end: Int) -> [Coord]? {
-            path(from: start, to: end, profile: profile, extra: extra, scenic: scenic, scenicStrength: scenicStrength,
-                 bike: bike, lit: lit, bigRoads: bigRoads, preferShelter: preferShelter).map { [a] + $0 + [b] }
+            var start = start, end = end
+            if profile != .walk {
+                if reversesOneWay(s, start, bike: bike) || reversesOneWay(end, t, bike: bike) { return nil }
+                // Use the other end of the same edge only for short, legal pin links.
+                func usable(_ pin: Coord, _ edge: (from: Int, to: Int), toward node: Int) -> Bool {
+                    let point = coord(node)
+                    return self.node(at: pin) == nil && Geo.distance(pin.cl, point.cl) <= 150 &&
+                        !closed.contains { $0.intersects(pin, point) } &&
+                        (Int(first[edge.from])..<Int(first[edge.from + 1])).contains { to[$0] == edge.to && allows(bike, $0) }
+                }
+                if let edge = reversedEdge(a, coord(start), bike: bike) {
+                    guard usable(a, edge, toward: edge.to) else { return nil }
+                    start = edge.to
+                }
+                if let edge = reversedEdge(coord(end), b, bike: bike) {
+                    guard usable(b, edge, toward: edge.from) else { return nil }
+                    end = edge.from
+                }
+            }
+            func line(closureCost: Float) -> [Coord]? {
+                path(from: start, to: end, profile: profile, extra: extra, scenic: scenic, scenicStrength: scenicStrength,
+                     bike: bike, lit: lit, bigRoads: bigRoads, preferShelter: preferShelter, closureCost: closureCost)
+            }
+            // Compare against the usual ride before per-edge penalties can hide a shorter closed way.
+            guard var best = line(closureCost: 0) else { return nil }
+            if !closed.isEmpty, zip(best, best.dropFirst()).contains(where: { u, v in closed.contains { $0.intersects(u, v) } }) {
+                let links = Geo.distance(a.cl, coord(start).cl) + Geo.distance(coord(end).cl, b.cl)
+                func metres(_ line: [Coord]) -> Double {
+                    zip(line, line.dropFirst()).reduce(links) { $0 + Geo.distance($1.0.cl, $1.1.cl) }
+                }
+                // Clear of every closure if that's not far longer; else as little of them as that allows.
+                let through = metres(best)
+                for cost in [Float.infinity, Float(PCNGraph.closedExtraMeters)] {
+                    if let way = line(closureCost: cost), PCNRouting.preferOpen(metres(way), overClosed: through) { best = way; break }
+                }
+            }
+            return [a] + best + [b]
         }
         if let line = search(s, t) { return line }
         // Keep working island routes. Retry both ends just once on the mainland.
@@ -378,7 +456,8 @@ nonisolated struct RoadGraph: Sendable {
     }
 
     private func path(from s: Int, to t: Int, profile: Profile, extra: (nodes: [Int32: Float], edges: [Int: Float]),
-                      scenic: Set<Int32>, scenicStrength: Double, bike: BikeType, lit: Bool, bigRoads: Float, preferShelter: Bool) -> [Coord]? {
+                      scenic: Set<Int32>, scenicStrength: Double, bike: BikeType, lit: Bool, bigRoads: Float, preferShelter: Bool,
+                      closureCost: Float) -> [Coord]? {
         if s == t { return [coord(s)] }
         let pretty = scenic.isEmpty ? Float(1) : Float(1 - PCNGraph.maxScenicDiscount * min(max(scenicStrength, 0), 1))
         // PABs in a hurry ride on roads: paths cost a little more than any road below trunk.
@@ -413,7 +492,8 @@ nonisolated struct RoadGraph: Sendable {
                 else if profile == .quiet, edge.contains(.footway), !edge.contains(.ltaCycling) { w *= Self.footpathFactor }
                 if lit { w *= Self.darkFactor(edge, cls: kind) }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
-                w += max(extra.nodes[Int32(v)] ?? 0, extra.edges[e] ?? 0)
+                let penalty = max(extra.nodes[Int32(v)] ?? 0, extra.edges[e] ?? 0)
+                w += penalty == Float(PCNGraph.closedExtraMeters) ? closureCost : penalty
                 // A path on or off a crossing node: half each way, so going straight over pays it all
                 // and riding along the road pays nothing.
                 if kind <= 1, crossings.contains(u32) || crossings.contains(Int32(v)) { w += Float(PCNGraph.crossingExtraMeters) / 2 }
@@ -473,11 +553,24 @@ extension RoadGraph {
         put([UInt32(0), 2, 4, 5, 5, 6, 7, 8])
         put([UInt32(1), 3, 0, 2, 1, 2, 6, 5])
         put([UInt16(222), 22, 222, 222, 222, 22, 222, 222])
-        put([UInt8](repeating: 0, count: 16))
+        put([UInt8](repeating: 0, count: 8))
+        put([UInt8(0), 0, 0, 0, 0, EdgeFlags.footway.rawValue, 0, 0])   // 4 -> 2 is a footpath
         guard let g = RoadGraph(data: d) else { return assertionFailure("toy road graph did not load") }
         let p = (0..<7).map(g.coord)
-        assert(g.route(p[3], p[2], profile: .fast) == [p[3], p[0], p[1], p[2], p[2]], "leave a dead end")
-        assert(g.route(p[0], p[4], profile: .quiet) == [p[0], p[0], p[1], p[2], p[4]], "reach an entrance")
+        let nearExit = Coord(lat: p[0].lat, lon: 103.79992)
+        let nearEntry = Coord(lat: p[0].lat, lon: 103.80208)
+        assert(g.route(p[1], nearExit, profile: .fast)?.dropLast().last == p[0])
+        assert(g.route(nearEntry, p[1], profile: .quiet)?[1] == p[2])
+        assert(!g.reversesOneWay(p[2], nearEntry, bike: .pab))
+        let closed = NoGoCircle(coord: p[3], radiusMeters: 4)
+        assert(g.route(p[3], p[2], profile: .fast, closed: [closed]) == nil, "a closure must not force a backward pin link")
+        assert(g.route(p[3], p[2], profile: .fast, bike: .pab) == nil, "a PAB cannot ride out against traffic")
+        assert(g.route(p[3], p[2], profile: .fast) == nil, "do not leave against a one-way")
+        assert(g.route(p[0], p[4], profile: .quiet) == nil, "do not arrive against a one-way")
+        assert(g.route(p[2], p[4], profile: .fast) == nil, "retry must not collapse a one-way to one node")
+        assert(g.route(p[3], p[2], profile: .walk) != nil, "walking may leave either way")
+        assert(g.route(p[4], p[2], profile: .fast) == [p[4], p[4], p[2], p[2]])
+        assert(g.route(p[2], p[4], profile: .fast, bike: .pab) != nil, "push either way on a footpath")
         assert(g.route(p[5], p[6], profile: .fast) == [p[5], p[5], p[6], p[6]], "stay on the island")
     }
 
@@ -511,21 +604,57 @@ extension RoadGraph {
     }
 
     private static func selfCheckClosures() {
-        // A–B is 890 m long. A–C–D–B runs parallel 56 m away.
-        var d = Data("RDG2".utf8)
-        func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
-        put([UInt32(4), 8])
-        put([Int32(1_300_000), 1_300_000, 1_300_500, 1_300_500])
-        put([Int32(103_800_000), 103_808_000, 103_800_000, 103_808_000])
-        put([UInt32(0), 2, 4, 6, 8])
-        put([UInt32(1), 2, 0, 3, 0, 3, 1, 2])
-        put([UInt16(1780), 112, 1780, 112, 112, 1780, 112, 1780])
-        put([UInt8](repeating: 0, count: 16))
-        guard let g = RoadGraph(data: d) else { return assertionFailure("toy detour graph did not load") }
+        // A–B is 890 m long. A–C–D–B runs parallel, `side` half-metres away.
+        func toy(lat: Int32 = 1_300_500, side: UInt16 = 112, split: Bool = false) -> RoadGraph? {
+            var d = Data("RDG2".utf8)
+            func put<T>(_ xs: [T]) { xs.withUnsafeBytes { d.append(contentsOf: $0) } }
+            if split {
+                put([UInt32(5), 5])
+                put([Int32(1_300_000), 1_300_000, lat, lat, 1_300_000])
+                put([Int32(103_800_000), 103_808_000, 103_800_000, 103_808_000, 103_804_000])
+                put([UInt32(0), 2, 2, 3, 4, 5])
+                put([UInt32(4), 2, 3, 1, 1])
+                put([UInt16(890), side, 1780, side, 890])
+                put([UInt8](repeating: 0, count: 10))
+                return RoadGraph(data: d)
+            }
+            put([UInt32(4), 8])
+            put([Int32(1_300_000), 1_300_000, lat, lat])
+            put([Int32(103_800_000), 103_808_000, 103_800_000, 103_808_000])
+            put([UInt32(0), 2, 4, 6, 8])
+            put([UInt32(1), 2, 0, 3, 0, 3, 1, 2])
+            put([UInt16(1780), side, 1780, side, side, 1780, side, 1780])
+            put([UInt8(0), 5, 0, 5, 5, 5, 5, 5])   // cycleway through the closure, primary roads around it
+            put([UInt8](repeating: 0, count: 8))
+            return RoadGraph(data: d)
+        }
+        guard let g = toy(), let far = toy(lat: 1_330_000, side: 6670) else { return assertionFailure("toy detour graph did not load") }
         let a = g.coord(0), b = g.coord(1), c = g.coord(2), end = g.coord(3)
         let mark = NoGoCircle(coord: Coord(lat: 1.3, lon: 103.804), radiusMeters: 40)
         assert(g.route(a, b, profile: .fast) == [a, a, b, b])
         assert(g.route(a, b, profile: .fast, closed: [mark]) == [a, a, c, end, b, b])
+        assert(g.route(a, b, profile: .quiet, closed: [mark]) == [a, a, c, end, b, b], "take the open primary roads")
+        assert(far.route(a, b, profile: .quiet, closed: [mark]) == [a, a, b, b], "no 7 km detour round a 900 m closure")
+        // A closure on each half of the direct way charges two penalties.
+        guard let twice = toy(lat: 1_308_000, side: 1779, split: true) else { return assertionFailure() }
+        let marks = [103.802, 103.806].map { NoGoCircle(coord: Coord(lat: a.lat, lon: $0), radiusMeters: 40) }
+        assert(twice.route(a, b, profile: .fast, closed: marks) == [a, a, twice.coord(4), b, b],
+               "two closure penalties must not buy an extra 1.8 km")
+        // Straight on meets two closures, a small bend one, and the only clear way is 6 km longer.
+        var least = Data("RDG2".utf8)
+        func add<T>(_ xs: [T]) { xs.withUnsafeBytes { least.append(contentsOf: $0) } }
+        add([UInt32(5), 6])
+        add([Int32(1_300_000), 1_300_000, 1_300_000, 1_301_000, 1_330_000])
+        add([Int32(103_800_000), 103_808_000, 103_804_000, 103_804_000, 103_804_000])
+        add([UInt32(0), 3, 3, 4, 5, 6])
+        add([UInt32(2), 3, 4, 1, 1, 1])
+        add([UInt16(890), 917, 6730, 890, 917, 6730])
+        add([UInt8](repeating: 0, count: 12))
+        guard let bends = RoadGraph(data: least) else { return assertionFailure("toy bend graph did not load") }
+        let shut = [(1.3, 103.802), (1.3, 103.806), (1.3005, 103.802)].map { NoGoCircle(coord: Coord(lat: $0.0, lon: $0.1), radiusMeters: 20) }
+        assert(bends.route(a, b, profile: .fast, closed: shut) == [a, a, bends.coord(3), b, b], "ride through as little closed path as possible")
+        let other = NoGoCircle(coord: Coord(lat: c.lat, lon: mark.coord.lon), radiusMeters: 10)
+        assert(g.route(a, b, profile: .quiet, closed: [mark, other]) == [a, a, b, b], "keep a route if both ways are shut")
         assert(g.route(b, a, profile: .fast, closed: [mark]) == [b, b, end, c, a, a])
         let pin = NoGoCircle(coord: a, radiusMeters: 10)
         assert(g.route(a, b, profile: .fast, closed: [pin]) == [a, c, end, b, b], "leave the closed area")
@@ -744,6 +873,14 @@ enum RoadNetwork {
     static func selfCheck() async {
         guard let g = await graph() else { return assertionFailure("roads.bin missing or unreadable") }
         assert(g.nodeCount > 100_000, "road graph too small: \(g.nodeCount)")
+        let start = Coord(lat: 1.398549, lon: 103.906509), end = Coord(lat: 1.398236, lon: 103.906258)
+        assert(g.route(start, end, profile: .fast) == nil, "retry must not ride backwards")
+        #if DEBUG
+        let pin = Coord(lat: 1.398424, lon: 103.906409)
+        assert(g.reversesOneWay(start, pin, bike: .regular), "saved mid-block reversal")
+        assert(!g.reversesOneWay(pin, start, bike: .regular))
+        assert(g.route(start, pin, profile: .fast)?.dropLast().last != start, "do not finish backwards")
+        #endif
         // Along Orchard Road: a real route, not much longer than the crow flies.
         let a = Coord(lat: 1.3040, lon: 103.8318), b = Coord(lat: 1.3005, lon: 103.8390)
         let crow = Geo.distance(a.cl, b.cl)

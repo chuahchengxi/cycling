@@ -66,6 +66,7 @@ struct cyclingskibidiApp: App {
         TilePack.selfCheck()
         RideMode.selfCheck()
         QuickRideComparison.selfCheck()
+        QuickRideView.selfCheck()
         Route.selfCheckWalkClosures()
         RoutePathKind.selfCheckKidsWarning()
         Routing.selfCheck()

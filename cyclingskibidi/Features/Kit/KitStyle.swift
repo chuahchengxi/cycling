@@ -194,8 +194,10 @@ struct KitButtonLabel: View {
         .contentShape(Rectangle())
         // Sage and terracotta are light fills: their ink stays dark in both themes (AA).
         .environment(\.colorScheme, filled ? .light : colorScheme)
+        .opacity(isEnabled ? 1 : 0.5)
     }
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
 }
 
 /// The label chip ("KIT · NO BIKES"): pixel icon, small caps, 2 pt ink border.

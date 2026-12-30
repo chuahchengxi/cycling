@@ -30,7 +30,21 @@ struct QuickRideView: View {
     @State private var showingInterests = false
     @State private var showingMarks = false
     @State private var showingSettings = false
-    @State private var results: [Sight]?
+    @State private var results: (query: String, hits: [Sight])?
+
+    private static func visibleResults(_ results: (query: String, hits: [Sight])?, for query: String) -> [Sight]? {
+        results?.query == query ? results?.hits : nil
+    }
+
+    #if DEBUG
+    static func selfCheck() {
+        let park = Sight(name: "East Coast Park")
+        assert(visibleResults(("park", [park]), for: "station") == nil, "Hide old places during a new search")
+        assert(visibleResults(("xyz", []), for: "park") == nil, "Hide the old no-match message too")
+        assert(visibleResults(("park", [park]), for: "park")?.first?.id == park.id)
+        assert(visibleResults(("xyz", []), for: "xyz")?.isEmpty == true)
+    }
+    #endif
 
     var body: some View {
         ScrollView {
@@ -47,7 +61,7 @@ struct QuickRideView: View {
 
                 if query.isEmpty {
                     start.transition(appear)
-                } else if let results {
+                } else if let results = Self.visibleResults(results, for: query) {
                     found(results).transition(appear)
                 } else {
                     ProgressView("Searching…")
@@ -77,12 +91,12 @@ struct QuickRideView: View {
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .sensoryFeedback(.selection, trigger: mode)
         .onChange(of: profileRaw) { request = nil }
-        .onChange(of: query) { request = nil; if query.isEmpty { results = nil } }   // the old list stays until the new one lands
+        .onChange(of: query) { request = nil; if query.isEmpty { results = nil } }
         .task(id: [AnyHashable(query), AnyHashable(here.map { Coord($0) })]) { [query, here] in
             guard !query.isEmpty else { return }
             let hits = await Discovery.searchPlaces(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
             guard !Task.isCancelled, query == self.query else { return }
-            results = hits
+            results = (query, hits)
         }
         .onDisappear { request = nil }
         .sheet(item: $request, onDismiss: openPending) { ride in

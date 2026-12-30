@@ -52,17 +52,17 @@ nonisolated enum NoBike {
 
     private static let overlapTolerance = 1.0   // metres
 
-    /// Where a straight leg crosses any no-bike line. Crossings within 30 m are one
-    /// (a shared vertex, or both carriageways of one expressway).
+    /// Merge nearby warnings, but retain each distinct expressway crossing for reroutes.
     static func crossings(of leg: [Coord], lines: [NoBikeLine] = NoBike.lines) -> [Coord] {
         var out: [Coord] = []
-        func add(_ x: Coord) { if !out.contains(where: { Geo.distance($0.cl, x.cl) < 30 }) { out.append(x) } }
         for (a, b) in zip(leg, leg.dropFirst()) {
             let pad = overlapTolerance / 111_000   // Singapore, either axis
             let lo = (min(a.lat, b.lat) - pad, max(a.lat, b.lat) + pad, min(a.lon, b.lon) - pad, max(a.lon, b.lon) + pad)
             for line in lines where line.box.0 <= lo.1 && line.box.1 >= lo.0 && line.box.2 <= lo.3 && line.box.3 >= lo.2 {
                 for (c, d) in zip(line.pts, line.pts.dropFirst()) {
-                    if let x = intersection(a, b, c, d, includeOverlap: true) { add(x) }
+                    guard let x = intersection(a, b, c, d, includeOverlap: true) else { continue }
+                    let merge = line.kind == "expressway" ? 0.01 : 30.0
+                    if !out.contains(where: { Geo.distance($0.cl, x.cl) < merge }) { out.append(x) }
                 }
             }
         }
@@ -77,6 +77,30 @@ nonisolated enum NoBike {
         segments.flatMap { seg -> [Coord] in
             guard seg.count > 2 else { return crossings(of: seg, lines: lines) }
             return crossings(of: Array(seg.prefix(2)), lines: lines) + crossings(of: Array(seg.suffix(2)), lines: lines)
+        }
+    }
+
+    /// One per place, for showing: both carriageways of an expressway are one crossing to a rider.
+    static func merged(_ crossings: [Coord]) -> [Coord] {
+        crossings.reduce(into: []) { out, x in if !out.contains(where: { Geo.distance($0.cl, x.cl) < 30 }) { out.append(x) } }
+    }
+
+    /// A nearby accepted warning only covers an expressway at the same place on that road.
+    static func sharedCrossings(_ crossings: [Coord], accepted: [Coord], lines: [NoBikeLine] = NoBike.lines) -> Bool {
+        crossings.allSatisfy { point in
+            let nearby = accepted.filter { Geo.distance($0.cl, point.cl) <= 30 }
+            guard !nearby.isEmpty else { return false }
+            let pad = overlapTolerance / 111_000
+            for road in lines where road.kind == "expressway" {
+                guard road.box.0 - pad <= point.lat, road.box.1 + pad >= point.lat,
+                      road.box.2 - pad <= point.lon, road.box.3 + pad >= point.lon else { continue }
+                let line = road.pts.map(\.cl), cum = Geo.cumulative(line)
+                func onRoad(_ p: Coord) -> Bool {
+                    (Geo.snap(p.cl, to: line, cumulative: cum)?.lateral ?? .infinity) <= overlapTolerance
+                }
+                if onRoad(point), !nearby.contains(where: onRoad) { return false }
+            }
+            return true
         }
     }
 

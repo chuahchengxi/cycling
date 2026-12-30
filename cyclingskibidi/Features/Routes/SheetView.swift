@@ -20,6 +20,7 @@ struct SheetView: View {
     var kitByModel = false
     /// "Re-planned for your folding bike", or why there's no legal way for it.
     var bikeNote: String? = nil
+    let startStatus: (allowed: Bool, warning: String?)
     let bike: BikeType
     var restLevel: RiderLevel = .regular
     /// Kit's after-dark line (`nightLine`); nil by day. Grows the collapsed brief to `nightDetent`.
@@ -56,9 +57,17 @@ struct SheetView: View {
     static let nightDetent = PresentationDetent.height(320)
     private var collapsed: Bool { currentDetent != .large }
 
+    private var scanID: [AnyHashable] {
+        [AnyHashable(route.polylineData), AnyHashable(route.noBikeData)] + closures.active.map { AnyHashable($0.id) }
+    }
+
+    private static func acceptsScan(_ id: [AnyHashable], current: [AnyHashable], cancelled: Bool) -> Bool {
+        !cancelled && id == current
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            if dynamicTypeSize.isAccessibilitySize {
+            if dynamicTypeSize.isAccessibilitySize && startStatus.warning == nil {
                 Text(Fmt.km(route.distanceMeters)).font(.title2.bold())
                     .lineLimit(1).minimumScaleFactor(0.6)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -87,6 +96,7 @@ struct SheetView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         if dynamicTypeSize.isAccessibilitySize {
+                            if startStatus.warning != nil { Text(Fmt.km(route.distanceMeters)).font(.title2.bold()) }
                             Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel))).font(.title2.bold())
                             Text(route.difficulty.rawValue).font(.title2.bold())
                             ModeTag(mode: route.mode)
@@ -129,17 +139,22 @@ struct SheetView: View {
             }
         }
         .sheet(item: $selectedSight) { SightSheet(sight: $0) }
-        .task(id: [AnyHashable(route.polylineData)] + closures.active.map { AnyHashable($0.id) }) {
+        .task(id: scanID) {
+            let id = scanID
+            noBike = ([], [])
+            hazards = []
             let (polyline, found) = (route.polyline, route.noBikeCrossings)
             let walk = closures.active.filter { $0.kind == .noCycling }
             let circles = walk.flatMap(\.noGoCircles), names = walk.flatMap { c in c.noGoCircles.map { _ in c.name } }
-            (noBike, hazards) = await Task.detached {
+            let result = await Task.detached {
                 let line = polyline.map(\.cl), cum = Geo.cumulative(line)
                 var seen: Set<String> = []   // an out-and-back meets each one twice; the brief lists the place once
-                return ((found.map { NoBike.describe($0, on: line, cumulative: cum) },
+                return ((NoBike.merged(found).map { NoBike.describe($0, on: line, cumulative: cum) },
                          NoBike.walkStretches(on: polyline, walk: circles, names: names)),
                         Hazards.along(line, cumulative: cum).filter { seen.insert($0.hazard.key).inserted })
             }.value
+            guard Self.acceptsScan(id, current: scanID, cancelled: Task.isCancelled) else { return }
+            (noBike, hazards) = result
         }
     }
 
@@ -217,6 +232,12 @@ struct SheetView: View {
     }
 
     static func selfCheckNight() {
+        #if DEBUG
+        let old: [AnyHashable] = [Data([1]), "closed"], new: [AnyHashable] = [Data([2]), "closed"]
+        assert(!acceptsScan(old, current: new, cancelled: false), "a late scan cannot replace the new line's warnings")
+        assert(!acceptsScan(new, current: new, cancelled: true), "ignore a cancelled scan even after switching back")
+        assert(acceptsScan(new, current: new, cancelled: false))
+        #endif
         let sg = Coord(lat: 1.3521, lon: 103.8198)
         func at(_ h: Int, _ m: Int) -> Date { Closures.sg.date(bySettingHour: h, minute: m, second: 0, of: Closures.day("2026-11-30")!)! }
         assert(nightLine(start: at(12, 0), seconds: 3600, at: sg) == nil, "a midday hour is daylight")
@@ -506,8 +527,13 @@ struct SheetView: View {
 
     /// The one Kit primary button on the brief: same square sage button as every other screen.
     private var startButton: some View {
-        KitButton(title: "Start ride", icon: "kit-icon-play", style: .primary, action: onStart)
-            .disabled(route.polyline.count < 2 || replanning)
+        VStack(spacing: 8) {
+            if let warning = startStatus.warning, !replanning {
+                Text(warning).font(.footnote.bold()).fixedSize(horizontal: false, vertical: true)
+            }
+            KitButton(title: "Start ride", icon: "kit-icon-play", style: .primary, action: onStart)
+                .disabled(route.polyline.count < 2 || replanning || !startStatus.allowed)
+        }
     }
 }
 

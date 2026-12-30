@@ -193,6 +193,8 @@ final class Route {
     var waypointData: Data?
     /// The road-snapped line between them.
     var polylineData: Data?
+    /// Straight fallback segments over the snap tolerance, as [[Coord]]. Nil for none or older saves.
+    var fallbackData: Data?
     /// Turn list, as [StoredStep].
     var stepData: Data?
     /// Down-sampled elevation profile, as [Double] metres.

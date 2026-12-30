@@ -13,7 +13,7 @@ nonisolated extension PCNGraph {
 
     /// On-PCN path between two graph nodes, as their vertex coords. nil if the
     /// nodes are in disconnected components.
-    func path(from start: GridKey, to goal: GridKey) -> [Coord]? {
+    func path(from start: GridKey, to goal: GridKey, excluding closed: [NoGoCircle] = []) -> [Coord]? {
         guard let goalC = coord[goal], coord[start] != nil else { return nil }
         if start == goal { return [coord[start]!] }
 
@@ -30,6 +30,7 @@ nonisolated extension PCNGraph {
             for (nb, w) in adj[current] ?? [] {
                 let tentative = gc + w
                 if tentative < (g[nb] ?? .infinity) {
+                    if closed.contains(where: { $0.intersects(coord[current]!, coord[nb]!) }) { continue }
                     came[nb] = current
                     g[nb] = tentative
                     open.push(tentative + Geo.distance(coord[nb]!.cl, goalC.cl) * heuristicScale, nb)
