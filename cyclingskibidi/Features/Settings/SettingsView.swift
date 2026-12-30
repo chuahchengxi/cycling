@@ -15,7 +15,7 @@ nonisolated enum AppSettings {
     static let batterySaver = "rideBatterySaver"
     static let turnHaptics = "turnHaptics"
     static let onboarded = "onboarded"
-    static let warnBeep = "alarmWarnBeep"     // beep + buzz at 250 m, before an alarm takes over
+    static let warnBeep = "alarmWarnBeep"     // advance warnings and going off route
     static let dictation = "spokenDictation"
 
     /// Read outside a view (the recorder's warn callback). Missing = on.
@@ -165,12 +165,12 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle("Beep and buzz before an alarm", isOn: $warnBeep)
+                    Toggle("Beep and buzz before alarms and off route", isOn: $warnBeep)
                     Toggle("Read ride alerts and answers aloud", isOn: $dictation)
                 } header: {
                     Text("Sounds")
                 } footer: {
-                    Text("Alerts and answers always appear on screen. Turn directions are visual only. The help alarm always rings through the speaker, even in silent mode.")
+                    Text("Kit beeps before an alarm and when you leave your route. With the app open, you’ll feel a buzz too. Alerts and answers always appear on screen. Turns are visual only. The help alarm always rings through the speaker, even in silent mode.")
                 }
 
                 Section {

@@ -11,6 +11,8 @@ import Foundation
 import CoreLocation
 import AVFoundation
 import Observation
+import SwiftData
+import UserNotifications
 
 @Observable
 @MainActor
@@ -18,7 +20,7 @@ final class RideRecorder {
 
     enum Phase { case idle, running, paused, finished }
 
-    enum FallPhase: Equatable {
+    nonisolated enum FallPhase: Equatable, Codable, Sendable {
         case none, asking(deadline: Date), ringing(since: Date)
     }
 
@@ -42,7 +44,21 @@ final class RideRecorder {
     /// Injectable so the DEBUG checks never wait on the clock or play audio.
     var now: () -> Date = { Sun.now }
     var startSound: (AlarmSound.Style) -> Void = { AlarmSound.shared.start($0) }
-    var stopSound: () -> Void = { AlarmSound.shared.stop() }
+    var departureSound: () -> Void = {
+        guard !RideRecorder.speechOff, !ProcessInfo.processInfo.arguments.contains("-selfcheck"),
+              AppSettings.flag(AppSettings.warnBeep) else { return }
+        AlarmSound.shared.offRoute()
+    }
+    var stopSound: () -> Void = {
+        AlarmSound.shared.stop()
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["help"])
+    }
+    var notifyHelp: (UNNotificationRequest) -> Void = { UNUserNotificationCenter.current().add($0) }
+    var hazardSound: (_ advance: Bool) -> Void = { advance in
+        guard !RideRecorder.speechOff, !ProcessInfo.processInfo.arguments.contains("-selfcheck"),
+              !advance || AppSettings.flag(AppSettings.warnBeep) else { return }
+        AlarmSound.shared.hazard()
+    }
     private let fallMonitor = FallMonitor()
     /// DEBUG checks replace the fall monitor and GPS start with this, so start() and resume() are testable.
     var startSensors: ((FallSensitivity) -> Void)?
@@ -189,6 +205,7 @@ final class RideRecorder {
 
     // Route being followed
     private var polyline: [CLLocationCoordinate2D] = []
+    var currentLine: [CLLocationCoordinate2D] { polyline }
     private var cumulative: [Double] = []
     private var plannedDuration: Double = 0
     private var riderLevel: RiderLevel = .regular
@@ -198,6 +215,9 @@ final class RideRecorder {
     private var climbSeconds = 0.0
 
     private func setRideEstimate(_ seconds: Double, bike: BikeType, walks: [[Coord]] = [], footpath: Double? = nil) {
+        estimate = seconds
+        estimateWalks = walks
+        estimateFootpath = footpath
         plannedBike = bike
         plannedDuration = max(0, seconds - bike.rentalBufferSeconds)
         footpaths = Route.walkClosures(walks)
@@ -270,7 +290,17 @@ final class RideRecorder {
     private var passedSights: Set<UUID> = []
     /// Hazards already announced on this approach; re-armed once the rider is clear.
     private var warnedHazards: Set<String> = []
-    private let speaker = VoicePrompt()
+    private var say: (String) -> Void
+    private var stopSpeech: () -> Void
+
+    init() {
+        let speaker = VoicePrompt()
+        say = { text in
+            guard !RideRecorder.speechOff, UserDefaults.standard.bool(forKey: AppSettings.dictation) else { return }
+            speaker.say(text)
+        }
+        stopSpeech = { speaker.stop() }
+    }
 
     /// Called when the rider has left the route and a new line is needed.
     var onReroute: ((RoutePlan) -> Void)?
@@ -307,10 +337,114 @@ final class RideRecorder {
         return Geo.distance(here, walkLeg.parking.coord.cl) <= Self.parkRadius
     }
 
+    // MARK: - Recovery
+
+    var store: RideStore?
+    private var routeID: PersistentIdentifier?
+    private var backgroundSession: CLBackgroundActivitySession?
+    private var saveTimer: Task<Void, Never>?
+    private var estimate = 0.0
+    private var estimateWalks: [[Coord]] = []
+    private var estimateFootpath: Double?
+    private var today: Set<RideContext> = []
+    private var restoring = false
+
+    nonisolated static func shouldRestore(savedAt: Date, now: Date, background: Bool, attempts: Int) -> Bool {
+        attempts < 2 && (background || now.timeIntervalSince(savedAt) <= 30 * 60)
+    }
+
+    func checkpoint(fresh: Bool = false, endedAt: Date? = nil) {
+        guard let store, let routeID, phase == .running || phase == .paused || endedAt != nil else { return }
+        store.save(.init(savedAt: endedAt ?? .now, routeID: routeID, routeName: routeName,
+                         line: polyline.map { Coord($0) }, steps: steps, distanceAlong: distanceAlong,
+                         pins: pinsAhead, joined: joinedRoute, offRoute: offRoute,
+                         estimate: stage == .walking ? plannedDuration : estimate, walks: estimateWalks, footpath: estimateFootpath,
+                         bike: plannedBike, level: riderLevel, mode: mode, scenic: scenic, lit: lit,
+                         crossings: acceptedCrossings, sights: sights, passed: passedSights,
+                         walking: stage == .walking, leg: walkLeg, startedAt: startedAt,
+                         distance: distance, movingSeconds: movingSeconds, maxSpeed: maxSpeed,
+                         rollingSpeed: rollingSpeed, paused: phase == .paused, autoPaused: autoPaused,
+                         fallPhase: fallPhase, ended: endedAt != nil,
+                         silenced: silencedAlarms, silencedNoBike: silencedNoBike,
+                         kitBefore: kitBefore, answers: kitDecided, sunsetNudged: sunsetNudged,
+                         isDark: isDark, parkAnnounced: parkAnnounced, today: today,
+                         trackCount: track.count, track: track), fresh: fresh)
+    }
+
+    func restore(_ saved: RideStore.Saved, startRecording: Bool = true) {
+        reset()
+        routeID = saved.routeID
+        routeName = saved.routeName
+        polyline = saved.line.coordinates
+        cumulative = Geo.cumulative(polyline)
+        steps = saved.steps
+        distanceAlong = saved.distanceAlong
+        advanceSteps(to: distanceAlong)
+        if saved.joined || saved.walking {
+            snapped = Geo.point(at: distanceAlong, on: polyline, cumulative: cumulative)
+        }
+        pinsAhead = saved.pins
+        joinedRoute = saved.joined
+        offRoute = saved.offRoute
+        restoring = true
+        mode = saved.mode
+        riderLevel = saved.level
+        scenic = saved.scenic
+        lit = saved.lit
+        acceptedCrossings = saved.crossings
+        sights = saved.sights
+        passedSights = saved.passed
+        walkLeg = saved.leg
+        stage = saved.walking ? .walking : .riding
+        plannedBike = saved.bike
+        if saved.walking {
+            plannedDuration = saved.estimate
+        } else if startRecording {
+            setRideEstimate(saved.estimate, bike: saved.bike, walks: saved.walks, footpath: saved.footpath)
+            loadEntrances()
+            refreshWalkZones()
+            refreshAlarmZones()
+        }
+        startedAt = saved.startedAt
+        distance = saved.distance
+        movingSeconds = saved.movingSeconds
+        maxSpeed = saved.maxSpeed
+        rollingSpeed = saved.rollingSpeed
+        track = saved.track
+        silencedAlarms = saved.silenced
+        silencedNoBike = saved.silencedNoBike
+        kitBefore = saved.kitBefore
+        kitDecided = saved.answers
+        today = saved.today
+        sunsetNudged = saved.sunsetNudged
+        isDark = saved.isDark
+        parkAnnounced = saved.parkAnnounced
+        phase = .paused
+        // Leave the attempt count intact until the next ordinary checkpoint.
+        if startRecording && !saved.paused {
+            autoPaused = saved.autoPaused
+            start(restored: true)
+            fallPhase = saved.fallPhase
+            switch fallPhase {
+            case .asking(let deadline): countdown(until: deadline)
+            case .ringing: playFallSound(.help)
+            case .none: break
+            }
+        }
+    }
+
     // MARK: - Lifecycle
+
+    private func loadEntrances() {
+        Task { [weak self] in
+            let entrances = await Task.detached { NoBike.entrances }.value   // 1.7 MB decode stays off main
+            self?.noBikeEntrances = entrances
+        }
+    }
 
     func load(route: Route, bike: BikeType? = nil, level: RiderLevel = .regular) {
         dropPendingPlans()
+        routeID = route.persistentModelID
         polyline = route.polyline.coordinates
         cumulative = Geo.cumulative(polyline)
         steps = route.steps
@@ -326,16 +460,13 @@ final class RideRecorder {
         scenic = route.mode == .leisure ? route.scenic : 0
         resetProgress()
         sights = route.sights
-        Task { [weak self] in
-            let entrances = await Task.detached { NoBike.entrances }.value   // 1.7 MB decode stays off main
-            self?.noBikeEntrances = entrances
-        }
+        loadEntrances()
         setRideEstimate(route.currentExpectedSeconds(for: bike, level: level), bike: bike,
                         walks: route.walkSegments, footpath: route.footpathMeters)
         refreshWalkZones()
         passedSights.removeAll()
         passingSight = nil
-        kitBefore = loadProfile(); kitDecided = []; kitSummary = nil
+        kitBefore = loadProfile(); today = kitBefore.today; kitDecided = []; kitSummary = nil
         rerouteFailure = nil; rerouteBlockedReason = nil
         nearHazard = nil
         warnedHazards.removeAll()
@@ -356,11 +487,13 @@ final class RideRecorder {
         endFall(stopMonitor: true)
         useWalkLine(leg.polyline, steps: leg.steps)
         pinsAhead = [leg.destination]
-        plannedDuration = leg.distance / (5000.0 / 3600)
         rollingSpeed = 0
         sights = []; passingSight = nil
         nearHazard = nil; obstacleAlarm = nil; crossingAhead = nil; noBikeAhead = nil; walkingThrough = nil
         footpaths = []; walkZones = []; alarmZones = []; lineHazards = []
+        estimateWalks = []; estimateFootpath = nil
+        plannedDuration = leg.distance / (5000.0 / 3600)
+        checkpoint()
     }
 
     private func useWalkLine(_ line: [Coord], steps: [StoredStep]) {
@@ -377,6 +510,7 @@ final class RideRecorder {
         course = 0
         distanceToManeuver = 0
         stepIndex = 0; distanceAlong = 0
+        restoring = false
         follower = LineFollower()
         lastAttempt = nil
         reverseFixes = 0
@@ -412,7 +546,11 @@ final class RideRecorder {
         case .off:
             // No joining grace: the walk starts where the rider locked up.
             offRouteStreak += 1
-            if offRouteStreak >= 3, !offRoute, !arrived { offRoute = true; replanWalk(from: fix, to: leg.destination) }
+            if offRouteStreak == (restoring ? 6 : 3), !arrived {
+                if !offRoute { warnDeparture() }
+                offRoute = true
+                replanWalk(from: fix, to: leg.destination)
+            }
         case .on:
             if rerouting { dropPendingPlans() }
             offRouteStreak = 0
@@ -433,11 +571,13 @@ final class RideRecorder {
             let roads = await RoadNetwork.walkGraph()
             guard token == self.planToken else { return }
             self.useWalkLine(line, steps: PCNRouting.steps(from: line, roads: roads))
+            self.plannedDuration = self.routeLength / (5000.0 / 3600)
+            self.checkpoint()
             self.onWalkLine?(line)
         }
     }
 
-    func start() {
+    func start(restored: Bool = false) {
         guard phase != .running else { return }
         recordingSince = Date.now
         let fresh = phase == .idle
@@ -454,8 +594,19 @@ final class RideRecorder {
         lastFixAt = nil
         let sensitivity = loadProfile().fallSensitivity
         if let startSensors { startSensors(sensitivity) } else {
+            if backgroundSession == nil { backgroundSession = CLBackgroundActivitySession() }
             if stage == .riding { fallMonitor.start(sensitivity: sensitivity) { [weak self] in self?.fallDetected() } }
             listen()
+        }
+        if !restored { checkpoint(fresh: fresh) }
+        if store != nil {
+            saveTimer = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    guard let self, self.phase == .running else { return }
+                    self.checkpoint()
+                }
+            }
         }
     }
 
@@ -469,20 +620,58 @@ final class RideRecorder {
         offRouteStreak = 0
         noBikeLastFix = nil
         endFall(stopMonitor: true)
+        stopRecording()
+        checkpoint()
     }
 
     func resume() { if phase == .paused { start() } }
 
     // MARK: - Fall takeover
 
+    private func playFallSound(_ style: AlarmSound.Style) {
+        stopSpeech()
+        startSound(style)
+        if style == .help { postHelpNotification() }
+    }
+
+    /// The place named on the HELP screen: the closest sight within 300 m, or a generic
+    /// connector. The coordinates are always the rider's own raw fix: that's where help goes.
+    var helpSpot: (place: String, coordinate: CLLocationCoordinate2D?) {
+        guard let rider = location ?? track.last?.cl ?? snapped else { return ("Park connector", nil) }
+        let nearest = sights
+            .map { ($0, Geo.distance(rider, $0.coordinate)) }
+            .filter { $0.1 <= 300 }
+            .min { $0.1 < $1.1 }?.0
+        return (nearest?.name ?? "Park connector", rider)
+    }
+
+    /// The lock screen shows where the rider is, for whoever finds a locked phone.
+    private func postHelpNotification() {
+        let helpSpot = self.helpSpot
+        let content = UNMutableNotificationContent()
+        content.title = "HELP · 救命 · TOLONG · உதவி"
+        let coords = helpSpot.coordinate.map { String(format: "%.5f, %.5f", $0.latitude, $0.longitude) } ?? "location unavailable"
+        content.body = "A cyclist may have fallen near \(helpSpot.place) (\(coords)). Call 995. Don't move them."
+        content.interruptionLevel = .active
+        notifyHelp(UNNotificationRequest(identifier: "help", content: content, trigger: nil))
+    }
+
     /// Only a running ride with no takeover already showing can confirm a fall.
     func fallDetected() {
         guard phase == .running, fallPhase == .none else { return }
-        fallPhase = .asking(deadline: now().addingTimeInterval(Self.askSeconds))
-        startSound(.rising)
+        let deadline = now().addingTimeInterval(Self.askSeconds)
+        fallPhase = .asking(deadline: deadline)
+        checkpoint()
+        countdown(until: deadline)
+    }
+
+    private func countdown(until deadline: Date) {
+        let remaining = deadline.timeIntervalSince(now())
+        guard remaining > 0 else { ringNow(); return }
+        playFallSound(.rising)
         // The recorder owns the deadline; the view's tick is only a backup.
         fallTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Self.askSeconds + 0.1))
+            try? await Task.sleep(for: .seconds(remaining + 0.1))
             guard !Task.isCancelled else { return }
             self?.tickFall()
         }
@@ -491,16 +680,23 @@ final class RideRecorder {
     /// Driven once a second by the nav view: the countdown ends in HELP.
     func tickFall() {
         guard case .asking(let deadline) = fallPhase, now() >= deadline else { return }
-        fallPhase = .ringing(since: now())
-        startSound(.help)
+        ringNow()
     }
 
     func imOK() { endFall(stopMonitor: false) }
 
     func ringNow() {
-        guard fallPhase != .none else { return }
+        guard case .asking = fallPhase else { return }
         fallPhase = .ringing(since: now())
-        startSound(.help)
+        checkpoint()
+        playFallSound(.help)
+    }
+
+    func ringHelp(for saved: RideStore.Saved) {
+        location = saved.track.last?.cl
+        sights = saved.sights
+        fallPhase = saved.fallPhase
+        playFallSound(.help)
     }
 
     func stopHelp() { endFall(stopMonitor: false) }
@@ -509,22 +705,31 @@ final class RideRecorder {
         let wasActive = fallPhase != .none
         fallTimer?.cancel(); fallTimer = nil
         fallPhase = .none
-        if wasActive { stopSound() }
+        if wasActive {
+            if !stopMonitor { checkpoint() }
+            stopSound()
+        }
         if stopMonitor { fallMonitor.stop() }
     }
 
-    /// Stops the stream and returns the ride, ready to be inserted.
-    func finish() -> Ride {
+    private func stopRecording() {
         task?.cancel(); task = nil
+        saveTimer?.cancel(); saveTimer = nil
+        backgroundSession?.invalidate(); backgroundSession = nil
+    }
+
+    /// Stops the stream and returns the ride, ready to be inserted.
+    func finish(endedAt: Date = .now) -> Ride {
+        stopRecording()
         phase = .finished
         dropPendingPlans()
         crossingAhead = nil
         clearAutoPause()
         endFall(stopMonitor: true)
-        speaker.stop()
+        stopSpeech()
 
         let ride = Ride(startedAt: startedAt, routeName: routeName, source: .app)
-        ride.endedAt = .now
+        ride.endedAt = endedAt
         ride.distanceMeters = distance
         ride.movingSeconds = movingSeconds
         ride.maxSpeed = maxSpeed
@@ -539,6 +744,7 @@ final class RideRecorder {
         }
         saveProfile(profile)
         kitSummary = KitLearning.summary(before: kitBefore, after: profile)
+        checkpoint(endedAt: endedAt)
         return ride
     }
 
@@ -553,7 +759,9 @@ final class RideRecorder {
     }
 
     func reset() {
-        task?.cancel(); task = nil
+        stopRecording()
+        routeID = nil
+        lastFixAt = nil
         dropPendingPlans()
         phase = .idle
         clearAutoPause()
@@ -736,8 +944,18 @@ final class RideRecorder {
 
     /// Keep showing the raw position off route, without passing distant turns or sights.
     private func updateProgress(_ fix: CLLocationCoordinate2D, accuracy: Double) -> LineFollower.Match {
-        let match = follower.match(fix, accuracy: accuracy, along: distanceAlong, line: polyline, cumulative: cumulative)
+        // Wait for an accurate fix before choosing a leg. Allow extra misses while GPS warms up.
+        // After 15 s take what there is, or weak GPS would freeze the guidance.
+        let waited = latestGPS.map { $0.timestamp.timeIntervalSince(recordingSince) } ?? 0
+        if restoring && accuracy > Self.goodAccuracy && waited < 15 { return .unsure }
+        let heading = latestGPS.flatMap { $0.speed > 2 && (0..<360).contains($0.course) ? $0.course : nil }
+        let match = follower.match(fix, accuracy: accuracy, along: distanceAlong, line: polyline, cumulative: cumulative,
+                                   restoring: restoring, course: heading, waited: waited)
         guard case .on(let s) = match else { snapped = fix; return match }
+        if restoring {
+            LineFollower.dropPassedPins(&pinsAhead, from: distanceAlong, to: s.along, line: polyline, cumulative: cumulative)
+            restoring = false
+        }
         distanceAlong = s.along
         snapped = s.coordinate
         course = s.course
@@ -755,7 +973,7 @@ final class RideRecorder {
             reverseFixes = 0
         }
         // Tick off the next pin once ridden past (the finish always stays).
-        if pinsAhead.count > 1, Geo.distance(fix, pinsAhead[0].cl) < Self.pinPassed { pinsAhead.removeFirst() }
+        if !restoring, pinsAhead.count > 1, Geo.distance(fix, pinsAhead[0].cl) < Self.pinPassed { pinsAhead.removeFirst() }
         if case .on(let s) = match { checkSights(at: s.along) }
         checkHazards(at: fix)
 
@@ -763,13 +981,14 @@ final class RideRecorder {
         // but only once the rider has actually joined the line. At the start
         // they sit a few metres off it, and that is not a wrong turn.
         var matched = false
+        var shouldReroute = false
         switch match {
         case .unsure: break   // on another part of the line: a few more fixes decide
         case .off:
             if joinedRoute, !arrived {
                 offRouteStreak += 1
-                if offRouteStreak >= 3, !rerouting, lastAttempt.map({ Geo.distance($0, fix) >= 100 }) ?? true {
-                    markOffRoute(from: fix)
+                if offRouteStreak >= (restoring ? 6 : 3), !rerouting, lastAttempt.map({ Geo.distance($0, fix) >= 100 }) ?? true {
+                    shouldReroute = true
                 }
             }
         case .on:
@@ -783,6 +1002,7 @@ final class RideRecorder {
         }
         checkNoBike(at: fix, match: match, accuracy: accuracy)
         checkAlarms(at: fix, speed: speed, matched: matched)
+        if shouldReroute { markOffRoute(from: fix) }
         if atParking, !parkAnnounced, let leg = walkLeg {
             parkAnnounced = true
             announce("\(leg.parkLine). \(leg.walkLine)")
@@ -869,6 +1089,7 @@ final class RideRecorder {
             }
             entranceAlarmed.insert(e.key)
             noBikeAhead = (e, d)
+            if fallPhase == .none { hazardSound(false) }
             noBikeClosest = d
             announce(e.kind == "expressway" ? "Stop. Expressway ahead. Bikes are not allowed." : "Stop. No bikes ahead.")
         }
@@ -1006,14 +1227,20 @@ final class RideRecorder {
             if now.distance > alarmClosest + Self.awayMetres { obstacleAlarm = nil } else { obstacleAlarm?.distance = now.distance; return }
         }
         let live = candidates.filter { !silencedAlarms.contains($0.key) }
+        var warned = false
         for c in live where c.distance <= Self.warnDistance && warnedAlarms.insert(c.key).inserted {
+            warned = true
             onAlarmWarn?(c)
             if c.kind == .crossing, fallPhase == .none { announce("\(c.title).") }   // warn-only: the voice says what the tap was
         }
         let reach = Self.takeoverDistance(speed: speed)
         // A busy crossing never takes over: a town centre would flood the screen.
         guard let next = live.filter({ $0.distance <= reach && $0.kind != .crossing && !shownAlarms.contains($0.key) }).min(by: { $0.distance < $1.distance })
-        else { return }
+        else {
+            if warned, fallPhase == .none, noBikeAhead == nil { hazardSound(true) }
+            return
+        }
+        if fallPhase == .none, noBikeAhead == nil { hazardSound(false) }
         shownAlarms.insert(next.key)
         obstacleAlarm = next
         alarmClosest = next.distance
@@ -1055,11 +1282,15 @@ final class RideRecorder {
 
     private static func key(_ h: Obstacle) -> String { "\(h.latitude),\(h.longitude),\(h.reportedAt.timeIntervalSince1970)" }
 
+    private func warnDeparture() {
+        guard fallPhase == .none, alarm == nil else { return }
+        departureSound()
+    }
+
     /// Every bike reroute plans here, with the ride's own settings. nil when there's no way.
     private func planBike(through pins: [Coord], avoiding nogo: [NoGoCircle] = []) async -> (plan: RoutePlan, sharedCrossings: Bool)? {
-        let profile = loadProfile()
         let plan = if let bikeReplan { await bikeReplan(pins, nogo, lit) } else {
-            try? await Routing.plan(through: pins, mode: mode, closures: nogo, context: profile.today, scenic: scenic, bike: profile.bike, level: riderLevel, lit: lit)
+            try? await Routing.plan(through: pins, mode: mode, closures: nogo, context: today, scenic: scenic, bike: plannedBike, level: riderLevel, lit: lit)
         }
         guard let plan, !plan.polyline.isEmpty else { return nil }
         guard !plan.noBikeCrossings.isEmpty else { return (plan, true) }
@@ -1072,6 +1303,7 @@ final class RideRecorder {
 
     /// `manual`: the rider asked for a way round, so a failed plan must say so (automatic ones stay quiet).
     private func markOffRoute(from fix: CLLocationCoordinate2D, manual: Bool = false) {
+        if !manual && !offRoute { warnDeparture() }
         offRoute = true
         guard !pinsAhead.isEmpty, !rerouting else { return }
         rerouting = true
@@ -1127,10 +1359,10 @@ final class RideRecorder {
                 return
             }
             // On route, so a refused reroute isn't "turn back": say there's no safe way round.
-            if !self.applyReroute(plan, sharedCrossings: shared) {
+            if !self.applyReroute(plan, sharedCrossings: shared, via: via) {
                 self.rerouteBlockedReason = nil
                 self.rerouteFailure = failure + " without an expressway or a no-bike way."
-            } else if let via { self.pinsAhead.insert(via, at: 0) }
+            }
         }
     }
 
@@ -1167,12 +1399,13 @@ final class RideRecorder {
     /// tracked the old line. Shared by every reroute path so they never drift
     /// on which fields get reset.
     @discardableResult
-    private func applyReroute(_ plan: RoutePlan, sharedCrossings: Bool = false) -> Bool {
+    private func applyReroute(_ plan: RoutePlan, sharedCrossings: Bool = false, via: Coord? = nil) -> Bool {
         guard !plan.reversesOneWay, plan.noBikeCrossings.isEmpty || sharedCrossings else {
             rerouteBlockedReason = "Turn back to your route when it’s safe."
             return false
         }
         rerouteBlockedReason = nil
+        if let via { pinsAhead.insert(via, at: 0) }
         polyline = plan.polyline.coordinates
         cumulative = Geo.cumulative(polyline)
         steps = plan.steps
@@ -1185,6 +1418,7 @@ final class RideRecorder {
         passingSight = nil
         refreshWalkZones()
         refreshAlarmZones()
+        checkpoint()
         onReroute?(plan)
         return true
     }
@@ -1193,13 +1427,302 @@ final class RideRecorder {
 
     /// Ride alerts and answers are opt-in. Turn directions stay on screen.
     private func announce(_ text: String) {
-        guard !Self.speechOff, UserDefaults.standard.bool(forKey: AppSettings.dictation), !text.isEmpty else { return }
-        speaker.say(text)
+        guard fallPhase == .none, !text.isEmpty else { return }
+        say(text)
     }
 
     #if DEBUG
 
     /// Expressway alarm and walk-your-bike mode (plan 2b Task 4).
+    static func selfCheckDeparture() {
+        let r = RideRecorder()
+        let a = Coord(lat: 1.30, lon: 103.8), b = Coord(lat: 1.31, lon: 103.8)
+        let away = Coord(lat: 1.30, lon: 103.802).cl
+        var count = 0
+        r.departureSound = { count += 1 }
+        r.polyline = [a.cl, b.cl]
+        r.cumulative = Geo.cumulative(r.polyline)
+        func leave() { for _ in 0..<3 { r.follow(away) } }
+        leave()
+        assert(!r.offRoute && count == 0)
+        r.follow(a.cl)
+        leave()
+        r.markOffRoute(from: b.cl)
+        assert(r.offRoute && count == 1)
+        r.follow(a.cl)
+        leave()
+        assert(count == 2)
+        r.follow(a.cl)
+        r.markOffRoute(from: away, manual: true)
+        assert(count == 2)
+        r.follow(a.cl)
+        r.fallPhase = .asking(deadline: .now)
+        leave()
+        assert(r.offRoute && count == 2)
+        r.fallPhase = .none
+        assert(r.applyReroute(RoutePlan(polyline: [a, b])))
+        r.lineHazards = []; r.alarmZones = []
+        r.follow(a.cl)
+        leave()
+        assert(count == 3)
+        r.walkLeg = WalkLeg(parking: ParkingSpot(name: "Rack", lat: a.lat, lon: a.lon, racks: 2, sheltered: true),
+                            destination: b, destinationName: "Park", polyline: [a, b], steps: [], distance: 1100)
+        r.walkReplan = { _, _ in nil }
+        r.startWalking()
+        r.followWalk(a.cl, accuracy: 5)
+        for _ in 0..<6 { r.followWalk(away, accuracy: 5) }
+        assert(r.offRoute && count == 4)
+    }
+
+    static func selfCheckRecovery() async {
+        let now = Date.now
+        func automatic(_ age: Double, background: Bool = false, attempts: Int = 0) -> Bool {
+            shouldRestore(savedAt: now - age, now: now, background: background, attempts: attempts)
+        }
+        assert(automatic(1800, attempts: 1) && !automatic(1801) && automatic(3600, background: true))
+        assert(!automatic(0, attempts: 2) && !automatic(0, background: true, attempts: 2))
+
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let store = RideStore(folder: folder)
+        defer { store.delete() }
+        func at(_ n: Double) -> Coord { Coord(lat: 1.30 + n / 111195, lon: 103.8) }
+        func recorder() -> RideRecorder {
+            let r = RideRecorder()
+            r.startSensors = { _ in }
+            r.loadProfile = { RiderProfile() }
+            r.saveProfile = { _ in }
+            return r
+        }
+        func fix(_ r: RideRecorder, _ n: Double, _ seconds: Double) {
+            r.consume(CLLocation(coordinate: at(n).cl, altitude: 8, horizontalAccuracy: 5,
+                                 verticalAccuracy: 5, course: 0, speed: 5, timestamp: r.recordingSince + seconds),
+                      autoPauseEnabled: false)
+        }
+        let line = [at(0), at(2000), at(0)]
+        let steps = [StoredStep(maneuverOffset: 50), StoredStep(maneuverOffset: 2000)]
+        let plan = RoutePlan(polyline: line, steps: steps, distance: 4000, expected: 950)
+        let route = Route.make(name: "Loop", mode: .moderate, waypoints: [at(0), at(500), at(2000), at(0)], plan: plan)
+        let container = try! ModelContainer(for: Route.self, Ride.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        context.insert(route)
+        try! context.save()
+        let r = recorder()
+        r.store = store
+        r.loadProfile = { RiderProfile(today: [.quiet]) }
+        r.load(route: route)
+        r.loadProfile = { RiderProfile() }
+        r.start()
+        fix(r, 0, 0)
+        fix(r, 100, 10)
+        r.silencedAlarms = ["closed"]; r.silencedNoBike = ["slip"]
+        r.checkpoint()
+        guard let saved = await store.read() else { assertionFailure("Missing ride"); return }
+        let active = Trip()
+        active.recorder.startSensors = { _ in }
+        active.checking = true
+        active.begin(route, bike: .regular, level: .regular)
+        assert(active.route == nil)
+        active.checking = false
+        active.recorder.restore(saved)
+        active.begin(route, bike: .regular, level: .regular)
+        assert(active.recorder.phase == .running)
+        active.recorder.pause()
+        active.begin(route, bike: .regular, level: .regular)
+        assert(active.recorder.phase == .paused)
+
+        let fall = recorder()
+        fall.store = store
+        fall.startSound = { _ in }
+        fall.stopSound = {}
+        fall.notifyHelp = { _ in }
+        fall.now = { now }
+        fall.restore(saved)
+        fall.fallDetected()
+        guard var asking = await store.read() else { assertionFailure(); return }
+        asking.savedAt = now - 3600
+        fall.now = { now + 20 }
+        fall.restore(asking)
+        assert(fall.fallPhase == .asking(deadline: now + askSeconds))
+        fall.imOK()
+        let cancelled = await store.read()
+        assert(cancelled?.fallPhase == FallPhase.none)
+        fall.now = { now + 31 }
+        fall.restore(asking)
+        assert(fall.fallPhase == .ringing(since: now + 31))
+        guard let ringing = await store.read() else { assertionFailure(); return }
+        fall.now = { now + 60 }
+        fall.restore(ringing)
+        assert(fall.fallPhase == .ringing(since: now + 31))
+        fall.stopHelp()
+        let silenced = await store.read()
+        assert(silenced?.fallPhase == FallPhase.none)
+        asking.paused = true
+        fall.restore(asking)
+        assert(fall.phase == .paused && fall.fallPhase == .none)
+        asking.paused = false
+        assert(asking.shouldResume(background: false))
+        asking.attempts = 2
+        assert(!asking.shouldResume(background: true) && asking.activeFall)
+        fall.reset()
+        let blocked = Trip()
+        blocked.recorder.store = store
+        blocked.recorder.startSound = { _ in }
+        blocked.recorder.stopSound = {}
+        var alerts = 0
+        blocked.recorder.notifyHelp = { _ in alerts += 1 }
+        store.save(asking, fresh: false)
+        await blocked.recover(from: store, in: context)
+        assert(blocked.pending?.saved.activeFall == true && blocked.recorder.phase == .idle)
+        blocked.ringHelp()
+        assert(alerts == 1 && blocked.recorder.phase == .idle)
+        blocked.stopHelp()
+        let cleared = await store.read()
+        assert(cleared?.fallPhase == FallPhase.none && cleared?.attempts == 2)
+
+        let marked = await store.markAttempt(saved)
+        let attempt = await store.read()
+        assert(marked && attempt?.attempts == 1)
+        let copy = recorder()
+        copy.restore(saved)
+        assert(copy.phase == .running && copy.today == [.quiet] && copy.routeID == r.routeID)
+        assert(copy.polyline.map { Coord($0) } == line && copy.currentStep?.id == steps[1].id)
+        assert(copy.distanceAlong == r.distanceAlong && copy.pinsAhead == r.pinsAhead)
+        assert(copy.distance == r.distance && copy.movingSeconds == 10 && copy.startedAt == r.startedAt)
+        assert(copy.estimate == r.estimate && copy.remainingSeconds == r.remainingSeconds)
+        assert(copy.silencedAlarms == ["closed"] && copy.silencedNoBike == ["slip"])
+        assert(copy.track.count == 2 && copy.track.last?.lat == at(100).lat && copy.track.last?.t == 10)
+        var departures = 0
+        copy.departureSound = { departures += 1 }
+        for _ in 0..<3 { copy.follow(Coord(lat: 1.30, lon: 103.803).cl) }
+        assert(!copy.rerouting && !copy.offRoute && departures == 0)
+        copy.recordingSince = r.startedAt + 300
+        fix(copy, 1100, 0)
+        assert(abs(copy.distanceAlong - 1100) < 1 && copy.pinsAhead == [at(2000), at(0)])
+        assert(copy.distance == r.distance && copy.movingSeconds == r.movingSeconds && !copy.offRoute)
+        fix(copy, 1110, 2)
+        assert(abs(copy.distance - r.distance - 10) < 1 && copy.movingSeconds == 12)
+        func returning(_ seconds: Double, speed: Double, course: Double = 180) {
+            copy.consume(CLLocation(coordinate: at(1100).cl, altitude: 8, horizontalAccuracy: 5, verticalAccuracy: 5,
+                                    course: course, speed: speed, timestamp: copy.recordingSince + seconds), autoPauseEnabled: false)
+        }
+        copy.restore(saved)
+        returning(1, speed: 5)
+        assert(abs(copy.distanceAlong - 2900) < 1 && copy.pinsAhead == [at(0)], "course confirms the turn was passed")
+        copy.restore(saved)
+        returning(1, speed: 2)
+        returning(2, speed: 5, course: -1)
+        assert(copy.distanceAlong == saved.distanceAlong && copy.pinsAhead == saved.pins, "wait for direction")
+        returning(15, speed: 0)
+        assert(abs(copy.distanceAlong - 1100) < 1 && copy.pinsAhead == [at(2000), at(0)], "fall back after 15 seconds")
+        copy.restore(saved)
+        func weak(_ seconds: Double) {
+            copy.consume(CLLocation(coordinate: at(300).cl, altitude: 8, horizontalAccuracy: 30, verticalAccuracy: 5,
+                                    course: 0, speed: 5, timestamp: copy.recordingSince + seconds), autoPauseEnabled: false)
+        }
+        weak(1)
+        assert(copy.distanceAlong == r.distanceAlong, "wait for a good fix first")
+        weak(16)
+        assert(abs(copy.distanceAlong - 300) < 1, "steady weak GPS must not freeze the guidance")
+        copy.reset()
+
+        r.autoPaused = true
+        r.checkpoint()
+        guard let stopped = await store.read() else { assertionFailure(); return }
+        copy.restore(stopped)
+        assert(copy.phase == .running && copy.autoPaused)
+        r.pause()
+        guard let paused = await store.read() else { assertionFailure(); return }
+        copy.restore(paused)
+        assert(paused.attempts == 0 && copy.phase == .paused && !copy.autoPaused)
+        r.resume()
+        let detour = [at(150), at(1900)]
+        r.bikeReplan = { _, _, _ in RoutePlan(polyline: detour, steps: steps, expected: 1234) }
+        r.reroute(avoiding: [], via: detour[0])
+        while r.rerouting { await Task.yield() }
+        guard let changed = await store.read() else { assertionFailure(); return }
+        assert(changed.pins == [detour[0]] + paused.pins)
+        copy.restore(changed)
+        assert(copy.polyline.map { Coord($0) } == detour && copy.estimate == 1234 && copy.phase == .running)
+        let walk = [at(1900), at(2100)]
+        r.walkLeg = WalkLeg(parking: ParkingSpot(name: "Rack", lat: at(1900).lat, lon: 103.8, racks: 3, sheltered: true),
+                            destination: at(2100), destinationName: "Park", polyline: walk, steps: [], distance: 200)
+        r.startWalking()
+        guard let walking = await store.read() else { assertionFailure(); return }
+        copy.restore(walking)
+        assert(copy.stage == .walking && copy.currentLine.map { Coord($0) } == walk)
+        let a = r.finish(endedAt: walking.savedAt), b = copy.finish(endedAt: walking.savedAt)
+        assert(b.endedAt == walking.savedAt && a.startedAt == b.startedAt && a.routeName == b.routeName)
+        assert(a.distanceMeters == b.distanceMeters && a.movingSeconds == b.movingSeconds && a.maxSpeed == b.maxSpeed)
+        assert(a.ascentMeters == b.ascentMeters && a.descentMeters == b.descentMeters && a.track.count == b.track.count)
+        for (p, q) in zip(a.track, b.track) {
+            assert(p.lat == q.lat && p.lon == q.lon && p.alt == q.alt && p.t == q.t && p.speed == q.speed)
+        }
+
+        context.delete(route)
+        try! context.save()
+        let trip = Trip()
+        trip.recorder.loadProfile = { RiderProfile() }
+        trip.recorder.saveProfile = { _ in }
+        trip.end(in: context, saved: saved)
+        trip.end(in: context, saved: saved)
+        let finished = try! context.fetch(FetchDescriptor<Ride>())
+        assert(!trip.saveFailed && finished.count == 1 && finished.first?.endedAt == saved.savedAt)
+
+        let retry = Trip()
+        retry.recorder.store = store
+        retry.recorder.loadProfile = { RiderProfile() }
+        retry.recorder.saveProfile = { _ in }
+        retry.recorder.startSensors = { _ in }
+        var second = saved
+        second.startedAt += 0.001
+        retry.recorder.restore(second)
+        fix(retry.recorder, 200, 15)
+        let end = Date.now
+        let unsaved = retry.recorder.finish(endedAt: end)
+        context.insert(unsaved)
+        retry.finished = unsaved
+        retry.saveFailed = true
+        retry.showingTrip = true
+        retry.keepForLater(in: context)
+        context.insert(Ride(startedAt: second.startedAt, source: .gpx))
+        try! context.save()
+        let rides = try! context.fetch(FetchDescriptor<Ride>())
+        assert(!retry.showingTrip && rides.filter { $0.source == .app }.count == 1)
+        guard let later = await store.read() else { assertionFailure(); return }
+        assert(later.savedAt == end && later.track.count == 3 && !later.shouldResume(background: true))
+        assert(later.startedAt == second.startedAt)
+        let relaunched = Trip()
+        await relaunched.recover(from: store, in: context)
+        assert(relaunched.pending?.saved.ended == true, "a nearby ride and an import are not duplicates")
+        store.save(saved, fresh: true)
+        let completed = Trip()
+        await completed.recover(from: store, in: context)
+        let duplicate = await store.read()
+        assert(duplicate == nil && completed.pending == nil && !completed.showingTrip)
+        store.save(saved, fresh: true)
+        _ = await store.read()   // let the queued write finish before truncating the file
+
+        do {
+            let file = try FileHandle(forWritingTo: folder.appending(path: "track.bin"))
+            try file.truncate(atOffset: 79)
+            try file.close()
+            let partial = await store.read()
+            assert(partial?.track.count == 1)
+            var newer = saved
+            newer.version += 1
+            store.save(newer, fresh: false)
+            let future = await store.read()
+            assert(future == nil)
+            try Data("{".utf8).write(to: folder.appending(path: "state.json"))
+            let corrupt = await store.read()
+            assert(corrupt == nil)
+            store.save(saved, fresh: true)
+            store.delete()
+            let deleted = await store.read()
+            assert(deleted == nil && !FileManager.default.fileExists(atPath: folder.path))
+        } catch { assertionFailure("Ride files: \(error)") }
+    }
+
     static func selfCheckNoBike() {
         let r = RideRecorder()
         let metre = 1 / 111_195.0
@@ -1325,7 +1848,9 @@ final class RideRecorder {
     /// Plan 6 Task 1: one alarm model for hazards, closures and walk stretches.
     static func selfCheckAlarms() {
         let metre = 1 / 111_195.0
-        let r = RideRecorder();
+        let r = RideRecorder()
+        var sounds: [Bool] = []
+        r.hazardSound = { sounds.append($0) }
         var warned: [String] = []
         r.onAlarmWarn = { warned.append($0.key) }
         let pothole = Obstacle(kind: .pothole, at: .init(latitude: 1.3, longitude: 103.8))
@@ -1335,18 +1860,23 @@ final class RideRecorder {
         r.checkAlarms(at: south(240), speed: 5)
         assert(r.alarm == nil && r.warnedAlarms.count == 1 && warned.count == 1, "240 m: warn once, no takeover")
         r.checkAlarms(at: south(200), speed: 5)
-        assert(warned.count == 1, "the warning sounds once per approach")
+        assert(warned.count == 1 && sounds == [true], "the warning sounds once per approach")
         r.checkAlarms(at: south(90), speed: 5)
         assert(r.alarm?.kind == .hazard(.pothole) && abs((r.alarm?.distance ?? 0) - 90) < 1 && r.alarm?.tone == .obstacle,
                "90 m at 5 m/s takes over: \(String(describing: r.alarm))")
         r.checkAlarms(at: south(40), speed: 5); r.checkAlarms(at: south(0), speed: 5)
+        assert(sounds == [true, false], "one takeover sound despite distance updates")
         assert(abs((r.alarm?.distance ?? 99) - 0) < 1, "the takeover follows the distance")
         r.checkAlarms(at: south(-20), speed: 5)
         assert(r.alarm == nil, "20 m past and moving away clears it")
         // At 10 m/s the takeover reaches 120 m.
         assert(takeoverDistance(speed: 10) == 120 && takeoverDistance(speed: 3) == 100, "12 s of warning, never under 100 m")
         r.reset(); r.hazards = [pothole]
+        sounds = []
+        r.onAlarmWarn = nil
         r.checkAlarms(at: south(115), speed: 10)
+        assert(sounds == [false], "a direct takeover sounds just once without the view")
+        r.onAlarmWarn = { warned.append($0.key) }
         assert(r.alarm != nil, "115 m at 10 m/s takes over")
 
         // Two hazards 30 m apart: the nearer first; the other after a dismiss.
@@ -1512,6 +2042,10 @@ final class RideRecorder {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         r.now = { t0 }
         var tones: [AlarmSound.Style] = []
+        var notifications: [String] = [], speech: [String] = []
+        r.notifyHelp = { notifications.append($0.identifier) }
+        r.say = { speech.append($0) }
+        r.stopSpeech = { speech.removeAll() }
         var silences = 0
         r.startSound = { tones.append($0) }
         r.stopSound = { silences += 1 }
@@ -1532,7 +2066,11 @@ final class RideRecorder {
         assert(r.fallPhase == .none && tones.isEmpty, "a fall while idle is ignored")
 
         r.phase = .running
+        r.announce("Queued")
+        assert(speech == ["Queued"])
         r.fallDetected()
+        r.announce("Countdown")
+        assert(speech.isEmpty && notifications.isEmpty, "cancel queued speech and block new speech while asking")
         assert(deadline(r.fallPhase) == t0.addingTimeInterval(Self.askSeconds),
                "a fall starts a 30 s countdown: \(String(describing: r.fallPhase))")
         assert(tones == [.rising] && silences == 0, "the countdown uses the rising tone")
@@ -1544,7 +2082,12 @@ final class RideRecorder {
         r.tickFall()
         assert(since(r.fallPhase) == r.now() && tones == [.rising, .help],
                "the deadline switches to HELP: \(tones)")
+        r.tickFall()
+        r.announce("Ringing")
+        assert(speech.isEmpty && notifications == ["help"], "HELP posts once and keeps the audio session")
         r.stopHelp()
+        r.announce("Clear")
+        assert(speech == ["Clear"])
         assert(r.fallPhase == .none && silences == 1, "stopHelp silences and clears")
 
         // "I'm OK" also clears without waiting for the deadline.
@@ -1969,7 +2512,7 @@ final class RideRecorder {
 
     private static func selfCheckAutoPause() {
         let r = RideRecorder()
-        r.startSensors = { _ in }
+        r.startSensors = { [unowned r] _ in r.task = Task { @MainActor in } }
         r.startSound = { _ in }
         r.stopSound = {}
         r.loadProfile = { RiderProfile() }
@@ -2019,11 +2562,14 @@ final class RideRecorder {
         fix(32, 0)
         fix(37, 0)
         assert(r.autoPaused)
+        guard let listener = r.task, !listener.isCancelled else { assertionFailure(); return }
         r.pause()
+        assert(listener.isCancelled && r.task == nil && r.backgroundSession == nil)
         fix(38, 5)
         fix(41, 5)
         assert(r.phase == .paused && !r.autoPaused)
         r.resume()
+        assert(r.task?.isCancelled == false)
         assert(r.phase == .running && !r.autoPaused && r.gpsStatus(at: .now) == "Waiting for GPS")
         r.reset()
     }
@@ -2166,7 +2712,8 @@ final class VoicePrompt: NSObject, AVSpeechSynthesizerDelegate {
         synth.delegate = self
     }
 
-    func say(_ text: String) {
+    @MainActor func say(_ text: String) {
+        AlarmSound.shared.speech = synth
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
         try? session.setActive(true)

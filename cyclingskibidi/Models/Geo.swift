@@ -218,7 +218,7 @@ enum Geo {
     }
 
     /// Difference between two bearings, folded into -180...180. Positive = right.
-    static func turn(from a: Double, to b: Double) -> Double {
+    nonisolated static func turn(from a: Double, to b: Double) -> Double {
         var d = (b - a).truncatingRemainder(dividingBy: 360)
         if d > 180 { d -= 360 }
         if d < -180 { d += 360 }
@@ -475,10 +475,12 @@ nonisolated struct LineFollower {
     /// The furthest along the line so far, on this leg.
     private var peak = 0.0
     private var lastMatch: CLLocationCoordinate2D?
+    private var firstAmbiguousFix: CLLocationCoordinate2D?
     private var far: (at: CLLocationCoordinate2D, along: Double, start: Double, count: Int)?
 
     mutating func match(_ fix: CLLocationCoordinate2D, accuracy: Double = 5, along: Double,
-                        line: [CLLocationCoordinate2D], cumulative cum: [Double]) -> Match {
+                        line: [CLLocationCoordinate2D], cumulative cum: [Double], restoring: Bool = false,
+                        course: Double? = nil, waited: Double = 0) -> Match {
         func passes(_ range: ClosedRange<Double>) -> [Geo.Snap] { Geo.passes(fix, of: line, cumulative: cum, in: range, lateral: Self.tolerance) }
         let clear = max(Self.clearlyNearer, accuracy)
 
@@ -486,7 +488,27 @@ nonisolated struct LineFollower {
         let moved = lastMatch.map { Geo.distance($0, fix) } ?? 0
         let reach = lastMatch == nil ? .infinity : moved + max(Self.slack, 2 * accuracy)
         func cost(_ s: Geo.Snap) -> Double { s.lateral + abs(s.along - along - moved) / 2 }
-        var near = passes(max(0, along - reach)...(along + reach)).min { cost($0) < cost($1) }
+        let candidates = passes(max(0, along - reach)...(along + reach))
+        var near = candidates.min { cost($0) < cost($1) }
+        // Across a restart the distance travelled is unknown. Among equally plausible legs
+        // take the first one ahead, allowing for a little GPS drift at the saved position.
+        if restoring, let closest = candidates.map(\.lateral).min() {
+            let plausible = candidates.filter { $0.lateral <= closest + clear }
+            let ahead = plausible.filter { $0.along >= along - clear }
+            near = ahead.first ?? plausible.last
+            if ahead.count > 1 {
+                var direction = course
+                if direction == nil, let firstAmbiguousFix, Geo.distance(firstAmbiguousFix, fix) >= 5 {
+                    direction = Geo.bearing(from: firstAmbiguousFix, to: fix)
+                }
+                if let direction {
+                    near = ahead.min { abs(Geo.turn(from: direction, to: $0.course)) < abs(Geo.turn(from: direction, to: $1.course)) }
+                } else if waited < 15 {
+                    if firstAmbiguousFix == nil { firstAmbiguousFix = fix }
+                    return .unsure
+                }
+            }
+        }
 
         // Going backwards just before the line itself turns round: that's the way back, not doubling back.
         let furthest = 2 * peak - (near?.along ?? peak) + 2 * Self.earlyTurn
@@ -519,6 +541,21 @@ nonisolated struct LineFollower {
         }
         return near.map { .on($0) } ?? .unsure
     }
+
+    /// Locate each remaining pin in order, including repeat visits on a return leg.
+    /// Keep the destination even when the rider has already reached it.
+    static func dropPassedPins(_ pins: inout [Coord], from saved: Double, to matched: Double,
+                               line: [CLLocationCoordinate2D], cumulative cum: [Double]) {
+        var cursor = saved
+        while pins.count > 1 {
+            let passes = Geo.passes(pins[0].cl, of: line, cumulative: cum, lateral: .infinity)
+            guard let nearest = passes.min(by: { $0.lateral < $1.lateral }) else { break }
+            let pin = passes.first { $0.along >= cursor && $0.lateral <= nearest.lateral + 1 } ?? nearest
+            guard pin.along < matched else { break }
+            cursor = pin.along + 1
+            pins.removeFirst()
+        }
+    }
 }
 
 nonisolated extension LineFollower {
@@ -534,6 +571,20 @@ nonisolated extension LineFollower {
 
         // Out 1 km and back on the same path, turning round before the end.
         let outBack = [at(0), at(1000), at(0)]
+        let cum = Geo.cumulative(outBack)
+        var returning = LineFollower()
+        guard case .unsure = returning.match(at(756), along: 600, line: outBack, cumulative: cum, restoring: true),
+              case .on(let home) = returning.match(at(750), along: 600, line: outBack, cumulative: cum, restoring: true),
+              abs(home.along - 1250) < 1 else { assertionFailure("wait for movement on the return leg"); return }
+        for (saved, expected) in [(100.0, 400.0), (600, 1600)] {
+            var follower = LineFollower()
+            guard case .on(let s) = follower.match(at(400), along: saved, line: outBack, cumulative: cum, restoring: true, waited: 15)
+            else { assertionFailure("resume after the deadline"); return }
+            assert(abs(s.along - expected) < 1, "resume on the first leg ahead")
+        }
+        var pins = [Coord(at(300)), Coord(at(1000)), Coord(at(300)), Coord(at(0))]
+        dropPassedPins(&pins, from: 100, to: 1600, line: outBack, cumulative: cum)
+        assert(pins == [Coord(at(300)), Coord(at(0))], "keep the return visit and the finish")
         assert(Geo.passes(at(400, 3), of: outBack, cumulative: Geo.cumulative(outBack), lateral: 25).map { $0.along.rounded() } == [400, 1600], "one pass per leg")
         for (early, step) in [0.0, 8, 15, 30].flatMap({ e in [3.0, 5, 8].map { (e, $0) } }) {
             let end = ride(outBack, (every(step, 0, 1000 - early) + every(step, 1000 - early, 500)).map { at($0) }).last!

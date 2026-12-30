@@ -8,7 +8,6 @@
 
 import SwiftUI
 import CoreLocation
-import AudioToolbox
 
 /// A safety screen's layout: as designed at everyday text sizes, scrolling if it must. Above those,
 /// if it no longer fits, `pinned` takes over: the buttons stay on screen and only the text scrolls.
@@ -166,7 +165,6 @@ struct HelpAlarmView: View {
         .accessibilityAddTraits(.isModal)
         .onAppear {
             UIAccessibility.post(notification: .screenChanged, argument: "HELP alarm. Call 995. Don't move them.")
-            AudioServicesPlayAlertSound(SystemSoundID(1005))
         }
     }
 }

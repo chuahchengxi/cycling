@@ -7,11 +7,14 @@
 //
 
 import AVFoundation
+import UIKit
 
 @MainActor
 final class AlarmSound {
-    enum Style {
-        case rising, help
+    nonisolated enum Style {
+        case rising, help, offRoute, hazard
+
+        var oneShot: Bool { self == .offRoute || self == .hazard }
     }
 
     static let shared = AlarmSound()
@@ -21,6 +24,23 @@ final class AlarmSound {
     private var source: AVAudioSourceNode?
     private var style: Style?
     var isPlaying: Bool { playing }
+    weak var speech: AVSpeechSynthesizer?
+    private var warningUntil = Date.distantPast
+
+    func offRoute() {
+        guard style == nil, Date() >= warningUntil else { return }
+        if UIApplication.shared.applicationState == .active {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        }
+        start(.offRoute)
+    }
+
+    /// Give the full-screen alarm and its advance warning the sound to themselves.
+    func hazard() {
+        guard style == nil || style?.oneShot == true else { return }
+        warningUntil = Date().addingTimeInterval(1)
+        start(.hazard)
+    }
 
     private init() {
         // A route change (earbuds in or out) or an interruption (a call) stops the engine;
@@ -34,12 +54,13 @@ final class AlarmSound {
     }
 
     private func restartIfRinging() {
-        guard let style, !engine.isRunning else { return }
+        guard let style, !style.oneShot, !engine.isRunning else { return }
         start(style)
     }
 
     /// Starting while a tone plays switches to the new one (Are you OK? → HELP).
     func start(_ style: Style) {
+        if style == .offRoute, self.style != nil { return }
         stop()
         self.style = style
         let session = AVAudioSession.sharedInstance()
@@ -51,7 +72,8 @@ final class AlarmSound {
                 try session.setCategory(.playAndRecord, options: [.defaultToSpeaker, .duckOthers])
                 try session.setActive(true)
                 try session.overrideOutputAudioPort(.speaker)
-            } else {
+            } else if !style.oneShot || speech?.isSpeaking != true {
+                // A spoken prompt already owns a ducking playback session.
                 try session.setCategory(.playback, options: [.duckOthers])
                 try session.setActive(true)
             }
@@ -68,10 +90,17 @@ final class AlarmSound {
         do {
             try engine.start()
             playing = true
+            if style.oneShot {
+                Task { [weak source] in
+                    try? await Task.sleep(for: .milliseconds(550))
+                    // A takeover may have replaced this node while we slept.
+                    if let source, self.source === source { self.stop() }
+                }
+            }
         } catch {
             print("AlarmSound: engine failed: \(error)")
             stop()
-            self.style = style   // try again on the next route change or interruption end
+            if !style.oneShot { self.style = style }   // retry ringing alarms on route change
         }
     }
 
@@ -82,6 +111,7 @@ final class AlarmSound {
         engine.detach(source)   // one source node at a time, never stacked
         self.source = nil
         playing = false
+        guard speech?.isSpeaking != true else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
@@ -90,7 +120,17 @@ final class AlarmSound {
         switch style {
         case .rising: 600 + 300 * t.truncatingRemainder(dividingBy: 2)
         case .help: t.truncatingRemainder(dividingBy: 0.5) < 0.25 ? 960 : 1280
+        case .hazard: t < 0.25 ? 740 : 1080
+        case .offRoute: t < 0.25 ? 880 : 660
         }
+    }
+
+    nonisolated private static func volume(_ style: Style, at t: Double) -> Double {
+        guard style.oneShot else { return 0.9 }
+        guard t < 0.5 else { return 0 }
+        let note = t.truncatingRemainder(dividingBy: 0.25)
+        // A danger warning has to carry over traffic; leaving the route doesn't.
+        return (style == .hazard ? 0.7 : 0.22) * min(1, note / 0.01, (0.25 - note) / 0.05)
     }
 
     /// Built off the main actor: the render block runs on the audio thread.
@@ -106,7 +146,7 @@ final class AlarmSound {
                 phase += 2 * Double.pi * frequency(style, at: elapsed) / rate
                 if phase >= 2 * Double.pi { phase -= 2 * Double.pi }
                 elapsed += 1 / rate
-                let value = Float(sin(phase) * 0.9)
+                let value = Float(sin(phase) * volume(style, at: elapsed))
                 for buffer in buffers {
                     guard let data = buffer.mData else { continue }
                     let p = data.assumingMemoryBound(to: Float.self)
@@ -130,6 +170,8 @@ final class AlarmSound {
         case .rising:
             let u = t.truncatingRemainder(dividingBy: 2)
             return Float(sin(2 * Double.pi * (600 * u + 150 * u * u)) * 0.9)
+        case .offRoute, .hazard:
+            return Float(sin(2 * Double.pi * frequency(style, at: t) * t) * volume(style, at: t))
         }
     }
 }
@@ -158,6 +200,13 @@ extension AlarmSound {
         }
 
         let helpLow = crossings(.help, 0, 0.25)
+        let second = crossings(.offRoute, 0.25, 0.25)
+        assert(second > 0 && crossings(.offRoute, 0, 0.25) > second)
+        assert(volume(.offRoute, at: 0.1) < volume(.help, at: 0.1))
+        assert(volume(.offRoute, at: 0.5) == 0 && volume(.offRoute, at: 0.7) == 0)
+        assert(crossings(.hazard, 0, 0.25) < crossings(.hazard, 0.25, 0.25), "hazard rises, off route falls")
+        assert(volume(.hazard, at: 0.5) == 0)
+        assert(volume(.hazard, at: 0.1) > 2 * volume(.offRoute, at: 0.1), "a hazard is clearly louder than leaving the route")
         let helpHigh = crossings(.help, 0.25, 0.25)
         assert(helpLow > 0, "AlarmSound .help must produce a tone before 0.25 s")
         let ratio = Double(helpHigh) / Double(helpLow)
