@@ -65,7 +65,7 @@ final class RideRecorder {
     private(set) var kitNote: String?
 
     // No-bike ways (spec 6a)
-    /// The no-bike entrance an off-route rider is closing on, for the full-screen alarm.
+    /// The no-bike entrance the rider is closing on, for the full-screen alarm.
     private(set) var noBikeAhead: (entrance: NoBikeEntrance, distance: Double)?
     /// Entrances the rider said aren't there ("It's not there"), by `NoBikeEntrance.key`; this ride only.
     private(set) var silencedNoBike: Set<String> = []
@@ -178,7 +178,7 @@ final class RideRecorder {
     private var polyline: [CLLocationCoordinate2D] = []
     private var cumulative: [Double] = []
     private var plannedDuration: Double = 0
-    private var plannedBike: BikeType = .regular
+    private(set) var plannedBike: BikeType = .regular
 
     private func setRideEstimate(_ seconds: Double, bike: BikeType) {
         plannedBike = bike
@@ -225,7 +225,8 @@ final class RideRecorder {
     private(set) var stage: Stage = .riding
     /// The walk on from the bike parking (`Route.walkLeg`), if this trip parks and walks.
     private(set) var walkLeg: WalkLeg?
-    private(set) var arrived = false
+    private(set) var arrivalMessage: String?
+    var arrived: Bool { arrivalMessage != nil }
     private var parkAnnounced = false
     /// Bumped when the ride or stage changes: a plan asked for before that is dropped when it arrives.
     private var planToken = 0
@@ -237,9 +238,14 @@ final class RideRecorder {
     /// The walk line changed (a walk re-plan), for the map.
     var onWalkLine: (([Coord]) -> Void)?
     static let parkRadius = 30.0, arriveRadius = 20.0
+    // The routed walk can be longer even when the rack is right by the door.
+    private var needsWalk: Bool {
+        guard let leg = walkLeg else { return false }
+        return Geo.distance(leg.parking.coord.cl, leg.destination.cl) > Self.arriveRadius
+    }
     /// Riding, with a walk to come, and within `parkRadius` of the parking: show the park card.
     var atParking: Bool {
-        guard stage == .riding, let walkLeg, let here = location else { return false }
+        guard stage == .riding, needsWalk, let walkLeg, let here = location else { return false }
         return Geo.distance(here, walkLeg.parking.coord.cl) <= Self.parkRadius
     }
 
@@ -272,13 +278,13 @@ final class RideRecorder {
         obstacleAlarm = nil; crossingAhead = nil; warnedAlarms = []; shownAlarms = []
         refreshAlarmZones()
         sunsetNudged = false
-        walkLeg = route.walkLeg; stage = .riding; arrived = false; parkAnnounced = false
+        walkLeg = route.walkLeg; stage = .riding; arrivalMessage = nil; parkAnnounced = false
     }
 
     /// Locked up: follow the walk to the place. Ride stats stop here (`consume`), and the
     /// ride-only checks (hazards, no-bike, alarms, picks, falls) don't run on foot.
     func startWalking() {
-        guard stage == .riding, let leg = walkLeg else { return }
+        guard stage == .riding, needsWalk, let leg = walkLeg else { return }
         stage = .walking
         dropPendingPlans()
         clearAutoPause()
@@ -309,12 +315,19 @@ final class RideRecorder {
         advanceSteps(to: 0)
     }
 
+    private func checkArrival(at fix: CLLocationCoordinate2D) {
+        guard !arrived, let door = walkLeg?.destination.cl ?? polyline.last,
+              Geo.distance(fix, door) <= Self.arriveRadius else { return }
+        let name = walkLeg?.destinationName ?? (routeName.hasPrefix("To ") ? String(routeName.dropFirst(3)) : "")
+        var message = name.isEmpty ? "You've arrived" : "You've arrived at \(name)"
+        if stage == .riding, let leg = walkLeg { message += "\n\(leg.parkLine)" }
+        arrivalMessage = message
+        announce(message)
+    }
+
     private func followWalk(_ fix: CLLocationCoordinate2D, accuracy: Double) {
         guard let leg = walkLeg else { return }
-        if !arrived, Geo.distance(fix, leg.destination.cl) <= Self.arriveRadius {
-            arrived = true
-            announce("You've arrived at \(leg.destinationName)")
-        }
+        checkArrival(at: fix)
         guard polyline.count >= 2 else { return }
         switch updateProgress(fix, accuracy: accuracy) {
         case .off:
@@ -479,7 +492,7 @@ final class RideRecorder {
         obstacleAlarm = nil; crossingAhead = nil; silencedAlarms = []; warnedAlarms = []; shownAlarms = []; alarmZones = []; lineHazards = []; alarmPass = [:]
         // A ride cannot inherit the previous ride's pace or distance.
         rollingSpeed = 0; lastRecorded = nil; offRouteStreak = 0
-        stage = .riding; walkLeg = nil; arrived = false; parkAnnounced = false
+        stage = .riding; walkLeg = nil; arrivalMessage = nil; parkAnnounced = false
     }
 
     static let singapore = Coord(lat: 1.3521, lon: 103.8198)
@@ -540,7 +553,7 @@ final class RideRecorder {
     // Require continuous evidence in m/s, with a dead band for slow starts.
     private func updateAutoPause(_ fix: CLLocation) {
         guard Self.goodFix(fix, at: .now), fix.speed.isFinite, fix.speed >= 0,
-              autoPaused ? fix.speed >= 1.5 : fix.speed <= 0.5 else {
+              autoPaused ? fix.speed >= 1.0 : fix.speed <= 0.5 else {
             motionSince = nil
             return
         }
@@ -673,11 +686,15 @@ final class RideRecorder {
             if offRoute { offRoute = false }
             if rerouteBlockedReason != nil { rerouteBlockedReason = nil }
         }
-        checkNoBike(at: fix)
+        checkNoBike(at: fix, match: match, accuracy: accuracy)
         checkAlarms(at: fix, speed: speed)
         if atParking, !parkAnnounced, let leg = walkLeg {
             parkAnnounced = true
             announce("\(leg.parkLine). \(leg.walkLine)")
+        }
+        // A loop can pass the door long before its final approach.
+        if case .on = match, remainingDistance <= Self.arriveRadius, !needsWalk {
+            checkArrival(at: fix)
         }
     }
 
@@ -708,15 +725,15 @@ final class RideRecorder {
 
     /// The expressway alarm (Figma v3 · 12). The planned line is no-bike-free by construction,
     /// so an entrance within `onLineMetres` of it is one the route passes legally (a slip road
-    /// joining the road being ridden) and never alarms; that test is on the entrance, so a fresh
-    /// reroute starting at the rider can't hide one. Otherwise it alarms when the rider is within
-    /// `entranceRadius`, closing, and heading into it: the entrance lies within `crossTrackMetres`
-    /// of the rider's course line ahead. Riding past one to the side is normal. Once per approach,
+    /// joining the road being ridden) and never alarms; nor does one the route clearly turns away
+    /// from first, until the rider misses that turn. Otherwise it alarms within `entranceRadius`,
+    /// closing, and heading into it: the entrance lies within `crossTrackMetres` of the rider's
+    /// course line ahead. Riding past one to the side is normal. Once per approach,
     /// never for a silenced entrance. A showing alarm stays until a button, until the rider has
     /// really moved away (`awayMetres` beyond the closest point; GPS jitter while stopped isn't
     /// that), or until out of range.
     static let onLineMetres = 25.0, crossTrackMetres = 10.0, awayMetres = 15.0
-    func checkNoBike(at fix: CLLocationCoordinate2D) {
+    func checkNoBike(at fix: CLLocationCoordinate2D, match: LineFollower.Match = .off, accuracy: Double = 5) {
         let degLat = Self.entranceRearm / 111_195
         let moved = noBikeLastFix.map { Geo.distance($0, fix) } ?? 0
         let heading = moved > 2 ? noBikeLastFix.map { Geo.bearing(from: $0, to: fix) } : nil
@@ -738,6 +755,17 @@ final class RideRecorder {
             let off = Self.angle(heading, Geo.bearing(from: fix, to: e.coordinate)) * .pi / 180
             guard off < .pi / 2, d * sin(off) <= Self.crossTrackMetres else { continue }
             if polyline.count >= 2, let s = Geo.snap(e.coordinate, to: polyline, cumulative: cumulative), s.lateral <= Self.onLineMetres { continue }
+            // Only trust a close match on the approach. The follower can still snap a rider
+            // who missed the turn back to the corner, so compare the raw distance too.
+            if case .on(let s) = match, accuracy <= Self.crossTrackMetres, s.lateral <= 5,
+               Self.angle(heading, s.course) <= 25, let end = cumulative.last, end >= s.along + d {
+                let passes = Geo.passes(e.coordinate, of: polyline, cumulative: cumulative,
+                                        in: s.along...(s.along + d), lateral: d + 5)
+                if passes.count == 1, let turn = passes.first, turn.along >= s.along,
+                   turn.lateral > Self.onLineMetres, Geo.distance(turn.coordinate, e.coordinate) <= d,
+                   let beyond = Geo.point(at: s.along + d, on: polyline, cumulative: cumulative),
+                   Geo.distance(beyond, e.coordinate) > turn.lateral + 5 { continue }
+            }
             entranceAlarmed.insert(e.key)
             noBikeAhead = (e, d)
             noBikeClosest = d
@@ -1065,8 +1093,17 @@ final class RideRecorder {
         // An entrance on the planned line (a slip road joining the road ridden): never.
         r.polyline = [at(300), CLLocationCoordinate2D(latitude: slip.lat + 300 * metre, longitude: slip.lon)]
         r.cumulative = Geo.cumulative(r.polyline)
-        step(at(40)); step(at(20))
+        r.follow(at(40)); r.follow(at(20))
         assert(r.noBikeAhead == nil, "an entrance on the planned line must never alarm")
+        // Turn west 35 m short of the entrance. Continuing north misses the turn,
+        // even though the follower still sees the rider as close to the line.
+        let corner = RideRecorder(); corner.noBikeEntrances = [slip]
+        corner.polyline = [at(100), at(35), .init(latitude: at(35).latitude, longitude: slip.lon - 100 * metre)]
+        corner.cumulative = Geo.cumulative(corner.polyline)
+        corner.follow(at(65)); corner.follow(at(55)); corner.follow(at(38))
+        assert(corner.noBikeAhead == nil, "a clear turn before the entrance should stay quiet")
+        corner.follow(at(32))
+        assert(corner.noBikeAhead != nil, "continuing just past the turn must alarm")
         // Off the line (the line runs elsewhere), heading at it, closing 50 → 30 m: alarm at about 30 m.
         r.reset(); r.noBikeEntrances = [slip, other]
         r.polyline = []; r.cumulative = []
@@ -1114,7 +1151,7 @@ final class RideRecorder {
         let r4 = RideRecorder(); r4.noBikeEntrances = [slip]
         var bend = RoutePlan(); bend.polyline = [Coord(at(55)), Coord(lat: slip.lat - 55 * metre, lon: slip.lon - 300 * metre)]
         r4.applyReroute(bend)
-        r4.checkNoBike(at: at(55)); r4.checkNoBike(at: at(45)); r4.checkNoBike(at: at(35))
+        r4.follow(at(55)); r4.follow(at(45)); r4.follow(at(35))
         assert(r4.noBikeAhead != nil, "a fresh reroute suppressed an alarm for an entrance the rider is heading into")
 
         // Walk mode, with hysteresis at the edge.
@@ -1458,6 +1495,31 @@ final class RideRecorder {
         assert(r.arrived, "15 m from the place: arrived")
         r.reset()
         assert(r.stage == .riding && !r.arrived && r.walkLeg == nil, "reset clears the walk")
+
+        // A 30 m path to a door only 10 m away does not need a walking stage.
+        plan.walk = WalkLeg(parking: parking, destination: at(1010), destinationName: "Cafe",
+                            polyline: [at(1000), at(990), at(1010)], steps: [], distance: 30)
+        r.load(route: Route.make(name: "t", mode: .fast, waypoints: plan.polyline, plan: plan))
+        r.start()
+        fix(at(985))
+        assert(!r.atParking && !r.arrived, "no walk prompt or early arrival 25 m from the door")
+        r.startWalking()
+        fix(at(1000))
+        assert(r.stage == .riding && r.arrivalMessage == "You've arrived at Cafe\n\(leg.parkLine)")
+        r.reset()
+
+        plan.walk = nil
+        plan.polyline = [at(0), at(1000), at(0)]
+        r.load(route: Route.make(name: "To Cafe", mode: .fast, waypoints: plan.polyline, plan: plan))
+        r.start()
+        fix(at(0))
+        assert(!r.arrived, "starting a loop at its finish is not arrival")
+        for n in stride(from: 50.0, through: 1000, by: 50) { fix(at(n)) }
+        for n in stride(from: 950.0, through: 50, by: -50) { fix(at(n)) }
+        assert(!r.arrived)
+        fix(at(15))
+        assert(r.arrivalMessage == "You've arrived at Cafe", "ride to the door uses the arrival card")
+        r.reset()
         print("RideRecorder walk check passed")
     }
 
@@ -1609,13 +1671,16 @@ final class RideRecorder {
         r.fallDetected()
         assert(r.fallPhase != .none)
         fix(23, 4, north: 30)
-        fix(24, 1)
+        fix(24, 0.9)
         fix(25, 4)
         fix(27, 4, accuracy: 35)
-        fix(28, 4)
+        let slowRide = 5.0 / 3.6
+        fix(28, slowRide, north: 37)
+        fix(29, slowRide, north: 38.5)
         assert(r.autoPaused && r.track.count == count && r.speed == 0 && r.maxSpeed < 4)
-        fix(30, 4, north: 40)
-        assert(!r.autoPaused && r.distance == 0 && r.movingSeconds == moving && r.fallPhase != .none)
+        fix(30, slowRide, north: 40)
+        assert(!r.autoPaused, "two seconds at 5 km/h resumes recording")
+        assert(r.distance == 0 && r.movingSeconds == moving && r.fallPhase != .none)
         r.imOK()
         fix(31, 4, north: 44)
         assert(abs(r.distance - 4) < 1 && r.movingSeconds == moving + 1)

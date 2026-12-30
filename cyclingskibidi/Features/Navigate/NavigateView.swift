@@ -19,6 +19,7 @@ struct NavigateView: View {
     let route: Route
 
     @Environment(Trip.self) private var trip
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
@@ -113,14 +114,12 @@ struct NavigateView: View {
             .ignoresSafeArea(edges: .bottom)
         }
         .onAppear(perform: begin)
-        // Kit's answer appears with Kit's face, is read to VoiceOver, then gives the banner back.
-        .onChange(of: recorder.kitNote) { _, note in
-            guard let note else { return }
+        // Wait for Kit's turn in the banner, including after a full-screen warning.
+        .task(id: visibleKitNote) {
+            guard let note = visibleKitNote else { return }
             UIAccessibility.post(notification: .announcement, argument: note)
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(BannerMessage.passingSeconds))
-                if recorder.kitNote == note { recorder.dismissKitNote() }
-            }
+            try? await Task.sleep(for: .seconds(BannerMessage.passingSeconds))
+            if !Task.isCancelled, recorder.kitNote == note { recorder.dismissKitNote() }
         }
         // The banner shows it; VoiceOver hears it once per approach.
         .onChange(of: recorder.crossingAhead?.key) {
@@ -146,8 +145,8 @@ struct NavigateView: View {
         // Every marked hazard warns on approach, whatever route is being ridden.
         .onChange(of: obstacles, initial: true) { recorder.hazards = obstacles.filter(\.isActive) }
         .sheet(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
-            get: { showSheet && recorder.alarm == nil && recorder.fallPhase == .none },
-            set: { if recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } })) {
+            get: { showSheet && !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none },
+            set: { if !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } })) {
             navSheet
                 // The 190 pt detent can't grow, so its numbers stop at AX1 and shrink rather than truncate.
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
@@ -188,7 +187,10 @@ struct NavigateView: View {
                            approachingRoute: recorder.approachingRoute,
                            message: persistent ? nil : message,
                            onStop: stopHere, onSkip: skip,
-                           onDismiss: { recorder.dismissRerouteFailure(); recorder.dismissKitNote() },
+                           onDismiss: {
+                               if message?.kind == .failure { recorder.dismissRerouteFailure() }
+                               else { recorder.dismissKitNote() }
+                           },
                            onTimeout: { if !Task.isCancelled { recorder.passingSight = nil } })
             RideStatusView(recorder: recorder, batterySaver: batterySaver)
             if message == nil && !placing && !recorder.autoPaused && !recorder.approachingRoute {
@@ -210,6 +212,12 @@ struct NavigateView: View {
     private func skip() {
         if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: false) }
         recorder.passingSight = nil
+    }
+
+    private var visibleKitNote: String? {
+        guard scenePhase == .active, recorder.alarm == nil, recorder.fallPhase == .none, detent != .large,
+              pending == nil, !recorder.arrived else { return nil }
+        return bannerMessage?.kitAnswer
     }
 
     /// The one Kit message in the guidance banner (Figma v3 · 04, 05, 14, 16).
@@ -242,10 +250,10 @@ struct NavigateView: View {
     /// At the door: the trip is done. Done saves the ride (ridden part only) as End ride does.
     @ViewBuilder
     private var arrivedCard: some View {
-        if recorder.arrived, let leg = recorder.walkLeg {
+        if let message = recorder.arrivalMessage {
             ZStack {
                 Color.black.opacity(0.25).ignoresSafeArea()
-                KitBubble(label: "Kit", text: "You've arrived at \(leg.destinationName)") {
+                KitBubble(label: "Kit", text: message) {
                     KitButton(title: "Done", icon: "kit-icon-check", style: .primary, action: end)
                 }
                 .padding(.horizontal, 20)
@@ -398,6 +406,19 @@ struct NavigateView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 18)
 
+            if recorder.plannedBike == .rental, recorder.stage == .riding {
+                // Pickup is over once navigation starts. Give the timer and controls first claim on space.
+                ViewThatFits(in: .vertical) {
+                    Text("Includes \(Fmt.duration(recorder.plannedBike.parkBikeSeconds)) to park your rental bike.")
+                        .font(.footnote)
+                        .foregroundStyle(KitColor.muted)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                    Color.clear.frame(height: 0)
+                }
+                .layoutPriority(detent == .large ? 0 : -1)
+            }
+
             if detent != .height(190) {
                 controls.padding(.top, 18)
             }
@@ -405,7 +426,7 @@ struct NavigateView: View {
                 Divider().padding(.top, 12)
                 turnList
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 0).layoutPriority(-2)
         }
     }
 
@@ -437,8 +458,14 @@ struct NavigateView: View {
             }
             // Answered from the bundled places, then ridden to as the next stop.
             HStack(spacing: 12) {
-                KitButton(title: "Nearest water", style: .tertiary) { recorder.rideToNearest("drinkingWater", called: "water") }
-                KitButton(title: "Nearest toilet", style: .tertiary) { recorder.rideToNearest("toilets", called: "toilet") }
+                KitButton(title: "Nearest water", style: .tertiary) {
+                    detent = .height(190)
+                    recorder.rideToNearest("drinkingWater", called: "water")
+                }
+                KitButton(title: "Nearest toilet", style: .tertiary) {
+                    detent = .height(190)
+                    recorder.rideToNearest("toilets", called: "toilet")
+                }
             }
             .disabled(recorder.rerouting)
             #if DEBUG
@@ -615,6 +642,7 @@ nonisolated struct BannerMessage: Equatable {
     var headline: String? = nil
     /// Replaces the instruction line.
     var subtitle: String? = nil
+    var kitAnswer: String? { kind == .kit ? text : nil }
     var mood: KitAvatar.Mood { kind == .passing || kind == .sunset || kind == .kit ? .happy : .alarmed }
     /// Pass-bys hide on their own after this long (the pixel bar shows time left); warnings stay.
     static let passingSeconds = 8.0
@@ -668,7 +696,9 @@ nonisolated struct BannerMessage: Equatable {
         assert(p?.kind == .passing && p?.mood == .happy && p?.text == "Red bridge", "pass-by: happy Kit, the place's name")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, sunset: true, passing: sight)?.kind == .sunset, "sunset beats a pass-by")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, sunset: true, passing: nil)?.kind == .hazard, "a hazard beats sunset")
-        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight, kit: "Nearest water: Tap, 40 metres.")?.kind == .kit, "Kit's answer beats a pass-by")
+        let answer = "Nearest water: Tap, 40 metres."
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: sight, kit: answer)?.kitAnswer == nil, "a hazard delays the answer timer")
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight, kit: answer)?.kitAnswer == answer, "the answer gets its turn before a pass-by")
     }
 }
 

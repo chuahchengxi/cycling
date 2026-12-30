@@ -13,7 +13,7 @@ struct OnboardingView: View {
     @AppStorage(AppSettings.dictation) private var spoken = false
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @State private var profile = RiderProfile.stored
-    @State private var answeredLevel = false
+    @State private var answered: Set<Step> = []
     @State private var current = Step.bike
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var questionFocused: Bool
@@ -32,9 +32,12 @@ struct OnboardingView: View {
                               segments: Step.allCases.count)
                     .accessibilityLabel("Conversation progress")
                 if current != .ready {
-                    Button("Skip", action: finish)
-                        .frame(minWidth: 48, minHeight: 48)
-                        .accessibilityHint("Saves your choices and skips the remaining questions.")
+                    Button(action: finish) {
+                        Text("Skip")
+                            .frame(minWidth: 48, minHeight: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityHint("Saves your choices and skips the remaining questions.")
                 }
             }
             .buttonStyle(.plain)
@@ -97,12 +100,13 @@ struct OnboardingView: View {
 
             switch current {
             case .bike:
-                RiderChoices(profile: $profile, group: .bike, showsHeadings: false) {
+                RiderChoices(profile: $profile, group: .bike, showsHeadings: false, showsSelection: answered.contains(.bike)) {
+                    answered.insert(.bike)
                     current = .rest
                 }
             case .rest:
-                RiderChoices(profile: $profile, group: .level, showsHeadings: false) {
-                    answeredLevel = true
+                RiderChoices(profile: $profile, group: .level, showsHeadings: false, showsSelection: answered.contains(.rest)) {
+                    answered.insert(.rest)
                     current = .interests
                 }
             case .interests:
@@ -117,11 +121,13 @@ struct OnboardingView: View {
                 }
             case .voice:
                 Text("You’ll see every alert on screen either way. Turns are always shown on the map.")
-                OnboardingAnswer(title: "Just show me", icon: "kit-icon-quiet") {
+                OnboardingAnswer(title: "Just show me", icon: "kit-icon-quiet", selected: answered.contains(.voice) && !spoken) {
+                    answered.insert(.voice)
                     spoken = false
                     current = .falls
                 }
-                OnboardingAnswer(title: "Yes, read them aloud", icon: "kit-icon-sound") {
+                OnboardingAnswer(title: "Yes, read them aloud", icon: "kit-icon-sound", selected: answered.contains(.voice) && spoken) {
+                    answered.insert(.voice)
                     spoken = true
                     current = .falls
                 }
@@ -130,7 +136,8 @@ struct OnboardingView: View {
                     .font(.callout)
                 VStack(spacing: 12) {
                     ForEach([FallSensitivity.normal, .low, .high, .off], id: \.self) { sensitivity in
-                        OnboardingAnswer(title: fallReply(sensitivity)) {
+                        OnboardingAnswer(title: fallReply(sensitivity), selected: answered.contains(.falls) && profile.fallSensitivity == sensitivity) {
+                            answered.insert(.falls)
                             profile.fallSensitivity = sensitivity
                             current = .ready
                         }
@@ -194,7 +201,7 @@ struct OnboardingView: View {
     }
 
     private func finish() {
-        if answeredLevel { profile.levelAnsweredAt = .now }
+        if answered.contains(.rest) { profile.levelAnsweredAt = .now }
         profileRaw = profile.encoded
         onboarded = true
     }

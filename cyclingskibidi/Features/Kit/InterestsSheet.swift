@@ -50,6 +50,7 @@ struct RiderChoices: View {
     let group: Grouping
 
     var showsHeadings = true
+    var showsSelection = true
     var onAnswer: (() -> Void)? = nil
 
     var body: some View {
@@ -73,7 +74,7 @@ struct RiderChoices: View {
         case .bike:
             section("What do you ride?", "Sets your pace and the paths you may use") {
                 ForEach(BikeType.allCases, id: \.self) { bike in
-                    chip(bike.label, bike.kitIcon, on: showsHeadings && profile.bike == bike) {
+                    chip(bike.label, bike.kitIcon, on: showsSelection && profile.bike == bike) {
                         profile.bike = bike
                         onAnswer?()
                     }
@@ -96,7 +97,7 @@ struct RiderChoices: View {
             } else {
                 VStack(spacing: 10) {
                     ForEach(RiderLevel.allCases, id: \.self) { level in
-                        chip(level.restDistance, "kit-icon-rest", on: false) {
+                        chip(level.restDistance, "kit-icon-rest", on: showsSelection && profile.level == level) {
                             profile.level = level
                             onAnswer?()
                         }
