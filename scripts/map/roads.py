@@ -64,8 +64,14 @@ def rideable(tags):
     hw = tags.get("highway")
     if hw not in CLASS or tags.get("area") == "yes": return False
     if tags.get("bicycle") == "no": return False
+    # Offline routes must work at any time, including outside Sunday lane hours.
+    if "bicycle:conditional" in tags and "bicycle" not in tags: return False
     if tags.get("access") in ("private", "no") and tags.get("bicycle") not in ("yes", "designated"): return False
     return True
+
+def oneway(tags, c):
+    if c == 1 or tags.get("oneway:bicycle") == "no": return "no"
+    return tags.get("oneway", "yes" if tags.get("junction") == "roundabout" else "no")
 
 def walkable(tags):
     """Whether a person may walk a way: any road class we route on, or steps; a pedestrian
@@ -190,6 +196,17 @@ def check():
     assert lta_flags(MAYFOOT, 1, None, 0.5) == MAYFOOT | FOOTWAY, "an OSM path along an LTA footpath"
     assert lta_flags(0, 0, None, 0.5) == 0, "an OSM cycleway or signed path stays rideable"
     assert lta_flags(LIT, 1, None, None) == LIT
+    sunday = {"highway": "cycleway", "bicycle:conditional": "designated @ (Su 05:00-11:00)"}
+    assert not rideable(sunday)
+    assert rideable(dict(sunday, bicycle="yes"))
+    assert not rideable(dict(sunday, bicycle="no"))
+    assert oneway({"junction": "roundabout"}, 3) == "yes"
+    assert oneway({"junction": "roundabout", "oneway": "no"}, 3) == "no"
+    assert oneway({"junction": "circular"}, 3) == "no"
+    assert oneway({"oneway": "yes"}, 0) == "yes"
+    assert oneway({"oneway": "-1"}, 0) == "-1"
+    assert oneway({"oneway": "yes", "oneway:bicycle": "no"}, 0) == "no"
+    assert oneway({"oneway": "yes"}, 1) == "no"
     assert walkable({"highway": "steps"})
     assert walkable({"highway": "footway", "bicycle": "no"})
     assert not walkable({"highway": "motorway"})
@@ -221,8 +238,7 @@ def main():
     for tags, pts, refs in L["roads"]:
         if not rideable(tags): continue
         c = CLASS[tags["highway"]]
-        ow = tags.get("oneway", "no")
-        if c < 2 or tags.get("oneway:bicycle") == "no": ow = "no"
+        ow = oneway(tags, c)
         may_foot = MAYFOOT if c == 1 and tags.get("bicycle") not in ("yes", "designated") else 0
         ways.append((c, ow, pts, refs, way_flags(tags) | may_foot | (SURFACE.get(tags.get("surface"), 0) << 8)))
 
