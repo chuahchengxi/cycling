@@ -77,6 +77,29 @@ struct QuickRideComparison: View {
         .task { await compare() }
     }
 
+    // Options appear in display order even when the preferred mode finishes first.
+    private static func sameWayAs(_ mode: RideMode, in plans: [RideMode: RoutePlan]) -> RideMode? {
+        guard let line = plans[mode]?.polyline else { return nil }
+        return RideMode.allCases.prefix { $0 != mode }.first { earlier in
+            guard let other = plans[earlier] else { return false }
+            return line.elementsEqual(other.polyline) { $0.lat == $1.lat && $0.lon == $1.lon }
+        }
+    }
+
+    #if DEBUG
+    static func selfCheck() {
+        let start = Coord(lat: 1.3, lon: 103.8)
+        let end = Coord(lat: 1.4, lon: 103.9)
+        let plans: [RideMode: RoutePlan] = [
+            .fast: RoutePlan(polyline: [start, Coord(lat: end.lat, lon: 103.85)]),
+            .moderate: RoutePlan(polyline: [start, end]),
+            .leisure: RoutePlan(polyline: [start, Coord(lat: end.lat, lon: end.lon, alt: 12)])
+        ]
+        assert(sameWayAs(.moderate, in: plans) == nil)
+        assert(sameWayAs(.leisure, in: plans) == .moderate)
+    }
+    #endif
+
     private func option(_ mode: RideMode) -> some View {
         let chosen = selected == mode
         return Button { selected = mode } label: {
@@ -88,6 +111,9 @@ struct QuickRideComparison: View {
                     if let plan = plans[mode] {
                         Text("\(Fmt.duration(plan.seconds(mode: mode, bike: bike, level: level))) · \(Fmt.km(plan.distance)) · \(Int(plan.ascent.rounded())) m climb")
                             .font(.subheadline)
+                        if let earlier = Self.sameWayAs(mode, in: plans) {
+                            Text("Same way as \(earlier.rawValue)").font(.footnote)
+                        }
                         if let warning = RoutePathKind.kidsWarning(bike: bike, mode: mode, roadMetres: plan.roadMeters) {
                             Label(warning, systemImage: "exclamationmark.triangle").font(.footnote)
                         }

@@ -183,6 +183,8 @@ final class Route {
     var distanceMeters: Double = 0
     /// Nil for routes saved before footpath timing.
     var footpathMeters: Double?
+    /// Requested lit ways, even when the detour was too long. Nil on older routes means no.
+    var lit: Bool?
     /// Routing engine's own estimate, in seconds.
     var expectedSeconds: Double = 0
     var ascentMeters: Double = 0

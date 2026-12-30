@@ -65,10 +65,24 @@ struct SheetView: View {
                     .padding(.horizontal, 20).padding(.top, 24)
             }
             if collapsed && !dynamicTypeSize.isAccessibilitySize && kidsWarning == nil {
-                summary.padding(.top, 24)
-                nightBubble.padding(.horizontal, 20).padding(.top, 16)
-                startButton.padding(.horizontal, 20).padding(.top, 16)
-                Spacer(minLength: 0)
+                let brief = VStack(spacing: 0) {
+                    summary
+                    nightBubble.padding(.horizontal, 20).padding(.top, 16)
+                }
+                let start = startButton.padding(.horizontal, 20)
+                // Keep Start clear of the sheet edge when the tag wraps or the night note grows.
+                ViewThatFits(in: .vertical) {
+                    VStack(spacing: 0) {
+                        brief.padding(.top, 24)
+                        start.padding(.top, 16)
+                        Spacer(minLength: 0)
+                    }
+                    VStack(spacing: 8) {
+                        ScrollView { brief.padding(.top, 16) }
+                        start
+                    }
+                }
+                .padding(.bottom, 8)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {

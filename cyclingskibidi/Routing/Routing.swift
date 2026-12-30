@@ -54,6 +54,10 @@ enum RoutingError: LocalizedError {
 }
 
 enum Routing {
+    // The bundled graph, scenery and crossings are fixed. Share the last build across
+    // concurrent plans only while all variable penalties and discounts match.
+    private static var prepared: (closed: [NoGoCircle], walk: [NoGoCircle], avoid: [NoGoCircle],
+                                  scenic: Double, task: Task<[PCNGraph], Never>)?
 
     /// PABs push the same footpaths that other bikes ride. Keep the climb
     /// penalty at riding pace and charge pickup and return once per trip.
@@ -132,15 +136,23 @@ enum Routing {
             async let prettyNodes = s > 0 ? PCNDataset.scenicNodes() : []
             async let roadNodes = s > 0 ? RoadNetwork.scenicNodes() : []
             let (pretty, roadPretty) = await (prettyNodes, roadNodes)
-            let (graphs, avoid) = await Task.detached { [closed, walk] in
-                let avoid = Kit.avoidCircles(for: context, at: start)
-                // Discount first, then penalise, so closures, walk zones and crowds cost in full on scenic edges too.
-                func graph(_ k: Double) -> PCNGraph { base.scenic(pretty, strength: k).penalised(closed: closed, walk: walk, avoid: avoid, crossings: Hazards.crossingCircles) }
-                let plain = graph(0)
-                var graphs = s > 0 && !pretty.isEmpty ? [graph(s), graph(s / 2), plain] : [plain]
-                if !avoid.isEmpty { graphs.append(base.penalised(closed: closed, walk: walk, crossings: Hazards.crossingCircles)) }
-                return (graphs, avoid)
-            }.value
+            let avoid = await Task.detached { Kit.avoidCircles(for: context, at: start) }.value
+            let graphs: [PCNGraph]
+            if let prepared, prepared.scenic == s, prepared.closed == closed,
+               prepared.walk == walk, prepared.avoid == avoid {
+                graphs = await prepared.task.value
+            } else {
+                let task = Task.detached { [closed, walk] in
+                    // Discount first, then penalise, so closures, walk zones and crowds cost in full on scenic edges too.
+                    func graph(_ k: Double) -> PCNGraph { base.scenic(pretty, strength: k).penalised(closed: closed, walk: walk, avoid: avoid, crossings: Hazards.crossingCircles) }
+                    let plain = graph(0)
+                    var graphs = s > 0 && !pretty.isEmpty ? [graph(s), graph(s / 2), plain] : [plain]
+                    if !avoid.isEmpty { graphs.append(base.penalised(closed: closed, walk: walk, crossings: Hazards.crossingCircles)) }
+                    return graphs
+                }
+                prepared = (closed, walk, avoid, s, task)
+                graphs = await task.value
+            }
             let result = await PCNRouting.stitched(
                 waypoints: waypoints, graph: graphs[0], base: base, fallbacks: Array(graphs.dropFirst()), closed: closed, avoid: avoid,
                 gap: { [closed, walk] a, b in

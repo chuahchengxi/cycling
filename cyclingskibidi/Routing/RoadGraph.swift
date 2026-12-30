@@ -400,23 +400,28 @@ nonisolated struct RoadGraph: Sendable {
         while let (f, u32) = heap.pop() {
             let u = Int(u32)
             if u == t { break }
-            if f - h(u) > g[u] + 0.01 { continue }   // stale entry
+            let cost = g[u]
+            if f - h(u) > cost + 0.01 { continue }   // stale entry
             for e in Int(first[u])..<Int(first[u + 1]) where bike == .regular || allows(bike, e) {
                 let v = Int(to[e])
-                var w = Float(len[e]) / 2 * factors[Int(cls[e])]
-                if coverFactor < 1 && flags[e].contains(.covered) { w *= coverFactor }
-                if bike.walks(flags[e]) { w *= Self.walkFactor }
-                else if profile == .quiet, flags[e].contains(.footway), !flags[e].contains(.ltaCycling) { w *= Self.footpathFactor }
-                if lit { w *= Self.darkFactor(flags[e], cls: cls[e]) }
+                // All edge costs are nonnegative. Skip the weights and lookups for a cheaper neighbour.
+                guard cost < g[v] else { continue }
+                let edge = flags[e], kind = cls[e]
+                var w = Float(len[e]) / 2 * factors[Int(kind)]
+                if coverFactor < 1 && edge.contains(.covered) { w *= coverFactor }
+                if bike.walks(edge) { w *= Self.walkFactor }
+                else if profile == .quiet, edge.contains(.footway), !edge.contains(.ltaCycling) { w *= Self.footpathFactor }
+                if lit { w *= Self.darkFactor(edge, cls: kind) }
                 if pretty < 1, scenic.contains(u32), scenic.contains(Int32(v)) { w *= pretty }
                 w += max(extra.nodes[Int32(v)] ?? 0, extra.edges[e] ?? 0)
                 // A path on or off a crossing node: half each way, so going straight over pays it all
                 // and riding along the road pays nothing.
-                if cls[e] <= 1, crossings.contains(u32) || crossings.contains(Int32(v)) { w += Float(PCNGraph.crossingExtraMeters) / 2 }
-                if g[u] + w < g[v] {
-                    g[v] = g[u] + w
+                if kind <= 1, crossings.contains(u32) || crossings.contains(Int32(v)) { w += Float(PCNGraph.crossingExtraMeters) / 2 }
+                let next = cost + w
+                if next < g[v] {
+                    g[v] = next
                     prev[v] = u32
-                    heap.push(g[v] + h(v), Int32(v))
+                    heap.push(next + h(v), Int32(v))
                 }
             }
         }

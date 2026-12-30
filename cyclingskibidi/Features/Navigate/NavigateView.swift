@@ -126,6 +126,9 @@ struct NavigateView: View {
             guard let c = recorder.crossingAhead else { return }
             UIAccessibility.post(notification: .announcement, argument: "\(c.title) \(c.detail)")
         }
+        .onChange(of: recorder.wrongWay) {
+            if recorder.wrongWay { UIAccessibility.post(notification: .announcement, argument: GuidanceBanner.turnRound) }
+        }
         // A ride keeps the screen awake, so the HELP screen is there when someone picks the phone up.
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: recorder.fallPhase) { _, phase in
@@ -184,6 +187,7 @@ struct NavigateView: View {
                            distance: recorder.distanceToManeuver,
                            offRoute: recorder.offRoute,
                            rerouting: recorder.rerouting,
+                           wrongWay: recorder.wrongWay,
                            approachingRoute: recorder.approachingRoute,
                            message: persistent ? nil : message,
                            onStop: stopHere, onSkip: skip,
@@ -224,6 +228,7 @@ struct NavigateView: View {
     private var bannerMessage: BannerMessage? {
         BannerMessage.pick(failure: recorder.rerouteFailure, blocked: recorder.rerouteBlockedReason,
                            walking: recorder.walkingThrough,
+                           buzz: AppSettings.flag(AppSettings.warnBeep),
                            hazard: recorder.alarm == nil ? recorder.nearHazard : nil,   // the takeover replaces it
                            crossing: recorder.crossingAhead,
                            sunset: sunsetBanner,
@@ -549,6 +554,10 @@ struct NavigateView: View {
         follow()
         recorder.onReroute = { plan in line = plan.polyline.coordinates }
         recorder.onWalkLine = { line = $0.coordinates }
+        recorder.onWalkExit = {
+            guard AppSettings.flag(AppSettings.warnBeep) else { return }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
         recorder.onAlarmWarn = { _ in   // first warning: a tap and a short tone, no takeover yet
             guard AppSettings.flag(AppSettings.warnBeep) else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
@@ -638,7 +647,7 @@ nonisolated struct BannerMessage: Equatable {
     let kind: Kind
     let label: String
     let text: String
-    /// Replaces the distance row ("Rerouting", "Walk your bike").
+    /// Replaces the distance row for a blocked reroute.
     var headline: String? = nil
     /// Replaces the instruction line.
     var subtitle: String? = nil
@@ -647,26 +656,26 @@ nonisolated struct BannerMessage: Equatable {
     /// Pass-bys hide on their own after this long (the pixel bar shows time left); warnings stay.
     static let passingSeconds = 8.0
 
-    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, crossing: KitAlarm? = nil, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
+    static func pick(failure: String?, blocked: String?, walking: String?, buzz: Bool = false, hazard: HazardAlert?, crossing: KitAlarm? = nil, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
         if let failure { return .init(kind: .failure, label: "Kit · no way round", text: failure) }
         if let blocked {
-            return .init(kind: .blocked, label: "Kit · keeping you off the expressway",
-                         text: "New routes only use roads and paths where bikes are allowed.",
-                         headline: "Rerouting", subtitle: blocked)
+            return .init(kind: .blocked, label: "Kit · no way round",
+                         text: "The detour crosses a new no-bike area. I'll try again in 100 m.",
+                         headline: "Off route", subtitle: blocked)
         }
-        if let walking {
-            return .init(kind: .walking, label: "Kit · on foot",
-                         text: "No cycling here. Your moving time is paused; I'll buzz when you can ride again.",
-                         headline: "Walk your bike", subtitle: walking)
-        }
-        if let hazard {
+        if let hazard, walking == nil {
             let note = hazard.note.isEmpty ? "Slow down and go carefully." : hazard.note
             return .init(kind: .hazard, label: "Kit · \(hazard.kind.rawValue) in \(Fmt.km(hazard.distance))", text: note)
         }
         if let crossing {   // under the turn, which stays readable
             // What it is goes in the label ("Busy crossing", "School zone"), so it's first at any text size.
             let what = crossing.title.prefix { $0 != ":" }.replacing(" ahead", with: "")
-            return .init(kind: .crossing, label: "Kit · \(what) in \(Fmt.km(crossing.distance))", text: "\(crossing.title.hasSuffix(".") ? crossing.title : crossing.title + ".") \(crossing.detail)")
+            let walk = walking == nil ? "" : "Walk your bike. "
+            return .init(kind: .crossing, label: "Kit · \(what) in \(Fmt.km(crossing.distance))", text: "\(walk)\(crossing.title.hasSuffix(".") ? crossing.title : crossing.title + ".") \(crossing.detail)")
+        }
+        if let walking {
+            return .init(kind: .walking, label: "Kit · \(walking)",
+                         text: buzz ? "Walk your bike. I'll buzz when you can ride again." : "Walk your bike.")
         }
         if let kit { return .init(kind: .kit, label: "Kit · found it", text: kit) }
         if sunset { return .init(kind: .sunset, label: "Kit · sunset", text: "Sunset: lights on, white at the front and red at the back.") }
@@ -683,7 +692,9 @@ nonisolated struct BannerMessage: Equatable {
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: nil) == nil, "nothing to say, no box")
         assert(pick(failure: "x", blocked: "y", walking: "z", hazard: hazard, passing: sight)?.kind == .failure, "a failed reroute wins")
         assert(pick(failure: nil, blocked: "y", walking: "z", hazard: hazard, passing: sight)?.kind == .blocked, "then the blocked reroute")
-        assert(pick(failure: nil, blocked: nil, walking: "Henderson Waves", hazard: hazard, passing: sight)?.headline == "Walk your bike")
+        let walk = pick(failure: nil, blocked: nil, walking: "Henderson Waves", hazard: hazard, passing: sight)
+        assert(walk?.text == "Walk your bike." && walk?.headline == nil && walk?.subtitle == nil,
+               "pushing keeps the turn and distance visible without promising a disabled buzz")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: sight)?.kind == .hazard, "a hazard beats a pass-by")
         let crossing = KitAlarm(key: "x", kind: .crossing, title: "Busy crossing ahead: no lights", detail: "Slow down and look both ways.", distance: 50, coordinate: Coord(lat: 1.3, lon: 103.8))
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, crossing: crossing, passing: sight)?.kind == .hazard, "a marked hazard beats a crossing")
@@ -691,6 +702,9 @@ nonisolated struct BannerMessage: Equatable {
         assert(c?.kind == .crossing && c?.text == "Busy crossing ahead: no lights. Slow down and look both ways.", "a crossing beats Kit's chat")
         assert(c?.label == "Kit · Busy crossing in 50 m", "the label says what it is: \(c?.label ?? "")")
         assert(c?.headline == nil && c?.subtitle == nil, "the next turn stays readable under a crossing")
+        let both = pick(failure: nil, blocked: nil, walking: "Footpath", hazard: nil, crossing: crossing, passing: nil)
+        assert(both?.text.contains("Walk your bike.") == true && both?.text.contains(crossing.detail) == true &&
+               both?.headline == nil && both?.subtitle == nil, "a crossing while pushing keeps both warnings under the turn")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: nil)?.text == "Slow down and go carefully.")
         let p = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight)
         assert(p?.kind == .passing && p?.mood == .happy && p?.text == "Red bridge", "pass-by: happy Kit, the place's name")
@@ -705,10 +719,12 @@ nonisolated struct BannerMessage: Equatable {
 /// Kit/guidance banner (Figma 229:2405): native material with the turn, the instruction
 /// and, when Kit has something to say, Kit's message in the same card.
 struct GuidanceBanner: View {
+    static let turnRound = "Turn round when it's safe"
     let step: StoredStep?
     let distance: Double
     let offRoute: Bool
     let rerouting: Bool
+    let wrongWay: Bool
     var approachingRoute = false
     var message: BannerMessage? = nil
     var onStop: () -> Void = {}
@@ -726,6 +742,9 @@ struct GuidanceBanner: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if wrongWay {
+                Label(Self.turnRound, systemImage: "arrow.uturn.backward").font(.headline)
+            }
             HStack(spacing: 10) {
                 turnIcon.accessibilityHidden(true)
                 Text(headline).font(.system(.largeTitle, weight: .medium))
@@ -767,9 +786,9 @@ struct GuidanceBanner: View {
         let m = step?.maneuver
         if approachingRoute && message == nil {
             Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").font(.title2)
-        } else if message?.kind == .walking || message?.kind == .blocked || rerouting || offRoute {
+        } else if message?.kind == .blocked || rerouting || offRoute {
             Image("kit-icon-turn-right").renderingMode(.template).resizable().frame(width: 32, height: 32)
-                .scaleEffect(x: message?.kind == .walking ? 1 : -1)
+                .scaleEffect(x: -1)
         } else if m == .right || m == .slightRight || m == .sharpRight {
             Image("kit-icon-turn-right").renderingMode(.template).resizable().frame(width: 32, height: 32)
         } else if m == .left || m == .slightLeft || m == .sharpLeft {

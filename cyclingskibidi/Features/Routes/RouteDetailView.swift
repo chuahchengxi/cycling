@@ -270,6 +270,7 @@ struct RouteDetailView: View {
                 if let pins { route.waypointData = Blob.encode(pins) }
                 if dropWalk { route.walkLegData = nil }
                 litNote = lit ? Self.litMessage(plan, previous: route.polyline) : nil
+                route.lit = lit
                 route.apply(plan)   // new line, turns and climb chart together
                 if forBike { bikeNote = "Re-planned for your \(bike.phrase)." }
                 // Sights follow the new line: found afresh for Leisure, offline.
