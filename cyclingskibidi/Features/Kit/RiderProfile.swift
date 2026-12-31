@@ -85,15 +85,25 @@ nonisolated struct EdgeFlags: OptionSet, Sendable {
     static let narrow  = EdgeFlags(rawValue: 1 << 2)   // tagged narrower than 1.2 m
     static let lit     = EdgeFlags(rawValue: 1 << 3)
     static let unlit   = EdgeFlags(rawValue: 1 << 4)
+    /// On LTA's map of cycling paths (DataMall): never a footpath, whatever OSM says.
+    static let ltaCycling = EdgeFlags(rawValue: 1 << 5)
+    /// Under an LTA shelter. RoadGraph translates walk.bin's bit 5 on load.
+    static let covered = EdgeFlags(rawValue: 1 << 6)
+}
+
+nonisolated enum ShelterPreference {
+    static let storageKey = "preferShelter"
+    static var enabled: Bool { UserDefaults.standard.bool(forKey: storageKey) }
 }
 
 /// "What do you ride?" Sets the legal ways a route may use (LTA rules) and the pace.
 nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
-    case regular, road, folding, pab, tricycle, kids
+    case regular, rental, road, folding, pab, tricycle, kids
 
     var label: String {
         switch self {
         case .regular: "Bicycle"
+        case .rental: "Rental bike"
         case .road: "Road bike"
         case .folding: "Folding bike"
         case .pab: "Power-assisted bike"
@@ -106,6 +116,7 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
     var phrase: String {
         switch self {
         case .regular: "bicycle"
+        case .rental: "rental bike"
         case .road: "road bike"
         case .folding: "folding bike"
         case .pab: "power-assisted bike"
@@ -122,11 +133,16 @@ nonisolated enum BikeType: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    /// Allow once per trip, outside the time spent riding.
+    var findBikeSeconds: TimeInterval { self == .rental ? 5 * 60 : 0 }
+    var parkBikeSeconds: TimeInterval { self == .rental ? 3 * 60 : 0 }
+    var rentalBufferSeconds: TimeInterval { findBikeSeconds + parkBikeSeconds }
+
     /// Pace against the mode's planning speed.
     /// ponytail: hand-set; tune from real rides per bike type.
     var speedFactor: Double {
         switch self {
-        case .regular: 1.0
+        case .regular, .rental: 1.0
         case .road: 1.15
         case .folding: 0.9
         case .pab: 1.1
@@ -174,14 +190,26 @@ nonisolated enum RiderLevel: String, Codable, CaseIterable, Sendable {
 
     var label: String { rawValue.capitalized }
 
+    /// ponytail: starting estimates, to be tuned from recorded rides.
+    var paceFactor: Double {
+        switch self {
+        case .beginner: 0.85
+        case .regular: 1
+        case .strong: 1.15
+        }
+    }
+
+    var restDistance: String {
+        switch self {
+        case .beginner: "5–7 km"
+        case .regular: "10–15 km"
+        case .strong: "15–20 km"
+        }
+    }
+
     /// The line under the level picker (Figma v3 · 01).
     var detail: String {
-        let km = switch self {
-        case .beginner: "5–7"
-        case .regular: "10–15"
-        case .strong: "15–20"
-        }
-        return "\(label): a rest stop every \(km) km. After 5 rides I'll tune this from your real pace."
+        "\(label): On longer rides outside Fast mode, I’ll look for a rest stop every \(restDistance). After 5 rides I’ll adjust for your pace."
     }
 }
 
@@ -205,10 +233,11 @@ extension RiderLevel {
         return .regular
     }
 
-    /// The level Kit plans with: the rider's own pace once five finished rides
-    /// exist, otherwise the level they picked in the profile.
+    /// Use the rider’s answer until five usable rides after it establish a new pace.
+    @MainActor
     static func effective(profile: RiderProfile, rides: [Ride]) -> RiderLevel {
-        let newestFirst = rides.sorted { $0.startedAt > $1.startedAt }
+        let cutoff = profile.levelAnsweredAt ?? .distantPast
+        let newestFirst = rides.filter { $0.startedAt > cutoff }.sorted { $0.startedAt > $1.startedAt }
         return estimated(distances: newestFirst.map(\.distanceMeters),
                          movingSeconds: newestFirst.map(\.movingSeconds)) ?? profile.level
     }
@@ -216,11 +245,48 @@ extension RiderLevel {
 
 nonisolated struct RiderProfile: Codable, Equatable, Sendable {
     var likes: Set<Interest> = []
-    var today: Set<RideContext> = []
+    private var contextsByDay: [String: Set<RideContext>] = [:]
     var level: RiderLevel = .regular
+    var levelAnsweredAt: Date?
     var weights: [String: Double] = [:]   // learned, per category (Kit learning)
     var fallSensitivity: FallSensitivity = .normal
     var bike: BikeType = .regular
+
+    init(likes: Set<Interest> = [], today: Set<RideContext> = [], level: RiderLevel = .regular,
+         weights: [String: Double] = [:]) {
+        self.likes = likes
+        self.level = level
+        self.weights = weights
+        if !today.isEmpty { self.today = today }
+    }
+
+    var today: Set<RideContext> {
+        get { contexts(on: Closures.now) }
+        set { setToday(newValue, now: Closures.now) }
+    }
+
+    private mutating func setToday(_ answer: Set<RideContext>, now: Date) {
+        contextsByDay[Closures.dayString(now)] = answer.isEmpty ? nil : answer
+    }
+
+    private func contexts(on date: Date) -> Set<RideContext> {
+        contextsByDay[Closures.dayString(date)] ?? []
+    }
+
+    func contextSummary(on date: Date) -> String? {
+        let answer = contexts(on: date)
+        return answer.isEmpty ? nil : RideContext.allCases.filter(answer.contains).map(\.label).joined(separator: ", ")
+    }
+
+    func hasEarlierDays(before date: Date) -> Bool {
+        let day = Closures.dayString(date)
+        return contextsByDay.keys.contains { $0 < day }
+    }
+
+    func earlierDays(before date: Date) -> [String] {
+        let day = Closures.dayString(date)
+        return contextsByDay.keys.filter { $0 < day }.sorted(by: >)
+    }
 
     static let storageKey = "riderProfile"
 
@@ -234,29 +300,77 @@ nonisolated struct RiderProfile: Codable, Equatable, Sendable {
     }
 
     var encoded: String {
-        String(decoding: (try? JSONEncoder().encode(self)) ?? Data(), as: UTF8.self)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return String(decoding: (try? encoder.encode(self)) ?? Data(), as: UTF8.self)
     }
 }
 
-extension RiderProfile {
+nonisolated extension RiderProfile {
     /// Old profiles have no fall sensitivity: decode it with a default rather
     /// than failing the whole profile.
     enum CodingKeys: String, CodingKey {
-        case likes, today, level, weights, fallSensitivity, bike
+        case likes, contextsByDay, level, levelAnsweredAt, weights, fallSensitivity, bike
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(likes.map(\.rawValue).sorted(), forKey: .likes)
+        try c.encode(contextsByDay.mapValues { $0.map(\.rawValue).sorted() }, forKey: .contextsByDay)
+        try c.encode(level, forKey: .level)
+        try c.encodeIfPresent(levelAnsweredAt, forKey: .levelAnsweredAt)
+        try c.encode(weights, forKey: .weights)
+        try c.encode(fallSensitivity, forKey: .fallSensitivity)
+        try c.encode(bike, forKey: .bike)
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         likes = try c.decodeIfPresent(Set<Interest>.self, forKey: .likes) ?? []
-        today = try c.decodeIfPresent(Set<RideContext>.self, forKey: .today) ?? []
+        // Skip bad entries individually, including values that aren't strings.
+        struct Answer: Decodable {
+            var values: Set<RideContext> = []
+            init(from decoder: Decoder) throws {
+                guard var items = try? decoder.unkeyedContainer() else { return }
+                while !items.isAtEnd {
+                    let item = try items.superDecoder()
+                    if let value = try? RideContext(from: item) { values.insert(value) }
+                }
+            }
+        }
+        if let days = try? c.decode([String: Answer].self, forKey: .contextsByDay) {
+            contextsByDay = days.mapValues(\.values).filter { !$0.value.isEmpty }
+        }
         level = try c.decodeIfPresent(RiderLevel.self, forKey: .level) ?? .regular
+        levelAnsweredAt = try c.decodeIfPresent(Date.self, forKey: .levelAnsweredAt)
         weights = try c.decodeIfPresent([String: Double].self, forKey: .weights) ?? [:]
         fallSensitivity = try c.decodeIfPresent(FallSensitivity.self, forKey: .fallSensitivity) ?? .normal
         // A bike type this version doesn't know (e-scooters were dropped) reads as a bicycle.
         bike = (try? c.decodeIfPresent(BikeType.self, forKey: .bike)) ?? .regular
     }
 
+    #if DEBUG
+    @MainActor
     static func selfCheck() {
+        let midnight = Date(timeIntervalSince1970: 1_798_560_000) // 29 Dec 2026, 16:00 UTC
+        let before = midnight.addingTimeInterval(-1)
+        let tomorrow = midnight.addingTimeInterval(86_400)
+        var days = RiderProfile(likes: [.nature, .food])
+        days.setToday([.kids, .quiet], now: before)
+        assert(!days.hasEarlierDays(before: before) && days.hasEarlierDays(before: midnight))
+        assert(days.contexts(on: midnight).isEmpty && days.earlierDays(before: midnight) == ["2026-12-29"])
+        days.setToday([.visiting], now: midnight)
+        assert(days.contextSummary(on: before) == "With kids, Keep it quiet")
+        assert(days.contexts(on: midnight) == [.visiting] && days.earlierDays(before: midnight) == ["2026-12-29"])
+        assert(days.earlierDays(before: tomorrow) == ["2026-12-30", "2026-12-29"])
+        assert(decode(days.encoded) == days && decode(days.encoded)?.encoded == days.encoded)
+        days.setToday([], now: midnight)
+        assert(days.contexts(on: midnight).isEmpty && days.earlierDays(before: tomorrow) == ["2026-12-29"])
+        assert(days.contexts(on: before) == [.kids, .quiet])
+        let mixed = decode(#"{"likes":["food"],"contextsByDay":{"2026-12-29":["kids","unknown",42,null,"quiet"],"2026-12-30":["unknown"]}}"#)
+        assert(mixed?.likes == [.food] && mixed?.contexts(on: before) == [.kids, .quiet])
+        assert(mixed?.earlierDays(before: tomorrow) == ["2026-12-29"])
+
         let p = RiderProfile(likes: [.food, .nature], today: [.kids], level: .strong, weights: ["hawker": 0.5])
         assert(decode(p.encoded) == p, "profile round-trips through its JSON")
         assert(decode("") == nil && decode("garbage") == nil, "bad JSON gives nil")
@@ -296,5 +410,26 @@ extension RiderProfile {
         let paused = RiderLevel.estimated(distances: [8_000] + beginner.0,
                                           movingSeconds: [0] + beginner.1)
         assert(paused == .beginner, "a ride with zero moving seconds is skipped, not divided by")
+
+        let answer = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        func ride(_ day: Int, km: Double) -> Ride {
+            let ride = Ride(startedAt: answer.addingTimeInterval(Double(day) * 86_400))
+            ride.distanceMeters = km * 1000
+            ride.movingSeconds = 3600
+            return ride
+        }
+        let old = (1...5).map { ride(-$0, km: 32) }
+        var replay = decode(#"{"level":"beginner"}"#)!
+        assert(replay.levelAnsweredAt == nil && RiderLevel.effective(profile: replay, rides: old) == .strong,
+               "profiles without an answer date still use existing rides")
+        replay.levelAnsweredAt = answer
+        assert(decode(replay.encoded) == replay, "the answer date survives a restart")
+        assert(RiderLevel.effective(profile: replay, rides: old) == .beginner, "a new answer beats five fast rides")
+        let later = (1...5).map { ride($0, km: 18) }
+        assert(RiderLevel.effective(profile: replay, rides: old + [ride(0, km: 32)] + later.prefix(4)) == .beginner,
+               "only rides started strictly after the answer count")
+        assert(RiderLevel.effective(profile: replay, rides: old + later) == .regular,
+               "five later rides set the pace on their own")
     }
+    #endif
 }

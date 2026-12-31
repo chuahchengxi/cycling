@@ -57,6 +57,7 @@ enum Demo {
         route.stepData = Blob.encode(plan.steps)
         route.elevationData = Blob.encode(plan.elevations)
         route.distanceMeters = plan.distance
+        route.footpathMeters = plan.footpathMeters
         route.expectedSeconds = plan.expected
         route.ascentMeters = plan.ascent
         route.descentMeters = plan.descent
@@ -96,8 +97,8 @@ enum Demo {
         plan.polyline = waypoints
         let coords = waypoints.coordinates
         plan.distance = Geo.cumulative(coords).last ?? 0
-        plan.expected = plan.distance / 5.5
         plan.elevations = [14, 22, 11, 17]
+        plan.expected = plan.seconds(mode: .moderate, bike: plan.bike, level: .regular)
         plan.steps = zip(waypoints.indices, Geo.cumulative(coords)).map { i, offset in
             StoredStep(instruction: i == 0 ? "Head north" : i == waypoints.count - 1 ? "Arrive" : "Continue",
                        distance: offset, maneuverOffset: offset,

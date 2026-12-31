@@ -10,7 +10,6 @@
 //
 
 import SwiftUI
-import AudioToolbox
 
 nonisolated struct KitAlarm: Equatable, Sendable {
     enum Kind: Equatable, Sendable { case hazard(ObstacleKind), closure, walk, noBikes(expressway: Bool), dismount, crossing }
@@ -63,6 +62,8 @@ struct KitAlarmView: View {
 
     @AppStorage(AlertScheme.storageKey) private var scheme: AlertScheme = .kit
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ScaledMetric(relativeTo: .caption) private var labelIcon: CGFloat = 16
     private var light: Bool { colorScheme == .light }
     private var fill: UInt32 { alarm.tone == .obstacle ? scheme.fills.obstacle : scheme.fills.noAccess }
@@ -90,20 +91,36 @@ struct KitAlarmView: View {
         VStack(spacing: 0) {
             KitHazardTape()
             GeometryReader { geo in
-                ScrollView {   // large accessibility text on a small phone must still reach the buttons
-                    VStack(spacing: 0) {
-                        message
-                        Spacer(minLength: 16)
-                        KitAlarmedFigure(ring: light ? KitColor.ink : KitColor.paper)
-                        Spacer(minLength: 16)
-                        actions.padding(.horizontal, 24)
+                if verticalSizeClass == .compact {
+                    HStack(spacing: 0) {
+                        ScrollView { message.padding(.vertical, 14) }
+                        ScrollView { actions.padding(.vertical, 14).padding(.trailing, 16) }.frame(width: 320)
                     }
-                    .padding(.top, 14)
-                    .padding(.bottom, 80)   // the third button must scroll clear of the bottom tape
-                    .frame(minHeight: geo.size.height)
+                } else {
+                    // Kit shrinks, then goes, so all three buttons stay on screen.
+                    ViewThatFits(in: .vertical) {
+                        usual(kit: 1, height: geo.size.height)
+                        usual(kit: 0.75, height: geo.size.height)
+                        usual(kit: 0.5, height: geo.size.height)
+                        usual(kit: nil, height: geo.size.height)
+                        VStack(spacing: 12) {
+                            ScrollView {
+                                message.padding(.vertical, 14)
+                            }
+                            // Leave room for the warning even when the buttons alone need to scroll.
+                            ViewThatFits(in: .vertical) {
+                                actions
+                                ScrollView { actions.padding(.bottom, 4) }
+                            }
+                            .frame(maxHeight: geo.size.height * 0.65)
+                            .layoutPriority(1)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 12)
+                        }
+                    }
                 }
-                .scrollBounceBehavior(.basedOnSize)
             }
+            .scrollBounceBehavior(.basedOnSize)
             KitHazardTape()
         }
         // Kit's ink, paper and sage are the same in both themes here; `light` only picks the layout.
@@ -114,8 +131,21 @@ struct KitAlarmView: View {
         .onAppear {
             UIAccessibility.post(notification: .screenChanged, argument: nil)
             UINotificationFeedbackGenerator().notificationOccurred(.error)
-            AudioServicesPlayAlertSound(SystemSoundID(1005))   // short alert tone
         }
+    }
+
+    private func usual(kit: CGFloat?, height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            message
+            Spacer(minLength: 16)
+            if let kit {
+                KitAlarmedFigure(ring: light ? KitColor.ink : KitColor.paper, scale: kit)
+                Spacer(minLength: 16)
+            }
+            actions.padding(.horizontal, 24)
+        }
+        .padding(.vertical, 14)
+        .frame(minHeight: height)
     }
 
     /// Label chip, distance, what it is, Kit's line (v3 · 07 "Message").
@@ -124,7 +154,7 @@ struct KitAlarmView: View {
             HStack(spacing: 6) {
                 Image(label.icon).renderingMode(.template).resizable()
                     .frame(width: labelIcon, height: labelIcon).accessibilityHidden(true)
-                Text(label.text).font(.caption.bold()).tracking(0.96).lineLimit(2).minimumScaleFactor(0.8)
+                Text(label.text).font(.caption.bold()).tracking(0.96).lineLimit(typeSize.isAccessibilitySize ? nil : 2).minimumScaleFactor(0.8)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .foregroundStyle(KitColor.ink)
@@ -132,8 +162,12 @@ struct KitAlarmView: View {
             .background(light ? Color(hex: fill) : KitColor.paper)
             .overlay(Rectangle().stroke(KitColor.ink, lineWidth: 2))
 
+            if typeSize.isAccessibilitySize && alarm.tone == .noAccess {
+                Text("STOP IN").font(.caption.bold())
+                    .accessibilityHidden(true)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if alarm.tone == .noAccess { Text("STOP IN").font(.caption.bold()) }
+                if !typeSize.isAccessibilitySize && alarm.tone == .noAccess { Text("STOP IN").font(.caption.bold()) }
                 Text("\(metres)")
                     .font(.system(size: alarm.tone == .noAccess ? 72 : 104, weight: .black, design: .monospaced))
                     .minimumScaleFactor(0.4).lineLimit(1).contentTransition(.numericText())

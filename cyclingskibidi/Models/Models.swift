@@ -18,6 +18,15 @@ nonisolated struct Coord: Codable, Hashable, Sendable {
     var lat: Double
     var lon: Double
     var alt: Double
+    /// A waypoint on the route can stand in for a place whose centre is unreachable: that place's
+    /// OSM id as a number (`stopNumber`). Not a String: planning copies millions of these, and that cost 25 %.
+    var stopID: Int?
+
+    /// "w692147571" as one number: the id, then which of node, way or relation it is.
+    static func stopNumber(_ osmID: String?) -> Int? {
+        guard let osmID, let kind = "nwr".firstIndex(of: osmID.first ?? " "), let id = Int(osmID.dropFirst()) else { return nil }
+        return id * 3 + "nwr".distance(from: "nwr".startIndex, to: kind)
+    }
 
     init(lat: Double, lon: Double, alt: Double = 0) {
         self.lat = lat; self.lon = lon; self.alt = alt
@@ -77,11 +86,12 @@ enum RideMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case fast = "Fast", moderate = "Moderate", leisure = "Leisure"
     var id: String { rawValue }
 
-    var subtitle: String {
+    func subtitle(for bike: BikeType, level: RiderLevel) -> String {
+        let speed = Routing.speedKmh(self, bike, level).formatted(.number.precision(.fractionLength(0...1)))
         switch self {
-        case .fast:     return "Fastest way there — roads allowed, higher risk. ~20 km/h."
-        case .moderate: return "A balance of speed and safety. ~18 km/h."
-        case .leisure:  return "Scenic and relaxed — connectors and sights. ~10-15 km/h."
+        case .fast:     return "Fastest way there — roads allowed, higher risk. ~\(speed) km/h."
+        case .moderate: return "A balance of speed and safety. ~\(speed) km/h."
+        case .leisure:  return "Scenic and relaxed — connectors and sights. ~\(speed) km/h."
         }
     }
 
@@ -171,6 +181,10 @@ final class Route {
     var difficultyRaw: String = Difficulty.easy.rawValue
     var modeRaw: String = RideMode.moderate.rawValue
     var distanceMeters: Double = 0
+    /// Nil for routes saved before footpath timing.
+    var footpathMeters: Double?
+    /// Requested lit ways, even when the detour was too long. Nil on older routes means no.
+    var lit: Bool?
     /// Routing engine's own estimate, in seconds.
     var expectedSeconds: Double = 0
     var ascentMeters: Double = 0
@@ -179,6 +193,8 @@ final class Route {
     var waypointData: Data?
     /// The road-snapped line between them.
     var polylineData: Data?
+    /// Straight fallback segments over the snap tolerance, as [[Coord]]. Nil for none or older saves.
+    var fallbackData: Data?
     /// Turn list, as [StoredStep].
     var stepData: Data?
     /// Down-sampled elevation profile, as [Double] metres.
@@ -208,7 +224,8 @@ final class Route {
     /// before it and pauses the moving time on it, as for a bundled no-cycling zone.
     var walkClosures: [Closure] { Self.walkClosures(walkSegments) }
     nonisolated static func walkClosures(_ segments: [[Coord]]) -> [Closure] {
-        segments.enumerated().map { i, seg in
+        segments.compactMap { seg in
+            guard let start = seg.first else { return nil }
             // ponytail: 15 m circles every 20 m along the stretch; fine for alarms, rough at its ends.
             let line = seg.map(\.cl), cum = Geo.cumulative(line), total = cum.last ?? 0
             let circles = stride(from: 0, through: total, by: 20).compactMap { d -> Closure.Circle? in
@@ -217,7 +234,8 @@ final class Route {
                 return Closure.Circle(lat: seg[k].lat + (seg[n].lat - seg[k].lat) * t, lon: seg[k].lon + (seg[n].lon - seg[k].lon) * t,
                                       radiusM: 15, coordSource: "route")
             }
-            return Closure(id: "footpath-\(i)", name: "Footpath", circles: circles, starts: nil, validUntil: nil,
+            let id = String(format: "footpath-%.5f,%.5f", start.lat, start.lon)
+            return Closure(id: id, name: "Footpath", circles: circles, starts: nil, validUntil: nil,
                            note: "Power-assisted bikes can't ride on footpaths. Push it here.", sourceUrl: "", kind: .noCycling)
         }
     }
@@ -281,9 +299,14 @@ final class Obstacle {
     }
 
     /// "Until 28 Nov", "Ended 20 Nov" or "Until you remove it".
-    var expiryText: String {
+    var expiryText: String { expiryText(style: .dateTime) }
+
+    private func expiryText(style: Date.FormatStyle) -> String {
         guard let expiresAt else { return "Until you remove it" }
-        let day = expiresAt.formatted(.dateTime.day().month(.abbreviated))
+        var style = style
+        style.calendar = Closures.sg
+        style.timeZone = Closures.sg.timeZone
+        let day = expiresAt.formatted(style.day().month(.abbreviated))
         return isActive ? "Until \(day)" : "Ended \(day)"
     }
 
@@ -298,6 +321,24 @@ final class Obstacle {
 }
 
 #if DEBUG
+extension Route {
+    static func selfCheckWalkClosures() {
+        let a = [Coord(lat: 1.353268, lon: 103.945287), Coord(lat: 1.3534, lon: 103.9453)]
+        let b = [Coord(lat: 1.348207, lon: 103.949350), Coord(lat: 1.3483, lon: 103.9494)]
+        let before = walkClosures([a, b]), after = walkClosures([b])
+        assert(before[0].id != after[0].id, "a different footpath at the same index needs its own alarm")
+        assert(before[1].id == after[0].id, "the same footpath keeps its alarm after a reroute")
+
+        // RouteDetailView's `gone` relies on this.
+        let context = ModelContext(try! ModelContainer(for: Route.self, configurations: .init(isStoredInMemoryOnly: true)))
+        let route = Route(name: "x")
+        context.insert(route); try! context.save()
+        assert(route.modelContext != nil)
+        context.delete(route); try! context.save()
+        assert(route.modelContext == nil, "a deleted route must be recognisable")
+    }
+}
+
 extension Obstacle {
     static func selfCheck() {
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
@@ -322,6 +363,13 @@ extension Obstacle {
         assert(!past.isActive && past.asClosure?.isActive(on: Closures.now) == false, "yesterday's mark must be over")
         assert(forever.isActive && forever.expiryText == "Until you remove it", "no date must never end")
         assert(past.expiryText.hasPrefix("Ended"), "ended text wrong: \(past.expiryText)")
+
+        let utc = Date.FormatStyle(timeZone: TimeZone(secondsFromGMT: 0)!).day().month(.abbreviated)
+        let midnight = Closures.day("2026-01-01")!
+        today.expiresAt = midnight
+        let noon = midnight.addingTimeInterval(12 * 3600)
+        assert(today.expiryText(style: utc).hasSuffix(noon.formatted(utc)),
+               "Singapore midnight must still show 1 January on a UTC phone")
     }
 }
 #endif
@@ -358,6 +406,11 @@ final class Ride {
 
 // MARK: - Formatting
 
+extension String {
+    /// A typed name without the spaces round it: one of only spaces is no name.
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
 enum Fmt {
     static func km(_ metres: Double) -> String {
         if metres < 1000 { return "\(Int(metres.rounded())) m" }
@@ -368,7 +421,7 @@ enum Fmt {
 
     /// "1:05 H" for long rides, "15:00" for short ones — matches the board.
     static func duration(_ seconds: Double) -> String {
-        let m = max(1, Int((seconds / 60).rounded()))
+        let m = seconds > 0 ? max(1, Int((seconds / 60).rounded())) : 0
         return m >= 60 ? String(format: "%d h %02d", m / 60, m % 60) : "\(m) min"
     }
 

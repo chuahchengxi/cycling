@@ -17,12 +17,15 @@ enum PCNRouting {
     /// the gap router). ponytail: 15 m; tune with the real snap tolerance on-device.
     nonisolated static let gapEpsilon: Double = 15
 
+    nonisolated static func preferOpen(_ open: Double, overClosed closed: Double) -> Bool {
+        open <= closed + max(PCNGraph.closedExtraMeters, closed / 2)
+    }
+
     /// `graph` may carry closure penalties (see `PCNGraph.penalised`); `base` is the
     /// same network without them (nil = `graph`); `fallbacks` are tried in order when `graph`
-    /// gives nothing usable (a half-strength scenic graph, then closures only, ...). Per waypoint pair the penalised path
-    /// is used when it avoids every `closed` circle within `maxDetourRatio` of the
-    /// open path; otherwise the open path is ridden and each run of closed vertices
-    /// becomes an off-connector `gap` leg round it. Runs off the main actor.
+    /// gives nothing usable (a half-strength scenic graph, then closures only, ...).
+    /// Prefer an open way within the closure allowance. Otherwise bridge closed
+    /// runs with the gap router. Ordinary detours use `maxDetourRatio`.
     @concurrent nonisolated static func stitched(
         waypoints: [Coord],
         graph: PCNGraph,
@@ -34,7 +37,9 @@ enum PCNRouting {
     ) async -> (poly: [Coord], offSegments: [[Coord]], offMeters: Double) {
         guard waypoints.count >= 2 else { return ([], [], 0) }
         let base = base ?? graph
-        func isClosed(_ c: Coord) -> Bool { closed.contains { Geo.distance(c.cl, $0.coord.cl) <= $0.radiusMeters } }
+        func blocked(_ a: Coord, _ b: Coord) -> Bool { closed.contains { $0.intersects(a, b) } }
+
+        func isClosed(_ c: Coord) -> Bool { blocked(c, c) }
 
         var poly: [Coord] = []
         var offSegments: [[Coord]] = []
@@ -50,22 +55,26 @@ enum PCNRouting {
             poly.append(contentsOf: s)
         }
 
-        for i in 0..<(waypoints.count - 1) {
-            let a = waypoints[i], b = waypoints[i + 1]
+        /// Ride the connectors from `a` to `b`; false when none joins them.
+        func ride(_ a: Coord, _ b: Coord) async -> Bool {
             guard let entry = base.nearest(to: a), let exit = base.nearest(to: b),
                   let open = base.path(from: entry, to: exit), open.count >= 1,
                   let entryC = base.coord(of: entry), let exitC = base.coord(of: exit) else {
-                // No usable PCN between these points — bridge the whole pair.
-                append(await gap(a, b), off: true)
-                continue
+                return false
             }
             var onPCN = open
             // The preferred graph first; if its path is closed or over the cap, each fallback in
             // turn (so a scenic bend or a crowd to avoid never breaks the cap or forces road gap legs).
             if !closed.isEmpty || !avoid.isEmpty || !fallbacks.isEmpty {
+                let through = base.pathLength(open), shut = !closed.isEmpty && crossesClosure(open)
                 for g in [graph] + fallbacks {
-                    guard let p = g.path(from: entry, to: exit), !p.contains(where: isClosed),
-                          base.pathLength(p) <= PCNGraph.maxDetourRatio * base.pathLength(open) else { continue }
+                    guard !isClosed(entryC), !isClosed(exitC), var p = g.path(from: entry, to: exit) else { continue }
+                    if !closed.isEmpty && crossesClosure(p) {
+                        guard let detour = g.path(from: entry, to: exit, excluding: closed) else { continue }
+                        p = detour
+                    }
+                    let metres = base.pathLength(p)
+                    guard shut ? preferOpen(metres, overClosed: through) : metres <= PCNGraph.maxDetourRatio * through else { continue }
                     onPCN = p
                     break
                 }
@@ -75,22 +84,49 @@ enum PCNRouting {
             if Geo.distance(a.cl, entryC.cl) > gapEpsilon, !isClosed(entryC) { append(await gap(a, entryC), off: true) }
             else { append([a], off: false) }
             // entry -> exit along the PCN, each closed run swapped for a gap leg round it.
-            var k = 0
-            while k < onPCN.count {
-                guard isClosed(onPCN[k]) else {
-                    var j = k
-                    while j < onPCN.count, !isClosed(onPCN[j]) { j += 1 }
-                    append(Array(onPCN[k..<j]), off: false); k = j; continue
+            var previous: Int?
+            for k in onPCN.indices where !isClosed(onPCN[k]) {
+                if let previous {
+                    if k > previous + 1 || blocked(onPCN[previous], onPCN[k]) {
+                        append(await gap(onPCN[previous], onPCN[k]), off: true)
+                    }
+                } else if k > 0 {
+                    append(await gap(a, onPCN[k]), off: true)
                 }
-                var j = k
-                while j < onPCN.count, isClosed(onPCN[j]) { j += 1 }
-                let from = poly.last ?? a, to = j < onPCN.count ? onPCN[j] : b
-                append(await gap(from, to), off: true); k = j
+                append([onPCN[k]], off: false)
+                previous = k
             }
-            // exit node -> destination (gap). A closed exit node already gapped to `b` above.
-            if isClosed(exitC) { continue }
+            if isClosed(exitC) {
+                append(await gap(poly.last ?? a, b), off: true)
+                return true
+            }
             if Geo.distance(exitC.cl, b.cl) > gapEpsilon { append(await gap(exitC, b), off: true) }
             else { append([b], off: false) }
+            return true
+        }
+
+        func length(_ line: [Coord]) -> Double { Geo.cumulative(line.coordinates).last ?? 0 }
+        func crossesClosure(_ line: [Coord]) -> Bool { zip(line, line.dropFirst()).contains(where: blocked) }
+        for (a, b) in zip(waypoints, waypoints.dropFirst()) {
+            let before = (poly: poly, off: offSegments)
+            async let straightThere = gap(a, b)
+            let ridden = await ride(a, b)
+            let direct = await straightThere
+            if ridden {
+                // Two points mean no way was found: a straight line, only ever a fallback.
+                if direct.count <= 2 { continue }
+                let leg = Array(poly[max(0, before.poly.count - 1)...])
+                let overNothing = offSegments[before.off.count...].contains { $0.count == 2 && length($0) > gapEpsilon }
+                if !overNothing {
+                    let shut = (leg: crossesClosure(leg), direct: crossesClosure(direct))
+                    if shut.leg == shut.direct {
+                        if length(leg) <= PCNGraph.maxDetourRatio * length(direct) { continue }
+                    } else if shut.direct ? preferOpen(length(leg), overClosed: length(direct))
+                                         : !preferOpen(length(direct), overClosed: length(leg)) { continue }
+                }
+                (poly, offSegments) = before
+            }
+            append(direct, off: true)   // no connector between them, or not worth the way round
         }
 
         let offMeters = offSegments.reduce(0.0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
@@ -106,6 +142,7 @@ enum PCNRouting {
     /// dense connector vertices don't spam the turn list. Both tuned on-device.
     static let minTurn: Double = 25       // degrees
     static let minSpacing: Double = 30    // metres
+    static let quickSpacing: Double = 20, quickTurn: Double = 45
     /// A bend this close to a junction (along the line) is that junction's turn:
     /// windowed bearings put the bend a few metres off the junction vertex.
     static let junctionWindow: Double = 15
@@ -161,7 +198,11 @@ enum PCNRouting {
             guard let inB = Geo.exitBearing(Array(coords[...i])),
                   let outB = Geo.entryBearing(Array(coords[i...])) else { continue }
             let angle = Geo.turn(from: inB, to: outB)
-            guard abs(angle) >= minTurn, cum[i] - lastAt >= minSpacing, nearChoice(i) else { continue }
+            // A second turn soon after the first still speaks when it's a clear turn at a junction. Past
+            // `quickSpacing` the bearings no longer overlap the first bend, so one corner can't count twice.
+            let since = cum[i] - lastAt
+            guard abs(angle) >= minTurn, nearChoice(i),
+                  since >= minSpacing || (since >= quickSpacing && abs(angle) >= quickTurn && choice[i]) else { continue }
             let m = Maneuver.classify(turn: angle)
             var text = phrase(m), road = ""
             if m != .uTurn, let (target, name) = onto(i) {
@@ -231,6 +272,16 @@ extension PCNRouting {
         let u = PCNRouting.steps(from: [w, j, s], pcn: tee)
         assert(u[1].instruction == "Turn right onto the park connector", "unnamed connector: \(u.map(\.instruction))")
 
+        // Two real junction turns 24 m apart both speak; one corner drawn over a few metres speaks once.
+        let k = 1 / PCNGraph.metresPerDegree
+        func p(_ e: Double, _ n: Double) -> Coord { Coord(lat: 1.30 + n * k, lon: 103.80 + e * k) }
+        let zig = PCNGraph(polylines: [[p(0, 0), p(200, 0)], [p(200, 0), p(200, 24)], [p(200, 24), p(400, 24)],
+                                       [p(200, 0), p(200, -100)], [p(200, 24), p(200, 100)]])
+        assert(PCNRouting.steps(from: [p(0, 0), p(200, 0), p(200, 24), p(400, 24)], pcn: zig).map(\.maneuver) == [.depart, .left, .right, .arrive],
+               "a quick second turn at a junction went missing")
+        let round = PCNGraph(polylines: [[p(0, 0), p(200, 0)], [p(200, 0), p(206, 6)], [p(206, 6), p(206, 200)], [p(200, 0), p(300, 0)], [p(206, 6), p(300, 6)]])
+        assert(PCNRouting.steps(from: [p(0, 0), p(200, 0), p(206, 6), p(206, 200)], pcn: round).count == 3, "one corner must be one turn")
+
         // Closures.
         let west = Coord(lat: 1.300, lon: 103.800), corner = Coord(lat: 1.300, lon: 103.802), north = Coord(lat: 1.302, lon: 103.802)
         let shut = NoGoCircle(coord: corner, radiusMeters: 20)
@@ -245,10 +296,34 @@ extension PCNRouting {
         // 2. Short open detour (square, other side ~444 m vs 444 m): detour wins, no gap leg.
         let other = Coord(lat: 1.302, lon: 103.800)
         let sq = PCNGraph(polylines: [[west, corner, north], [west, other, north]])
+        // Both endpoints are open. The midpoint must still trigger a detour or a road gap.
+        let middle = [NoGoCircle(coord: Coord(lat: 1.300, lon: 103.801), radiusMeters: 40)]
+        let gapRoute = await stitched(waypoints: [west, north], graph: g1, closed: middle, gap: { [$0, $1] })
+        assert(gapRoute.offSegments == [[west, corner]], "bridge only the blocked edge")
+        let detour = await stitched(waypoints: [west, north], graph: sq.penalised(closed: middle, walk: []),
+                                    base: sq, closed: middle, gap: { [$0, $1] })
+        assert(detour.poly == [west, other, north] && detour.offSegments.isEmpty)
+        #if DEBUG
+        let finish = p(1000, 0), via = p(500, 490), direct = [west, p(500, 0), finish]
+        let blockedRoad = [NoGoCircle(coord: direct[1], radiusMeters: 20)]
+        let bypass = PCNGraph(polylines: [direct, [west, via, finish]])
+        let shortBypass = await stitched(waypoints: [west, finish], graph: bypass, closed: blockedRoad,
+                                         gap: { _, _ in direct })
+        assert(shortBypass.poly == [west, via, finish], "allow 400 m extra around a closed kilometre")
+        let longBypass = await stitched(waypoints: [west, finish], graph: PCNGraph(polylines: [[west, p(500, 1940), finish]]),
+                                        closed: blockedRoad, gap: { _, _ in direct })
+        assert(longBypass.poly == direct, "a closed kilometre must not force a 4 km connector")
+        // A 20% detour can cost more than the fixed closure penalty.
+        let east = p(10_000, 0), bendNorth = p(5_000, 3_300)
+        let wide = PCNGraph(polylines: [[west, east], [west, bendNorth, east]])
+        let openSide = await stitched(waypoints: [west, east], graph: wide.penalised(closed: middle, walk: []),
+                                      base: wide, closed: middle, gap: { [$0, $1] })
+        assert(openSide.poly == [west, bendNorth, east] && openSide.offSegments.isEmpty, "prefer the open connector")
+        #endif
         let r2 = await stitched(waypoints: [west, north], graph: sq.penalised(closed: [shut], walk: []), base: sq,
                                 closed: [shut], gap: { [$0, $1] })
         assert(r2.offSegments.isEmpty && !r2.poly.contains(where: inside), "should take the open side")
-        // 3. Detour far longer than +30%: direct route with a gap leg, not the detour.
+        // 3. Detour adds over 1.5 km: direct route with a gap leg.
         let far = [west, Coord(lat: 1.296, lon: 103.800), Coord(lat: 1.296, lon: 103.806), Coord(lat: 1.302, lon: 103.806), north]
         let lg = PCNGraph(polylines: [[west, corner, north], far])
         let r3 = await stitched(waypoints: [west, north], graph: lg.penalised(closed: [shut], walk: []), base: lg,
@@ -276,14 +351,32 @@ extension PCNRouting {
         assert(r8.offSegments.isEmpty && r8.poly.contains { $0 == corner }, "over the cap the short side stays: \(r8.poly)")
         // 9. Closure on one side, a crowd on the other, a long way round over the cap: the crowded
         //    side is still a closure-free connector within the cap, so it beats road gap legs.
-        let longWay = [west, Coord(lat: 1.300, lon: 103.797), Coord(lat: 1.302, lon: 103.797), north]
-        let side = Coord(lat: 1.302, lon: 103.7999)   // the crowded side, a little longer than the closed one
+        let longWay = [west, Coord(lat: 1.300, lon: 103.793), Coord(lat: 1.302, lon: 103.793), north]
+        let side = Coord(lat: 1.302, lon: 103.799)   // the crowded side, a little longer than the closed one
         let three = PCNGraph(polylines: [[west, corner, north], [west, side, north], longWay])
         let crowd = NoGoCircle(coord: side, radiusMeters: 20)
         let r9 = await stitched(waypoints: [west, north], graph: three.penalised(closed: [shut], walk: [], avoid: [crowd]), base: three,
                                 fallbacks: [three.penalised(closed: [shut], walk: [])], closed: [shut], avoid: [crowd], gap: { [$0, $1] })
         assert(r9.offSegments.isEmpty && r9.poly.contains { $0 == side }, "closure-only detour must beat road gap legs: \(r9.poly)")
         print("PCNRouting avoid checks: r7 r8 r9")
+
+        // Going direct. A connector 500 m south of two pins 300 m apart isn't worth the trip…
+        let line = PCNGraph(polylines: [[p(0, -500), p(300, -500)]])
+        let road: @Sendable (Coord, Coord) async -> [Coord] = { a, b in   // a networked leg: never just two points
+            [a, Coord(lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2), b]
+        }
+        let short = await stitched(waypoints: [p(0, 0), p(300, 0)], graph: line, gap: road)
+        assert(abs(short.offMeters - 300) < 3 && short.poly.allSatisfy { $0.lat > p(0, -1).lat }, "a far connector must lose to going direct: \(short.offMeters)")
+        // …but one 20 m away is, and so is a far one when the direct way is closed.
+        let near = await stitched(waypoints: [p(0, -480), p(300, -480)], graph: line, gap: road)
+        assert(near.offSegments.count == 2, "a connector close by is still ridden")
+        let block = [NoGoCircle(coord: p(150, 0), radiusMeters: 20)]
+        let round500 = await stitched(waypoints: [p(0, 0), p(300, 0)], graph: line, closed: block, gap: road)
+        assert(round500.poly.contains { $0.lat < p(0, -400).lat }, "a closure on the direct way keeps the connector")
+        // A connector reached only by a straight line over nothing loses to a direct way that exists.
+        let sea = await stitched(waypoints: [p(0, -400), p(300, -400)], graph: line, gap: { a, b in
+            Geo.distance(a.cl, b.cl) < 200 ? [a, b] : [a, Coord(lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2), b] })
+        assert(sea.offSegments.count == 1, "a straight line over nothing must lose to a real way")
 
         // 10. Scenic: a square A→B, the north side a little longer and all scenic.
         let a = Coord(lat: 1.300, lon: 103.800), b = Coord(lat: 1.300, lon: 103.810)

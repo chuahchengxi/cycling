@@ -10,9 +10,13 @@ import SwiftUI
 
 /// AppStorage keys outside the rider profile.
 nonisolated enum AppSettings {
+    static let autoPause = "autoPause"
+    static let autoRecenter = "autoRecenter"
+    static let batterySaver = "rideBatterySaver"
+    static let turnHaptics = "turnHaptics"
     static let onboarded = "onboarded"
-    static let warnBeep = "alarmWarnBeep"     // beep + buzz at 250 m, before an alarm takes over
-    static let dictation = "spokenDictation"  // Kit reads warnings and answers aloud; on by default
+    static let warnBeep = "alarmWarnBeep"     // advance warnings and going off route
+    static let dictation = "spokenDictation"
 
     /// Read outside a view (the recorder's warn callback). Missing = on.
     static func flag(_ key: String) -> Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
@@ -78,9 +82,14 @@ struct SettingsView: View {
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @AppStorage(AlertScheme.storageKey) private var scheme: AlertScheme = .kit
     @AppStorage(AppSettings.warnBeep) private var warnBeep = true
-    @AppStorage(AppSettings.dictation) private var dictation = true
+    @AppStorage(AppSettings.dictation) private var dictation = false
     @AppStorage(AppSettings.onboarded) private var onboarded = true
     @AppStorage(RideStat.storageKey) private var rideStats = ""
+
+    @AppStorage(AppSettings.autoPause) private var autoPause = false
+    @AppStorage(AppSettings.autoRecenter) private var autoRecenter = true
+    @AppStorage(AppSettings.batterySaver) private var batterySaver = false
+    @AppStorage(AppSettings.turnHaptics) private var turnHaptics = true
 
     @State private var showInterests = false
     @State private var showCredits = false
@@ -107,6 +116,18 @@ struct SettingsView: View {
                     Picker("What you ride", selection: profile.bike) {
                         ForEach(BikeType.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
+                }
+
+                ShelterPreferenceView()
+                Section {
+                    Toggle("Auto-pause at stops", isOn: $autoPause)
+                    Toggle("Recenter after 12 seconds", isOn: $autoRecenter)
+                    Toggle("Turn vibrations", isOn: $turnHaptics)
+                    Toggle("Battery saver", isOn: $batterySaver)
+                } header: {
+                    Text("Navigation")
+                } footer: {
+                    Text("One tap for left, two for right, three for a U-turn. Battery saver uses a flat, north-up map and moves the camera less often. GPS recording and alerts stay active.")
                 }
 
                 Section {
@@ -144,12 +165,12 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle("Beep and buzz before an alarm", isOn: $warnBeep)
-                    Toggle("Kit speaks (dictation)", isOn: $dictation)
+                    Toggle("Beep and buzz before alarms and off route", isOn: $warnBeep)
+                    Toggle("Read ride alerts and answers aloud", isOn: $dictation)
                 } header: {
                     Text("Sounds")
                 } footer: {
-                    Text("Turn Kit's voice off for silence: warnings and answers like the nearest water still appear on screen. The help alarm always rings, even on silent and through the loudspeaker. Directions are on screen only.")
+                    Text("Kit beeps before an alarm and when you leave your route. With the app open, you’ll feel a buzz too. Alerts and answers always appear on screen. Turns are visual only. The help alarm always rings through the speaker, even in silent mode.")
                 }
 
                 Section {

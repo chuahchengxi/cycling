@@ -15,14 +15,19 @@ struct RoutePlan: Sendable {
     var steps: [StoredStep] = []
     var distance: Double = 0
     var expected: Double = 0
+    var footpathMeters: Double?
+    var roadMeters: Double = 0
     var elevations: [Double] = []
     /// Sub-polylines that leave the PCN onto roads/paths (build-time only, not
     /// persisted). Drawn distinctly so the rider can reject or redirect them.
     var offConnectorSegments: [[Coord]] = []
+    /// Road routes include their snapped vertices. Two points mean a straight fallback.
+    var fallbackSegments: [[Coord]] { offConnectorSegments.filter { $0.count == 2 } }
     /// Total off-connector distance, for the "1.2 km off-connector" summary.
     var offConnectorMeters: Double = 0
     /// Where a straight fallback leg crosses an expressway or another no-bike way (spec 6a).
     var noBikeCrossings: [Coord] = []
+    var reversesOneWay = false
     /// The bike it was planned for.
     var bike: BikeType = .regular
     /// Footpath stretches a PAB must push along (LTA: no riding PABs on footpaths).
@@ -31,6 +36,13 @@ struct RoutePlan: Sendable {
     var lit = false
     /// Park and walk: the line ends at this parking, then walks to the place. Saved by `Route.make` only.
     var walk: WalkLeg?
+
+    func seconds(mode: RideMode, bike today: BikeType, level: RiderLevel) -> Double {
+        let walk = today == .pab && bike == today
+            ? walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) } : 0
+        return Routing.duration(distance: distance, ascent: ascent, mode: mode, bike: today,
+                                level: level, footpath: footpathMeters ?? 0, walk: walk)
+    }
 
     var ascent: Double { Geo.climb(elevations).up }
     var descent: Double { Geo.climb(elevations).down }
@@ -45,23 +57,25 @@ enum RoutingError: LocalizedError {
 }
 
 enum Routing {
+    // The bundled graph, scenery and crossings are fixed. Share the last build across
+    // concurrent plans only while all variable penalties and discounts match.
+    private static var prepared: (closed: [NoGoCircle], walk: [NoGoCircle], avoid: [NoGoCircle],
+                                  scenic: Double, task: Task<[PCNGraph], Never>)?
 
-    /// Expected ride duration: distance plus a climb penalty (10 m of extra
-    /// distance per metre of ascent), at the mode's planning speed. The
-    /// walking engine's own expectedTravelTime is a walking time and would
-    /// triple every estimate, hence a speed-based estimate of our own.
-    /// ponytail: one speed per mode for every rider. Learn it per rider from
-    /// their own finished rides once there are enough of them.
-    static func duration(distance: Double, ascent: Double, mode: RideMode, bike: BikeType = .regular, walk: Double = 0) -> Double {
-        let pace = speedKmh(mode, bike) * 1000 / 3600
-        // A PAB pushes along footpaths at walking pace; costing those metres as cycling
-        // made the ETA (and "left"/"arrival") optimistically short.
-        return max(0, distance - walk) / pace + walk / (5 * 1000 / 3600) + ascent * 10 / pace
+    /// PABs push the same footpaths that other bikes ride. Keep the climb
+    /// penalty at riding pace and charge pickup and return once per trip.
+    nonisolated static func duration(distance: Double, ascent: Double, mode: RideMode, bike: BikeType = .regular,
+                                     level: RiderLevel = .regular, footpath: Double = 0, walk: Double = 0) -> Double {
+        let pace = speedKmh(mode, bike, level) * 1000 / 3600
+        let pushed = bike == .pab ? max(walk, footpath) : walk
+        let riddenPath = max(0, footpath - pushed)
+        let travel = (max(0, distance - pushed - riddenPath) + ascent * 10) / pace
+            + riddenPath / min(pace, 10 / 3.6) + pushed / (5 / 3.6)
+        return travel + bike.rentalBufferSeconds
     }
 
-    /// The mode's planning speed for this bike, capped at its legal top speed.
-    nonisolated static func speedKmh(_ mode: RideMode, _ bike: BikeType) -> Double {
-        min(mode.planningSpeedKmh * bike.speedFactor, bike.maxKmh)
+    nonisolated static func speedKmh(_ mode: RideMode, _ bike: BikeType, _ level: RiderLevel) -> Double {
+        min(mode.planningSpeedKmh * bike.speedFactor * level.paceFactor, bike.maxKmh)
     }
 
     /// Assemble a ride through the rider's waypoints, entirely offline.
@@ -85,6 +99,7 @@ enum Routing {
                      scenic: Double = 0,
                      noBikeLines: [NoBikeLine] = NoBike.lines,
                      bike: BikeType = .regular,
+                     level: RiderLevel = .regular,
                      lit: Bool = false) async throws -> RoutePlan {
         guard waypoints.count >= 2 else { return RoutePlan() }
 
@@ -93,6 +108,8 @@ enum Routing {
         var (closed, walk) = Closures.activeCircles()
         closed += Closures.marked.filter { $0.isActive(on: Closures.now) }.flatMap(\.noGoCircles) + closures
         let roads = await RoadNetwork.graph()
+        // Kids' bikes stay off big roads in every mode; "With kids" and "Keep it quiet" do too, except in Fast.
+        let bigRoads = bike == .kids || mode != .fast && !context.isDisjoint(with: [.kids, .quiet]) ? RoadGraph.avoidBigRoads : 1
         var poly: [Coord]
         var straight: [[Coord]]? = nil   // what to test for no-bike crossings; nil = the off segments
         switch mode {
@@ -100,7 +117,7 @@ enum Routing {
             let (line, off, legs) = await Task.detached { [closed, walk] in
                 var line: [Coord] = [], off: [[Coord]] = [], legs: [[Coord]] = []
                 for (a, b) in zip(waypoints, waypoints.dropFirst()) {
-                    var leg = roads?.route(a, b, profile: .fast, closed: closed, walk: walk, bike: bike, lit: lit) ?? []
+                    var leg = roads?.route(a, b, profile: bike == .kids ? .quiet : .fast, closed: closed, walk: walk, bike: bike, lit: lit, bigRoads: bigRoads) ?? []
                     if leg.count < 2 { leg = [a, b]; off.append(leg) }
                     legs.append(leg)
                     if !line.isEmpty { leg.removeFirst() }
@@ -122,25 +139,33 @@ enum Routing {
             async let prettyNodes = s > 0 ? PCNDataset.scenicNodes() : []
             async let roadNodes = s > 0 ? RoadNetwork.scenicNodes() : []
             let (pretty, roadPretty) = await (prettyNodes, roadNodes)
-            let (graphs, avoid) = await Task.detached { [closed, walk] in
-                let avoid = Kit.avoidCircles(for: context, at: start)
-                // Discount first, then penalise, so closures, walk zones and crowds cost in full on scenic edges too.
-                func graph(_ k: Double) -> PCNGraph { base.scenic(pretty, strength: k).penalised(closed: closed, walk: walk, avoid: avoid, crossings: Hazards.crossingCircles) }
-                let plain = graph(0)
-                var graphs = s > 0 && !pretty.isEmpty ? [graph(s), graph(s / 2), plain] : [plain]
-                if !avoid.isEmpty { graphs.append(base.penalised(closed: closed, walk: walk, crossings: Hazards.crossingCircles)) }
-                return (graphs, avoid)
-            }.value
+            let avoid = await Task.detached { Kit.avoidCircles(for: context, at: start) }.value
+            let graphs: [PCNGraph]
+            if let prepared, prepared.scenic == s, prepared.closed == closed,
+               prepared.walk == walk, prepared.avoid == avoid {
+                graphs = await prepared.task.value
+            } else {
+                let task = Task.detached { [closed, walk] in
+                    // Discount first, then penalise, so closures, walk zones and crowds cost in full on scenic edges too.
+                    func graph(_ k: Double) -> PCNGraph { base.scenic(pretty, strength: k).penalised(closed: closed, walk: walk, avoid: avoid, crossings: Hazards.crossingCircles) }
+                    let plain = graph(0)
+                    var graphs = s > 0 && !pretty.isEmpty ? [graph(s), graph(s / 2), plain] : [plain]
+                    if !avoid.isEmpty { graphs.append(base.penalised(closed: closed, walk: walk, crossings: Hazards.crossingCircles)) }
+                    return graphs
+                }
+                prepared = (closed, walk, avoid, s, task)
+                graphs = await task.value
+            }
             let result = await PCNRouting.stitched(
                 waypoints: waypoints, graph: graphs[0], base: base, fallbacks: Array(graphs.dropFirst()), closed: closed, avoid: avoid,
                 gap: { [closed, walk] a, b in
-                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, bike: bike, lit: lit) else { return [a, b] }
+                    guard let roads, let plain = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, bike: bike, lit: lit, bigRoads: bigRoads) else { return [a, b] }
                     // A short stub can bend at most a few metres: not worth two more searches.
                     guard !roadPretty.isEmpty, (Geo.cumulative(plain.coordinates).last ?? 0) > 200 else { return plain }
                     // Scenic road legs keep the same +30 % cap, falling back to half strength, then plain.
                     let cap = PCNGraph.maxDetourRatio * (Geo.cumulative(plain.coordinates).last ?? 0)
                     for k in [s, s / 2] {
-                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k, bike: bike, lit: lit),
+                        if let r = roads.route(a, b, profile: .quiet, closed: closed, walk: walk, scenic: roadPretty, scenicStrength: k, bike: bike, lit: lit, bigRoads: bigRoads),
                            (Geo.cumulative(r.coordinates).last ?? 0) <= cap { return r }
                     }
                     return plain
@@ -157,25 +182,33 @@ enum Routing {
             plan.offConnectorMeters = Geo.cumulative(poly.coordinates).last ?? 0
         }
         // A straight leg (two points, only ever a fallback) is not a legal way for a restricted bike.
-        if bike.restricted, plan.offConnectorSegments.contains(where: {
-            $0.count == 2 && Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon
+        if bike.restricted, plan.fallbackSegments.contains(where: {
+            Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon
         }) { throw RoutingError.noLegalWay(bike) }
+        plan.reversesOneWay = plan.fallbackSegments.contains { roads?.reversesOneWay($0[0], $0[1], bike: bike) == true }
+        // Overlap the edge scan with turns, crossings and elevation.
+        let connectors = await PCNDataset.graph()
+        let breakdown = Task.detached { [poly] in
+            RoutePathKind.distances(poly, connectors: connectors, roads: roads).paths
+        }
         plan.walkSegments = roads?.walkedRuns(poly, bike: bike) ?? []
         plan.noBikeCrossings = NoBike.crossings(inOffSegments: poly.count < 2 ? plan.offConnectorSegments : (straight ?? plan.offConnectorSegments), lines: noBikeLines)
 
         let cl = poly.coordinates
         plan.distance = Geo.cumulative(cl).last ?? 0
-        let pcn = mode == .fast ? nil : await PCNDataset.graph()
+        let pcn = mode == .fast ? nil : connectors
         plan.steps = PCNRouting.steps(from: poly, pcn: pcn, roads: roads)
         plan.elevations = Elevation.profile(along: cl)
-        let walkMeters = plan.walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
-        plan.expected = duration(distance: plan.distance, ascent: plan.ascent, mode: mode, bike: bike, walk: walkMeters)
-        plan.polyline = zip(cl, plan.elevations.isEmpty ? [] : resample(plan.elevations, to: cl.count))
-            .map { Coord($0.0, alt: $0.1) }
+        let paths = await breakdown.value
+        plan.footpathMeters = paths[.footpath] ?? 0
+        plan.roadMeters = paths[.road] ?? 0
+        plan.expected = plan.seconds(mode: mode, bike: bike, level: level)
+        // Each point's own height: the profile is spaced by distance, the line's points aren't.
+        plan.polyline = plan.elevations.isEmpty ? [] : cl.map { Coord($0, alt: Elevation.at($0) ?? 0) }
         if plan.polyline.isEmpty { plan.polyline = poly }
         if lit {
             let plain = try await self.plan(through: waypoints, mode: mode, closures: closures, context: context, start: start,
-                                            scenic: scenic, noBikeLines: noBikeLines, bike: bike)
+                                            scenic: scenic, noBikeLines: noBikeLines, bike: bike, level: level)
             if plan.distance > PCNGraph.maxDetourRatio * plain.distance { return plain }
             plan.lit = true
         }
@@ -187,7 +220,7 @@ enum Routing {
     /// ponytail: the connector network is 91 pieces with few junctions; most of the bend comes from the road legs.
     static func selfCheckScenic() async {
         let g = await PCNDataset.graph()
-        // The largest connected piece, then a node about 5 km from its southernmost node.
+        // The largest connected piece, then two of its nodes 3-7 km apart
         var comp: [GridKey: Int] = [:], sizes: [Int] = []
         for k in g.coord.keys where comp[k] == nil {
             var stack = [k]; comp[k] = sizes.count; var n = 0
@@ -196,8 +229,16 @@ enum Routing {
         }
         guard let big = sizes.indices.max(by: { sizes[$0] < sizes[$1] }) else { return assertionFailure("no PCN graph") }
         let piece = g.coord.filter { comp[$0.key] == big }.map(\.value).sorted { ($0.lat, $0.lon) < ($1.lat, $1.lon) }
-        guard let a = piece.first,
-              let b = piece.min(by: { abs(Geo.distance(a.cl, $0.cl) - 5000) < abs(Geo.distance(a.cl, $1.cl) - 5000) }),
+        // …the one the connectors reach most directly, or the plan rightly leaves them.
+        func bend(_ from: Coord, _ to: Coord) -> Double {
+            guard let x = g.node(at: from), let y = g.node(at: to), let line = g.path(from: x, to: y) else { return .infinity }
+            return g.pathLength(line) / Geo.distance(from.cl, to.cl)
+        }
+        let step = max(1, piece.count / 12)
+        let pairs = stride(from: 0, to: piece.count, by: step).flatMap { i in
+            stride(from: 0, to: piece.count, by: step).map { (piece[i], piece[$0]) }
+        }.filter { 3000...7000 ~= Geo.distance($0.0.cl, $0.1.cl) }
+        guard let (a, b) = pairs.min(by: { bend($0.0, $0.1) < bend($1.0, $1.1) }),
               let direct = try? await plan(through: [a, b], mode: .leisure, scenic: 0),
               let pretty = try? await plan(through: [a, b], mode: .leisure, scenic: 1),
               let moderate = try? await plan(through: [a, b], mode: .moderate, scenic: 1),
@@ -214,7 +255,8 @@ enum Routing {
             if abs(sc.distance - d.distance) > 1 || sc.polyline.count != d.polyline.count { bent += 1 }
             sums.append("\(Int(d.distance))→\(Int(sc.distance))")
         }
-        print("Scenic real: bent \(bent)/4 trips \(sums)\(bent == 0 ? " — check the scenic data" : "")")
+        assert(bent > 0, "Scenic did not change any real trip: \(sums)")
+        print("Scenic real: bent \(bent)/4 trips \(sums)")
     }
 
     /// Stretch a short profile back over every vertex, linearly.
@@ -263,8 +305,11 @@ extension Route {
     /// always follows the new line, never the old one.
     func apply(_ plan: RoutePlan) {
         polylineData = Blob.encode(plan.polyline)
+        let gaps = plan.fallbackSegments.filter { Geo.distance($0[0].cl, $0[1].cl) > PCNRouting.gapEpsilon }
+        fallbackData = gaps.isEmpty ? nil : Blob.encode(gaps)
         stepData = Blob.encode(plan.steps)
         distanceMeters = plan.distance
+        footpathMeters = plan.footpathMeters
         elevationData = Blob.encode(plan.elevations)
         ascentMeters = plan.ascent
         descentMeters = plan.descent
@@ -277,13 +322,12 @@ extension Route {
         // walkLegData is left alone: a re-plan (bike, lit, closure) still ends at the same parking.
     }
 
-    /// The mode's current-speed estimate for this route, recomputed from its
-    /// distance/ascent rather than read from the stored `expectedSeconds` —
-    /// so a route saved under an old speed table never shows a stale ETA.
-    /// `expectedSeconds` itself stays around for compatibility/new saves.
-    var currentExpectedSeconds: Double {
-        let walk = walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) }
-        return Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: bike, walk: walk)
+    /// Reprice the saved line without relying on its original estimate.
+    func currentExpectedSeconds(for today: BikeType, level: RiderLevel) -> Double {
+        let walk = today == .pab && bike == today
+            ? walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) } : 0
+        return Routing.duration(distance: distanceMeters, ascent: ascentMeters, mode: mode, bike: today,
+                                level: level, footpath: footpathMeters ?? 0, walk: walk)
     }
 }
 
@@ -314,6 +358,10 @@ extension Routing {
                "leisure should plan 1 km flat at exactly 12.5 km/h, the midpoint of 10-15 km/h")
         assert(duration(distance: 1000, ascent: 0, mode: .moderate, walk: 300) > 300,
                "300 m of pushing must cost walking time, not cycling time")
+        let rental = Route.make(name: "Rental", mode: .moderate, waypoints: [],
+                                plan: RoutePlan(distance: 1000, bike: .rental))
+        assert(rental.currentExpectedSeconds(for: .rental, level: .regular) == 200 + 8 * 60,
+               "A saved rental trip must include pickup and parking once at normal bicycle pace")
         var kidsPlan = RoutePlan(); kidsPlan.distance = 1000; kidsPlan.bike = .kids
         kidsPlan.expected = duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids)
         let kidsRoute = Route(name: "Kids bike"); kidsRoute.mode = .leisure; kidsRoute.apply(kidsPlan)
@@ -327,14 +375,23 @@ extension Routing {
         legacy.distanceMeters = 1000
         legacy.ascentMeters = 0
         legacy.expectedSeconds = 999 // deliberately wrong, as if saved under an old formula
-        assert(legacy.currentExpectedSeconds == 288,
+        assert(legacy.currentExpectedSeconds(for: .regular, level: .regular) == 288,
                "a stored route should recompute its estimate at the mode's current speed, not read the stale stored value")
         assert(legacy.bike == .regular, "a route saved before bike types reads as a bicycle")
         assert(duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids) > duration(distance: 1000, ascent: 0, mode: .leisure, bike: .road),
                "a kids' bike takes longer than a road bike")
-        for bike in [BikeType.pab] {
-            for mode in RideMode.allCases { assert(speedKmh(mode, bike) <= 25, "\(bike) planned above 25 km/h") }
+        #if DEBUG
+        for mode in RideMode.allCases {
+            for bike in BikeType.allCases {
+                let path = duration(distance: 1000, ascent: 0, mode: mode, bike: bike, level: .strong, footpath: 1000)
+                assert(path - bike.rentalBufferSeconds >= 360 - 0.001, "\(mode) \(bike) exceeds 10 km/h on footpaths")
+            }
         }
+        let pushed = duration(distance: 1000, ascent: 0, mode: .fast, bike: .pab, level: .strong, footpath: 500, walk: 500)
+        assert(abs(pushed - (72 + 360)) < 0.001, "500 m at 25 km/h and 500 m pushing once at 5 km/h")
+        let slow = duration(distance: 1000, ascent: 0, mode: .leisure, bike: .kids, level: .beginner, footpath: 1000)
+        assert(abs(slow - 3600 / 6.375) < 0.001, "a footpath cap must not speed up a slower bike")
+        #endif
         var folded = RoutePlan(); folded.bike = .folding
         assert(Route.make(name: "F", mode: .moderate, waypoints: [], plan: folded).bike == .folding, "the bike is saved with the route")
         assert(legacy.expectedSeconds == 999,
@@ -343,8 +400,49 @@ extension Routing {
 }
 
 extension Routing {
+    #if DEBUG
+    static func selfCheckTimes() async {
+        let stops = [103.800, 103.803, 103.805].map { Coord(lat: 1.380, lon: $0) }
+        guard let gaps = try? await plan(through: stops, mode: .fast) else { return assertionFailure("missing fallback plan") }
+        let unmapped = Route.make(name: "Gaps", mode: .fast, waypoints: stops, plan: gaps)
+        assert(Blob.decode([[Coord]].self, unmapped.fallbackData) == [[stops[0], stops[1]], [stops[1], stops[2]]])
+        unmapped.apply(RoutePlan())
+        assert(unmapped.fallbackData == nil, "a new plan must clear old gaps")
+
+        let pins = [Coord(lat: 1.305, lon: 103.833), Coord(lat: 1.2847, lon: 103.8443)]
+        var sawFootpath = false
+        for (mode, speed) in [(RideMode.fast, 20.0), (.moderate, 18.0), (.leisure, 12.5)] {
+            guard let trip = try? await plan(through: pins, mode: mode, bike: .rental, level: .beginner) else {
+                return assertionFailure("timing plan failed for \(mode)")
+            }
+            let path = await RoutePathKind.distances(trip.polyline).paths[.footpath] ?? 0
+            sawFootpath = sawFootpath || path > 0
+            let saved = Route.make(name: "Times", mode: mode, waypoints: pins, plan: trip)
+            assert(saved.footpathMeters == path)
+            let other = trip.distance - path + 10 * trip.ascent
+            var previous = Double.infinity
+            for (level, factor) in [(RiderLevel.beginner, 0.85), (.regular, 1.0), (.strong, 1.15)] {
+                let seconds = path * 0.36 + other * 3.6 / (speed * factor)
+                let rental = saved.currentExpectedSeconds(for: .rental, level: level)
+                assert(abs(rental - seconds - 480) < 0.001 && rental < previous)
+                assert(abs(saved.currentExpectedSeconds(for: .regular, level: level) - seconds) < 0.001)
+                assert(abs(trip.seconds(mode: mode, bike: .rental, level: level) - rental) < 0.001)
+                if level == .beginner { assert(abs(trip.expected - rental) < 0.001) }
+                previous = rental
+            }
+        }
+        assert(sawFootpath, "the timing check needs a mixed route")
+    }
+    #endif
+
     /// Plan-level no-bike checks (spec 6a), async because planning is.
     static func selfCheckNoBike() async {
+        #if DEBUG
+        let from = Coord(lat: 1.398549, lon: 103.906509)
+        let to = Coord(lat: 1.398236, lon: 103.906258)
+        let reverse = try? await plan(through: [from, to], mode: .fast)
+        assert(reverse?.reversesOneWay == true, "flag a fallback against traffic")
+        #endif
         // Pins out in the strait: no road within reach, so the leg is straight, across a toy expressway.
         let toy = [NoBikeLine(kind: "expressway", name: "Toy", pts: [Coord(lat: 1.19, lon: 103.905), Coord(lat: 1.21, lon: 103.905)])]
         let sea = try? await plan(through: [Coord(lat: 1.20, lon: 103.90), Coord(lat: 1.20, lon: 103.91)], mode: .fast, noBikeLines: toy)
@@ -359,9 +457,15 @@ extension Routing {
         let je = Coord(lat: 1.3331, lon: 103.7422), cl = Coord(lat: 1.3151, lon: 103.7652)
         let pab = try? await plan(through: [je, cl], mode: .moderate, bike: .pab)
         assert((pab?.polyline.count ?? 0) > 2 && pab?.bike == .pab, "a PAB must get a route Jurong East → Clementi")
-        let walked = pab?.walkSegments.reduce(0) { $0 + (Geo.cumulative($1.coordinates).last ?? 0) } ?? 0
-        print("Bike check: PAB Jurong East → Clementi \(Int(pab?.distance ?? 0)) m, \(pab?.walkSegments.count ?? 0) footpath stretches to push, \(Int(walked)) m")
-        let saved = Route.make(name: "PAB", mode: .moderate, waypoints: [je, cl], plan: pab ?? RoutePlan())
+
+        // The first road leg of this QA route includes a 13 m footpath.
+        let pins = [Coord(lat: 1.3205657895, lon: 103.9128584543), Coord(lat: 1.2835948268, lon: 103.8205073937)]
+        guard let shortWalk = try? await plan(through: pins, mode: .moderate, bike: .pab) else {
+            return assertionFailure("PAB footpath route failed")
+        }
+        let walked = shortWalk.walkSegments.map { Geo.cumulative($0.coordinates).last ?? 0 }
+        assert(walked.contains { $0 > 0 && $0 < 15 }, "missing short footpath: \(walked)")
+        let saved = Route.make(name: "PAB", mode: .moderate, waypoints: pins, plan: shortWalk)
         assert(saved.walkClosures.count == saved.walkSegments.count && saved.walkClosures.allSatisfy { $0.kind == .noCycling && !$0.circles.isEmpty },
                "each walked stretch becomes one walk-your-bike zone")
 

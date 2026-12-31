@@ -90,12 +90,19 @@ struct MarksView: View {
 /// One mark on the map: close in and tilted a little, so the spot and the path around it read at a glance.
 struct MarkMapView: View {
     let mark: Obstacle
+    @State private var focus: MapFocus
+
+    init(mark: Obstacle) {
+        self.mark = mark
+        _focus = State(initialValue: .camera(center: mark.coordinate, heading: 0, distance: 650, pitch: 25))
+    }
+
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         OfflineMap(pins: [MapPin(id: mark.pinID, coordinate: mark.coordinate, title: mark.kind.rawValue,
                                  look: .view(AnyView(ObstacleBadge(kind: mark.kind))))],
-                   focus: .camera(center: mark.coordinate, heading: 0, distance: 400, pitch: 30),
+                   focus: focus,
                    showsUser: true)
             .ignoresSafeArea()
             .toolbarVisibility(.hidden, for: .navigationBar)
@@ -139,6 +146,12 @@ struct CreditsView: View {
                     }
                     creditGroup("Park connectors and closures") {
                         Text("Park connector routes and closure notices from NParks, matched to OpenStreetMap paths.")
+                    }
+                    creditGroup("LTA map layers") {
+                        let date = Bundle.main.url(forResource: "datamall-date", withExtension: "txt")
+                            .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Text("Contains information from Cycling Path, Footpath, Covered Link Way, Traffic Light, Pedestrian Overhead Bridge / Underpass, School Zone, Silver Zone and Train Station Exit accessed on \(date ?? "an unknown date") from LTA DataMall, which is made available under the terms of the Singapore Open Data Licence version 1.0.")
+                        Link("Singapore Open Data Licence", destination: URL(string: "https://datamall.lta.gov.sg/content/datamall/en/SingaporeOpenDataLicence.html")!)
                     }
                     creditGroup("Bike parking") {
                         Text("Contains information from Bicycle Parking accessed on \(BikeParking.fetched ?? "an unknown date") from LTA DataMall, which is made available under the terms of the Singapore Open Data Licence version 1.0.")

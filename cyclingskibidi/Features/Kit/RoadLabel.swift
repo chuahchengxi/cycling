@@ -25,6 +25,10 @@ nonisolated enum KitColor {
         rgb(traits.userInterfaceStyle == .dark ? 0xA88A40 : 0xC5AF76)
     })
 
+    /// Warning text on glass or paper: system orange is too pale on light backgrounds.
+    static let warningLight: UInt32 = 0x8F4300
+    static let warning = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? .systemOrange : rgb(warningLight) })
+
     /// WCAG contrast ratio of two sRGB colours.
     static func contrast(_ a: UInt32, _ b: UInt32) -> Double {
         func lum(_ h: UInt32) -> Double {
@@ -43,6 +47,7 @@ nonisolated enum KitColor {
         assert(contrast(0x2B2A27, 0xC5AF76) >= 4.5, "ink on gold fails WCAG AA")
         assert(contrast(0xF4F1EA, 0x2B2A27) >= 4.5, "paper on ink fails WCAG AA")
         assert(contrast(0xFFFFFF, 0xB80A0A) >= 4.5, "white on the HELP red fails WCAG AA")
+        assert(contrast(warningLight, 0xBFE8F5) >= 4.5, "warning text on glass over the sea fails WCAG AA")
         // Why kitSurface exists: the Figma dark values fail with either ink.
         assert(contrast(0xEFE8D8, 0xA8604B) < 4.5 && contrast(0x2B2A27, 0xA8604B) < 4.5)
     }

@@ -51,7 +51,17 @@ enum DifficultyFilter: String, CaseIterable, Identifiable {
 
 // MARK: - Screen
 
+extension Route {
+    func listTime(for today: BikeType, level: RiderLevel) -> String {
+        let lineMayChange = bike != today && (bike.restricted || today.restricted)
+        return (lineMayChange ? "~" : "") + Fmt.duration(currentExpectedSeconds(for: today, level: level))
+    }
+}
+
 struct RouteListView: View {
+    @Environment(\.riderLevel) private var level
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @Query(filter: #Predicate<Route> { !$0.isQuick }, sort: \Route.createdAt, order: .reverse) private var routes: [Route]
 
     @State private var search = ""
@@ -60,17 +70,25 @@ struct RouteListView: View {
     @State private var difficulty: DifficultyFilter = .any
 
     @State private var creating = false
+    @Environment(\.modelContext) private var context
+    /// The route being renamed or deleted. Its name is copied: the question outlives a deleted route.
+    @State private var chosen: Route?
+    @State private var name = ""
+    @State private var renaming = false
+    @State private var deleting = false
 
-    private var filtered: [Route] {
+    private func filtered(for bike: BikeType) -> [Route] {
         routes.filter { r in
             distance.accepts(r.distanceMeters)
-                && duration.accepts(r.currentExpectedSeconds)
+                && duration.accepts(r.currentExpectedSeconds(for: bike, level: level))
                 && difficulty.accepts(r.difficulty)
                 && (search.isEmpty || r.name.localizedCaseInsensitiveContains(search))
         }
     }
 
     var body: some View {
+        let bike = RiderProfile.decode(profileRaw)?.bike ?? .regular
+        let filtered = filtered(for: bike)
         ScrollView {
             LazyVStack(spacing: 14) {
                 filterBar
@@ -84,13 +102,27 @@ struct RouteListView: View {
                 } else {
                     ForEach(filtered) { route in
                         NavigationLink(value: route) {
-                            RouteCard(route: route)
+                            RouteCard(route: route, bike: bike)
                         }
                         .buttonStyle(.plain)
+                        .contextMenu { actions(for: route) }
+                        .overlay(alignment: .topTrailing) {
+                            Menu { actions(for: route) } label: {
+                                Image(systemName: "ellipsis").font(.headline)
+                                    .foregroundStyle(KitColor.ink)
+                                    .frame(width: 44, height: 44)
+                                    .background(KitColor.paper)
+                                    .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Options for \(route.name)")
+                            .padding(20)   // on the map picture, inside the card's edge
+                        }
                     }
                 }
             }
-            .padding(16)
+            .padding(.vertical, 16)
+            .scenePadding(.horizontal)   // in line with the large title on every iPhone
         }
         .kitScreen()
         .navigationTitle("Routes")
@@ -98,6 +130,24 @@ struct RouteListView: View {
         .searchable(text: $search, placement: .toolbar, prompt: "Search...")
         .toolbar { toolbarItems }
         .sheet(isPresented: $creating) { CreateRouteFlow() }
+        .alert("Rename route", isPresented: $renaming) {
+            TextField("Route name", text: $name)
+            Button("Save") {
+                guard !name.trimmed.isEmpty else { return }   // only spaces: keep the old name
+                chosen?.name = name.trimmed
+                try? context.save()
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Delete “\(name)”?", isPresented: $deleting) {
+            Button("Delete", role: .destructive) {
+                guard let route = chosen else { return }
+                chosen = nil
+                context.delete(route)
+                try? context.save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Rides you've recorded on it stay in Stats.") }
         #if DEBUG
         .onAppear { if Demo.screen == "build" { creating = true } }
         #endif
@@ -105,8 +155,14 @@ struct RouteListView: View {
 
     // MARK: Pieces
 
+    @ViewBuilder
+    private func actions(for route: Route) -> some View {
+        Button("Rename", systemImage: "pencil") { chosen = route; name = route.name; renaming = true }
+        Button("Delete", systemImage: "trash", role: .destructive) { chosen = route; name = route.name; deleting = true }
+    }
+
     private var filterBar: some View {
-        HStack(spacing: 8) {
+        (dynamicTypeSize.isAccessibilitySize ? AnyLayout(FlowLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))) {
             FilterChip(title: "Distance", value: $distance)
             FilterChip(title: "Difficulty", value: $difficulty)
             FilterChip(title: "Duration", value: $duration)
@@ -189,7 +245,9 @@ struct Pill: View {
 // MARK: - Card
 
 struct RouteCard: View {
+    @Environment(\.riderLevel) private var level
     let route: Route
+    let bike: BikeType
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -204,7 +262,7 @@ struct RouteCard: View {
 
             FlowLayout {
                 KitChip(text: Fmt.km(route.distanceMeters), caps: false)
-                KitChip(text: Fmt.duration(route.currentExpectedSeconds), caps: false)
+                KitChip(text: route.listTime(for: bike, level: level), caps: false)
                 KitChip(text: route.difficulty.rawValue, caps: false)
                 ModeTag(mode: route.mode)
             }

@@ -19,6 +19,7 @@ import UniformTypeIdentifiers
 /// NavigationStack, so SourceStep presents it as a fullScreenCover rather than
 /// pushing it here — nesting NavigationStacks is what we are avoiding.
 struct CreateRouteFlow: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.dismiss) private var dismiss
 
     @State private var path: [RideMode] = []
@@ -57,7 +58,7 @@ struct CreateRouteFlow: View {
                                 .environment(\.colorScheme, m == .moderate ? .light : colorScheme)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(m.rawValue).font(.headline)
-                                Text(m.subtitle).font(.subheadline).foregroundStyle(KitColor.muted)
+                                Text(m.subtitle(for: RiderProfile.stored.bike, level: level)).font(.subheadline).foregroundStyle(KitColor.muted)
                             }
                             Spacer(minLength: 4)
                             Image("kit-icon-chevron").renderingMode(.template).resizable()
@@ -98,6 +99,7 @@ extension RideMode {
 /// NavigationStack) as a fullScreenCover; the three import paths parse a track,
 /// plan it, and open a save preview.
 private struct SourceStep: View {
+    @Environment(\.riderLevel) private var level
     let mode: RideMode
     let onFinish: () -> Void
 
@@ -116,6 +118,7 @@ private struct SourceStep: View {
     }
 
     @State private var showingMap = false
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
     @State private var importingFile = false
     @State private var busy = false
     @State private var message: String?
@@ -171,7 +174,7 @@ private struct SourceStep: View {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.body)
-                    .frame(width: 24)
+                    .frame(width: iconWidth)
                     .foregroundStyle(KitColor.ink)
                 Text(title).font(.body)
                 Spacer(minLength: 4)
@@ -192,11 +195,20 @@ private struct SourceStep: View {
             guard let url = try result.get().first else { return }
             let parsed = try GPXParser.parse(url)
             let waypoints = parsed.makeWaypoints()
+            // Only the pins get routed, so one stray track point doesn't refuse the whole file.
+            let region = TilePack.coverage
+            guard waypoints.allSatisfy({
+                abs($0.lat - region.center.latitude) <= region.span.latitudeDelta / 2 &&
+                abs($0.lon - region.center.longitude) <= region.span.longitudeDelta / 2
+            }) else {
+                message = "This route goes outside the Singapore map."
+                return
+            }
             guard waypoints.count >= 2 else { message = "No usable track in that file."; return }
-            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike)
+            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike, level: level)
             activeSheet = .preview(PreviewBox(name: parsed.name, waypoints: waypoints, plan: plan))
         } catch {
-            message = error.localizedDescription
+            message = (error as? RoutingError)?.errorDescription ?? "I couldn't read that file. Is it a GPX file?"
         }
     }
 }
@@ -213,6 +225,7 @@ private struct PreviewBox: Identifiable {
 /// Lists recent cycling workouts; the chosen one is thinned to waypoints and
 /// planned into a Route preview.
 private struct WorkoutPicker: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.dismiss) private var dismiss
     let mode: RideMode
     let onBuilt: (PreviewBox) -> Void
@@ -260,7 +273,7 @@ private struct WorkoutPicker: View {
         do {
             let waypoints = try await Providers.waypoints(for: workout)
             guard waypoints.count >= 2 else { error = "That ride has no GPS track."; return }
-            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike)
+            let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike, level: level)
             // Parent swaps the sheet to the preview in place; do not dismiss here.
             onBuilt(PreviewBox(name: "\(workout.startDate.formatted(date: .abbreviated, time: .omitted)) ride",
                                waypoints: waypoints, plan: plan))
@@ -272,6 +285,7 @@ private struct WorkoutPicker: View {
 
 /// Confirm the built route, name it, and save. Reuses RouteSketch for the shape.
 private struct RoutePreview: View {
+    @Environment(\.riderLevel) private var level
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     let name: String
@@ -284,18 +298,18 @@ private struct RoutePreview: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            ScrollView { VStack(spacing: 16) {   // scrolls, so the keyboard never covers the name
                 RouteSketch(coords: plan.polyline).frame(height: 160)
                 FlowLayout {
                     Pill(text: Fmt.km(plan.distance))
-                    Pill(text: Fmt.duration(plan.expected))
+                    Pill(text: Fmt.duration(plan.seconds(mode: mode, bike: plan.bike, level: level)))
                     Pill(text: Difficulty.rated(distanceMeters: plan.distance, ascentMeters: plan.ascent).rawValue)
                     ModeTag(mode: mode)
                 }
+                RentalTimeNote(bike: plan.bike)
                 TextField("Route name", text: $editedName).textFieldStyle(.roundedBorder)
-                Spacer()
             }
-            .padding(20)
+            .padding(20) }
             .navigationTitle("Save route")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -307,7 +321,7 @@ private struct RoutePreview: View {
     }
 
     private func save() {
-        let route = Route.make(name: editedName.isEmpty ? name : editedName,
+        let route = Route.make(name: editedName.trimmed.isEmpty ? name : editedName.trimmed,
                                mode: mode, waypoints: waypoints, plan: plan)
         route.scenicRaw = 0   // an imported ride is kept as ridden; re-plans don't bend it
         context.insert(route)

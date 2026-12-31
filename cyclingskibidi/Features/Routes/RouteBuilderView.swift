@@ -12,6 +12,9 @@ import SwiftData
 import MapKit
 
 struct RouteBuilderView: View {
+    @Environment(\.riderLevel) private var level
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
 
@@ -22,7 +25,9 @@ struct RouteBuilderView: View {
     /// The mode CreateRouteFlow sent us in, kept as the map builder's starting
     /// point; the segmented control below can then move it to any of the three.
     @State private var mode: RideMode
-    @State private var focus: MapFocus? = .user()
+    @State private var focus: MapFocus?
+    @State private var movedMap = false
+    @State private var framingLoop = false
     @State private var mapRegion: MKCoordinateRegion?
     @State private var waypoints: [Coord] = []
     @State private var plan = RoutePlan()
@@ -36,7 +41,10 @@ struct RouteBuilderView: View {
     @State private var plannedScenic = Route.defaultScenic
     @State private var error: String?
     @State private var name = ""
+    /// Save tapped: the panel closes, then the screen asks for the name. A question on the panel would go when the phone turns.
     @State private var naming = false
+    @State private var askName = false
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 28
     @State private var planTask: Task<Void, Never>?
     /// Bumped on every replan; a background continuation only applies its result
     /// if this still matches, so a stale plan or sights fetch can never clobber
@@ -51,18 +59,28 @@ struct RouteBuilderView: View {
     @State private var selectedSight: Sight?
     /// A place tapped on the map: Kit's card over the map, Details opens the full sheet.
     @State private var tapped: Sight?
+    /// A numbered stop tapped on the map, with the place it's at.
+    @State private var tappedStop: (index: Int, place: String?)?
     @State private var editingInterests = false
     /// The collapsed sheet's content, measured: the small detent fits it exactly.
     @State private var topHeight: CGFloat = 200
     @State private var detent: PresentationDetent = .height(226)
-    private var collapsed: PresentationDetent { .height(topHeight + 26) }
+    // Leave room for map taps when the figures stack. The rest scrolls.
+    private var collapsedHeight: CGFloat { dynamicTypeSize.isAccessibilitySize ? min(topHeight + 26, 240) : topHeight + 26 }
+    private var collapsed: PresentationDetent { .height(collapsedHeight) }
     /// The model's picks replaced the quick ones for the current line.
     @State private var kitByModel = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var day = Closures.sg.startOfDay(for: Closures.now)
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
 
     /// Search the bundled places, so a route can start from a name instead of a lucky tap.
     @State private var query = ""
+    @State private var searching = false
     @State private var results: [Sight] = []
+    /// The last search that has finished: with no results, it says so.
+    @State private var searched = ""
+    @State private var searchTask: Task<Void, Never>?
 
     init(mode: RideMode = .moderate, onSaved: (() -> Void)? = nil, onQuick: ((Route) -> Void)? = nil) {
         _mode = State(initialValue: mode)
@@ -101,16 +119,23 @@ struct RouteBuilderView: View {
                     }
                 }
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search for a place")
-            .onSubmit(of: .search, runSearch)
-            .onChange(of: query) { if query.isEmpty { results = [] } }
+            .searchable(text: $query, isPresented: $searching, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
+            .onChange(of: query) { runSearch() }
+            .onDisappear { searchTask?.cancel() }
             .overlay(alignment: .top) { searchResults }
             // The panel is a native sheet: summary on top, drag up for Kit's places.
-            .sheet(isPresented: .constant(true)) { panelSheet }
+            .mapPanel(isPresented: Binding(get: { !naming }, set: { _ in }), onDismiss: { if naming { askName = true } }) { panelSheet }
+            .alert("Name this route", isPresented: $askName) {
+                TextField("Route name", text: $name)
+                Button("Save", action: save)   // leaves the screen, so the panel stays away
+                Button("Cancel", role: .cancel) { naming = false }
+            }
             .onChange(of: mode) { _, _ in replan() }
             #if DEBUG
             .task { if Demo.screen == "builder-route", waypoints.isEmpty, let loop = PresetLoops.all.dropFirst().first { use(loop) } }
             #endif
+            .task(id: scenePhase) { try? await refreshRideDay($day) }
+            .onChange(of: day) { direct = nil; replan() }
             .onChange(of: profileRaw) { _, _ in direct = nil }   // today's context changes the direct line too
             .onChange(of: profileRaw) { _, _ in replan() }   // "For you" edits re-pick
         }
@@ -120,9 +145,22 @@ struct RouteBuilderView: View {
 
     private var map: some View {
         OfflineMap(lines: mapLines, pins: mapPins, focus: focus, showsUser: true, showsUserButton: true,
-                   onTap: { coord in tapped = nil; waypoints.append(Coord(coord)); replan() },
-                   onRegionChange: { mapRegion = $0 })
-            .ignoresSafeArea()
+                   onTap: { coord in waypoints.append(Coord(coord)); replan() },
+                   onRegionChange: { mapRegion = $0 },
+                   onUserMove: { movedMap = true; framingLoop = false },
+                   // The locate button, top right: beside a card sideways, above it upright.
+                   covered: verticalSizeClass == .compact ? UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 60)
+                                                          : UIEdgeInsets(top: 60, left: 0, bottom: collapsedHeight + 14, right: 0))
+            .task {
+                guard focus == nil, !movedMap, waypoints.isEmpty,
+                      let here = await Here.coordinate(), !Task.isCancelled,
+                      !movedMap, focus == nil, waypoints.isEmpty,
+                      CLLocationCoordinate2DIsValid(here),
+                      abs(here.latitude - TilePack.coverage.center.latitude) <= TilePack.coverage.span.latitudeDelta / 2,
+                      abs(here.longitude - TilePack.coverage.center.longitude) <= TilePack.coverage.span.longitudeDelta / 2 else { return }
+                focus = .region(MapFocus.nearby(here))
+            }
+            .ignoresSafeArea(edges: verticalSizeClass == .compact ? [.vertical, .trailing] : .all)   // sideways it starts beside the panel
     }
 
     private var mapLines: [MapLine] {
@@ -152,7 +190,14 @@ struct RouteBuilderView: View {
         return runs
     }
 
+    /// What a pin is called, in the list and on the map: by the number drawn on it.
+    nonisolated static func stopName(_ index: Int, of count: Int) -> String {
+        index == 0 ? "Start" : index == count - 1 ? "Finish" : "Stop \(index + 1)"
+    }
+
     static func selfCheck() {
+        assert((0..<4).map { stopName($0, of: 4) } == ["Start", "Stop 2", "Stop 3", "Finish"], "names match the numbers on the pins")
+        assert(stopName(0, of: 1) == "Start", "a lone pin is the start")
         let p = (0..<5).map { Coord(lat: Double($0), lon: 0, alt: 0) }
         assert(connectorRuns(p, off: []) == [p], "no off stretch: one run")
         assert(connectorRuns(p, off: [[p[1], p[2], p[3]]]) == [[p[0], p[1]], [p[3], p[4]]], "gap where it's off")
@@ -162,18 +207,68 @@ struct RouteBuilderView: View {
     private var mapPins: [MapPin] {
         let pins = waypoints.enumerated().map { index, point in
             MapPin(id: "wp\(index)", coordinate: point.cl, title: "Pin \(index + 1)",
-                   look: .view(AnyView(WaypointPin(index: index, last: index == waypoints.count - 1))), onTop: true)
+                   look: .view(AnyView(WaypointPin(index: index, last: index == waypoints.count - 1))),
+                   onTap: { showStop(index) }, onTop: true)
         }
         return pins + (sights ?? []).map { sight in
             MapPin(id: sight.id.uuidString, coordinate: sight.coordinate, title: sight.name,
-                   look: .view(AnyView(SightBadge(sight: sight))), onTap: { tapped = sight })
+                   look: .view(AnyView(SightBadge(sight: sight))), onTap: { tappedStop = nil; tapped = sight })
         } + (tapped.map { s in [.callout(for: s, onClose: { tapped = nil }, onMore: { tapped = nil; selectedSight = s })] } ?? [])
+            + (tappedStop.map { [stopCallout($0.index, place: $0.place)] } ?? [])
+    }
+
+    private func showStop(_ index: Int) {
+        guard waypoints.indices.contains(index) else { return }
+        let stop = waypoints[index]
+        Task {
+            let place = await Discovery.nearestName(to: stop.cl)
+            guard waypoints.indices.contains(index), waypoints[index] == stop else { return }
+            tapped = nil
+            tappedStop = (index, place)
+        }
+    }
+
+    private func stopCallout(_ index: Int, place: String?) -> MapPin {
+        let title = Self.stopName(index, of: waypoints.count)
+        return MapPin(id: "callout-stop\(index)", coordinate: waypoints[index].cl, title: title,
+                      look: .view(AnyView(VStack(spacing: -2) {
+                          VStack(alignment: .leading, spacing: 12) {
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text(title).font(.title3.bold())
+                                  Text(place.map { "Near \($0)" } ?? "A point on the map").font(.subheadline).foregroundStyle(KitColor.muted)
+                              }
+                              KitButton(title: "Remove this stop", icon: "kit-icon-close", style: .tertiary) {
+                                  guard waypoints.indices.contains(index) else { return }
+                                  waypoints.remove(at: index); replan()
+                              }
+                          }
+                          .foregroundStyle(KitColor.ink)
+                          .kitCard(shadow: true, padding: 16)
+                          CalloutTail().fill(KitColor.ink).frame(width: 20, height: 11)
+                      }.frame(width: 260))),
+                      onDismiss: { tappedStop = nil }, callout: true)
     }
 
     private var searchResults: some View {
         Group {
             if !results.isEmpty {
-                List(results) { item in
+                ViewThatFits(in: .vertical) {
+                    resultRows
+                    ScrollView { resultRows }
+                }
+                .background(.regularMaterial)
+                .frame(maxHeight: 300, alignment: .top)
+            } else if !query.isEmpty, searched == query {
+                Text("I don't know a place called \u{201C}\(query)\u{201D}. Try a street address, a postal code, a park or an MRT station.")
+                    .font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16).background(.regularMaterial)
+            }
+        }
+    }
+
+    private var resultRows: some View {
+        VStack(spacing: 0) {
+                ForEach(results) { item in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(item.name).font(.body)
                         Text([Discovery.icon(for: item.category).label, item.address].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -188,12 +283,10 @@ struct RouteBuilderView: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    if item.id != results.last?.id { Divider().padding(.leading, 16) }
                 }
-                .listStyle(.plain)
-                .frame(maxHeight: 300)
-                .background(.regularMaterial)
-            }
         }
     }
 
@@ -220,16 +313,15 @@ struct RouteBuilderView: View {
         .onChange(of: topHeight, initial: true) { old, _ in
             // Anything but a size the rider dragged to follows the content: it opens collapsed.
             if detent != .medium && detent != .large { detent = collapsed }
+            if framingLoop && !planning && !plan.polyline.isEmpty {
+                frameLoop()
+                framingLoop = false
+            }
         }
         .presentationBackgroundInteraction(.enabled)
         .presentationDragIndicator(.visible)
         .interactiveDismissDisabled()
         // Presented from the sheet: only the topmost sheet can present.
-        .alert("Name this route", isPresented: $naming) {
-            TextField("Route name", text: $name)
-            Button("Save", action: save)
-            Button("Cancel", role: .cancel) {}
-        }
         .alert("Couldn't route that leg", isPresented: .constant(error != nil)) {
             Button("OK") { error = nil }
         } message: { Text(error ?? "") }
@@ -242,25 +334,29 @@ struct RouteBuilderView: View {
         VStack(spacing: 12) {
             if waypoints.count >= 2 {
                 summary
-                HStack {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout())) {
                     Picker("Mode", selection: $mode) {
                         ForEach(RideMode.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     if mode != .fast {
-                        Button { editingInterests = true } label: { Label("For you", systemImage: "heart") }
+                        Button { editingInterests = true } label: {
+                            // Just the heart in the narrow side panel, so "Moderate" fits.
+                            if verticalSizeClass == .compact { Image(systemName: "heart").accessibilityLabel("For you") }
+                            else { Label("For you", systemImage: "heart") }
+                        }
                             .buttonStyle(.bordered)
                     }
                 }
                 scenerySlider
             } else {
                 Text(waypoints.isEmpty ? "Tap the map where you'll start, or search for a place." : "Now tap where you'll finish.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
                     .multilineTextAlignment(.center)
             }
             if !waypoints.isEmpty { undoClear }
         }
+        .padding(.bottom, waypoints.count < 2 ? 14 : 0)   // nothing under it yet: keep it off the sheet's edge
         .animation(.snappy, value: waypoints.count)
     }
 
@@ -272,14 +368,15 @@ struct RouteBuilderView: View {
             Text("No route between those pins yet.").font(.footnote).foregroundStyle(.secondary)
         } else {
             // Figma v3 · 02: three big figures.
-            HStack(alignment: .firstTextBaseline) {
+            (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout()) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                 figure(Fmt.km(plan.distance), "Distance")
-                figure(Fmt.duration(plan.expected), "At \(mode.rawValue.lowercased()) pace")
+                figure(Fmt.duration(plan.seconds(mode: mode, bike: plan.bike, level: level)), "At \(mode.rawValue.lowercased()) pace")
                 figure(difficulty.rawValue, "Difficulty")
             }
+            RentalTimeNote(bike: plan.bike)
             if plan.offConnectorMeters > 0 {
                 Label("\(Fmt.km(plan.offConnectorMeters)) is off the park connectors", systemImage: "exclamationmark.triangle.fill")
-                    .font(.footnote).foregroundStyle(.orange)
+                    .font(.footnote).foregroundStyle(KitColor.warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -344,7 +441,7 @@ struct RouteBuilderView: View {
             ForEach(waypoints.indices, id: \.self) { i in
                 HStack(spacing: 12) {
                     WaypointPin(index: i, last: i == waypoints.count - 1)
-                    Text(i == 0 ? "Start" : i == waypoints.count - 1 ? "Finish" : "Stop \(i)")
+                    Text(Self.stopName(i, of: waypoints.count))
                     Spacer()
                     Button(role: .destructive) {
                         waypoints.remove(at: i)
@@ -367,10 +464,8 @@ struct RouteBuilderView: View {
 
     private func clearAll() {
         waypoints = []
-        plan = RoutePlan()
-        generation += 1
-        sights = nil
-        sightsLoading = false
+        direct = nil
+        replan()
     }
 
     @ViewBuilder
@@ -405,13 +500,13 @@ struct RouteBuilderView: View {
     private func figure(_ value: String, _ caption: String) -> some View {
         VStack(spacing: 2) {
             Text(value).font(.title3.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-            Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(caption).font(.caption).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
         }
         .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
     }
 
-    private var canSave: Bool { !plan.polyline.isEmpty && !planning && !(mode != .fast && sightsLoading) }
+    private var canSave: Bool { plan.polyline.count >= 2 && !planning && !(mode != .fast && sightsLoading) }
 
     private var difficulty: Difficulty {
         .rated(distanceMeters: plan.distance, ascentMeters: plan.ascent)
@@ -444,14 +539,15 @@ struct RouteBuilderView: View {
                             Button { selectedSight = sight } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: Discovery.icon(for: sight.category).symbol)
-                                        .frame(width: 28).foregroundStyle(.secondary)
+                                        .frame(width: iconWidth).foregroundStyle(.secondary)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(sight.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                        Text(sight.name).font(.subheadline.weight(.semibold)).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                                         Text(sight.note ?? Discovery.icon(for: sight.category).label)
-                                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                            .font(.caption).foregroundStyle(.secondary).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                                        if dynamicTypeSize.isAccessibilitySize { Text(Fmt.km(sight.offsetAlong)).font(.caption).foregroundStyle(.secondary) }   // beside it, the name has no room
                                     }
                                     Spacer(minLength: 8)
-                                    Text(Fmt.km(sight.offsetAlong)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    if !dynamicTypeSize.isAccessibilitySize { Text(Fmt.km(sight.offsetAlong)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
                                     Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                                 }
                                 .padding(.vertical, 10)
@@ -502,19 +598,20 @@ struct RouteBuilderView: View {
         replan()
         results = []
         query = ""
+        searching = false   // the keyboard would cover the route's panel
+    }
+
+    private func frameLoop() {
+        let points = plan.polyline.isEmpty ? waypoints : plan.polyline
+        focus = .fit(points.coordinates, sheetHeight: verticalSizeClass == .compact ? 0 : max(240, collapsedHeight))
     }
 
     private func use(_ loop: PresetLoop) {
+        plan = RoutePlan()
         waypoints = loop.waypoints
         detent = collapsed   // the sheet gets out of the way of the loop
-        // Whole loop in view; extra padding since the panel covers the lower part of the map.
-        // The panel covers the lower half of the map: centre the loop in the half above it.
-        let lats = loop.waypoints.map(\.lat), lons = loop.waypoints.map(\.lon)
-        if let la0 = lats.min(), let la1 = lats.max(), let lo0 = lons.min(), let lo1 = lons.max() {
-            let span = max(la1 - la0, lo1 - lo0, 0.01) * 1.6
-            focus = .region(.init(center: .init(latitude: (la0 + la1) / 2 - span * 0.9, longitude: (lo0 + lo1) / 2),
-                                  span: .init(latitudeDelta: span * 2.6, longitudeDelta: span)))
-        }
+        framingLoop = true
+        frameLoop()
         sights = nil
         sightsLoading = false
         direct = nil
@@ -534,9 +631,18 @@ struct RouteBuilderView: View {
         planTask?.cancel()
         generation += 1
         let gen = generation
-        guard waypoints.count >= 2 else { plan = RoutePlan(); planning = false; sights = nil; sightsLoading = false; return }
+        error = nil
+        sights = nil
+        sightsLoading = false
+        tapped = nil
+        tappedStop = nil
+        guard waypoints.count >= 2 else {
+            plan = RoutePlan()
+            planning = false
+            framingLoop = false
+            return
+        }
         planning = true
-        if mode == .fast { sights = nil; sightsLoading = false }
         let currentMode = mode
         let profile = RiderProfile.decode(profileRaw) ?? RiderProfile()
         let currentWaypoints = waypoints
@@ -544,17 +650,18 @@ struct RouteBuilderView: View {
             do {
                 let s = scenic
                 plannedScenic = s
-                let fresh = try await Routing.plan(through: currentWaypoints, mode: currentMode, context: profile.today, scenic: s, bike: profile.bike)
+                let fresh = try await Routing.plan(through: currentWaypoints, mode: currentMode, context: profile.today, scenic: s, bike: profile.bike, level: level)
                 guard gen == generation else { return }
                 // The extra-distance label needs the direct length once per pin set.
                 if currentMode == .leisure, direct?.waypoints != currentWaypoints {
                     // A failed comparison plan only loses the label, never the route.
-                    let d = s == 0 ? fresh : try? await Routing.plan(through: currentWaypoints, mode: .leisure, context: profile.today, bike: profile.bike)
+                    let d = s == 0 ? fresh : try? await Routing.plan(through: currentWaypoints, mode: .leisure, context: profile.today, bike: profile.bike, level: level)
                     guard gen == generation else { return }
                     if let d { direct = (currentWaypoints, d.distance) }
                 }
                 plan = fresh
                 planning = false
+                if framingLoop { frameLoop() }
                 if currentMode != .fast, !fresh.polyline.isEmpty {
                     sights = nil
                     sightsLoading = true
@@ -574,6 +681,9 @@ struct RouteBuilderView: View {
                 }
             } catch {
                 guard gen == generation else { return }
+                // Never save an earlier line paired with the new pins after a failure.
+                plan = RoutePlan()
+                framingLoop = false
                 self.error = error.localizedDescription
                 planning = false
             }
@@ -598,6 +708,7 @@ struct RouteBuilderView: View {
     }
 
     private func save() {
+        let name = name.trimmed
         let route = makeRoute(name: name.isEmpty ? "Route \(Date.now.formatted(date: .abbreviated, time: .shortened))" : name)
         context.insert(route)
         try? context.save()
@@ -606,7 +717,14 @@ struct RouteBuilderView: View {
 
     private func runSearch() {
         let centre = mapRegion?.center ?? .init(latitude: 1.3521, longitude: 103.8198)
-        results = Discovery.search(query, near: centre)
+        searchTask?.cancel()
+        guard !query.isEmpty else { results = []; return }
+        searchTask = Task { [query] in
+            let hits = await Discovery.find(query, near: centre)
+            guard !Task.isCancelled, query == self.query else { return }
+            results = hits
+            searched = query
+        }
     }
 }
 
@@ -617,8 +735,9 @@ private struct WaypointPin: View {
     var body: some View {
         // Round with a white ring, as Maps draws its own markers: start green, end red.
         Text("\(index + 1)").font(.caption2.bold()).foregroundStyle(.white)
+            .lineLimit(1).minimumScaleFactor(0.6).dynamicTypeSize(...DynamicTypeSize.xxLarge)   // the circle doesn't grow
             .frame(width: 26, height: 26)
-            .background(last ? KitColor.terracotta : index == 0 ? KitColor.accentStrong : KitColor.shadow, in: .circle)
+            .background(index == 0 ? KitColor.accentStrong : last ? KitColor.terracotta : KitColor.shadow, in: .circle)
             .overlay(Circle().strokeBorder(.white, lineWidth: 2))
             .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
     }

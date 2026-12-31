@@ -8,7 +8,36 @@
 
 import SwiftUI
 import CoreLocation
-import AudioToolbox
+
+/// A safety screen's layout: as designed at everyday text sizes, scrolling if it must. Above those, if it
+/// no longer fits, the buttons stay on screen and only the text scrolls. On its side: text left, buttons right.
+struct SafetyLayout<Usual: View, Message: View, Actions: View>: View {
+    let usual: Usual
+    let message: Message
+    let actions: Actions
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    var body: some View {
+        if verticalSizeClass == .compact {
+            HStack(spacing: 0) { text; buttons.frame(width: 320) }
+        } else if typeSize <= .large {
+            ScrollView { usual }
+        } else {
+            ViewThatFits(in: .vertical) {
+                usual
+                VStack(spacing: 12) { text; buttons.padding(.bottom, 24) }
+            }
+        }
+    }
+
+    private var text: some View {
+        ScrollView { message.frame(maxWidth: .infinity, alignment: .leading).padding(16) }
+    }
+    private var buttons: some View {
+        actions.fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16)
+    }
+}
 
 /// "Are you OK?" (Figma v3 · 09). The digits come from the timeline so they keep
 /// ticking even while idle; every second gets a haptic and every fifth second a
@@ -24,32 +53,36 @@ struct AreYouOKView: View {
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
             let left = max(0, deadline.timeIntervalSince(context.date))
             let seconds = Int(left.rounded(.up))
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    KitAlarmedFigure(ring: paper, scale: 1.2)
-                        .frame(maxWidth: .infinity)
-                        .padding(.bottom, 12)
-                    KitChip(text: "Kit · fall detected", icon: "kit-icon-hazard", fill: gold)
-                    Text("Are you OK?")
-                        .font(.kitNumber(.largeTitle)).foregroundStyle(paper)
-                    Text("Alarm in \(seconds) s")
-                        .font(.system(size: 56, weight: .heavy, design: .monospaced))
-                        .minimumScaleFactor(0.5).lineLimit(1)
-                        .foregroundStyle(gold)
-                        .contentTransition(.numericText(value: Double(seconds)))
-                        .accessibilityLabel("Alarm in \(seconds) seconds")
-                    KitSegmentBar(progress: left / RideRecorder.askSeconds, segments: 20,
-                                  on: gold, off: .white.opacity(0.15), height: 14)
-                    Text("Kit felt a hard hit and then no movement. If you don't answer, your phone rings a loud alarm, even on silent.")
-                        .font(.body).foregroundStyle(paper)
-                    VStack(spacing: 20) {
-                        KitButton(title: "I'm OK", icon: "kit-icon-check", style: .primary, action: onOK)
-                        KitButton(title: "Ring the alarm now", icon: "kit-icon-sound", style: .destructive, action: onRingNow)
-                    }
-                    .padding(.top, 24)
-                }
-                .padding(24)
+            let message = VStack(alignment: .leading, spacing: 12) {
+                KitChip(text: "Kit · fall detected", icon: "kit-icon-hazard", fill: gold)
+                Text("Are you OK?")
+                    .font(.kitNumber(.largeTitle)).foregroundStyle(paper)
+                Text("Alarm in \(seconds) s")
+                    .font(.system(size: 56, weight: .heavy, design: .monospaced))
+                    .minimumScaleFactor(0.5).lineLimit(1)
+                    .foregroundStyle(gold)
+                    .contentTransition(.numericText(value: Double(seconds)))
+                    .accessibilityLabel("Alarm in \(seconds) seconds")
+                KitSegmentBar(progress: left / RideRecorder.askSeconds, segments: 20,
+                              on: gold, off: .white.opacity(0.15), height: 14)
+                Text("Kit felt a hard hit and then no movement. If you don't answer, your phone rings a loud alarm, even on silent.")
+                    .font(.body).foregroundStyle(paper)
             }
+            let actions = VStack(spacing: 20) {
+                KitButton(title: "I'm OK", icon: "kit-icon-check", style: .primary, action: onOK)
+                KitButton(title: "Ring the alarm now", icon: "kit-icon-sound", style: .destructive, action: onRingNow)
+            }
+            let figure = KitAlarmedFigure(ring: paper, scale: 1.2)
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 12)
+            let usual = VStack(alignment: .leading, spacing: 12) {
+                figure
+                message
+                actions.padding(.top, 24)
+            }
+            .padding(24)
+            SafetyLayout(usual: usual, message: message, actions: actions)
+            .frame(maxHeight: .infinity, alignment: .top)
             .scrollBounceBehavior(.basedOnSize)
             .onChange(of: seconds, initial: true) { _, n in
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
@@ -85,40 +118,44 @@ struct HelpAlarmView: View {
     var body: some View {
         TimelineView(.periodic(from: since, by: 0.25)) { context in
             let flashing = context.date.timeIntervalSince(since).truncatingRemainder(dividingBy: 0.5) >= 0.25
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    KitChip(text: "Alarm · max volume", icon: "kit-icon-sound")
-                    Text("HELP!")
-                        .font(.system(size: 96, weight: .heavy, design: .monospaced))
-                        .minimumScaleFactor(0.5).lineLimit(1)
-                        .accessibilityLabel("Help!")
-                    Text("求救 · Tolong · உதவி").font(.title2.bold())
-                    Text("This rider may have fallen. Call 995. Don't move them.")
-                        .font(.title.bold())
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("\(place) · km \(kmAlong.formatted(.number.precision(.fractionLength(1))))").font(.headline)
-                        Text("\(coordinate.map { String(format: "%.5f, %.5f", $0.latitude, $0.longitude) } ?? "Location unavailable") · \(since.formatted(date: .omitted, time: .shortened))")
-                            .font(.subheadline.monospacedDigit())
-                        Text("Medical ID is on this phone's lock screen").font(.subheadline)
-                    }
-                    .foregroundStyle(KitColor.ink)
-                    .kitCard(shadow: true)
-                    KitAlarmedFigure(ring: paper, scale: 0.9)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    VStack(spacing: 16) {
-                        if let url = URL(string: "tel://995") {
-                            Link(destination: url) { KitButtonLabel(title: "Call 995", icon: "kit-icon-phone", style: .primary) }
-                                .accessibilityLabel("Call 995")
-                        }
-                        HoldButton(title: "Hold 3 s to stop alarm", icon: "kit-icon-stop", seconds: 3, bar: (paper, .white.opacity(0.25)), action: onStop)
-                    }
+            let message = VStack(alignment: .leading, spacing: 12) {
+                KitChip(text: "Alarm · max volume", icon: "kit-icon-sound")
+                Text("HELP!")
+                    .font(.system(size: 96, weight: .heavy, design: .monospaced))
+                    .minimumScaleFactor(0.5).lineLimit(1)
+                    .accessibilityLabel("Help!")
+                Text("求救 · Tolong · உதவி").font(.title2.bold())
+                Text("This rider may have fallen. Call 995. Don't move them.")
+                    .font(.title.bold())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(place) · km \(kmAlong.formatted(.number.precision(.fractionLength(1))))").font(.headline)
+                    Text("\(coordinate.map { String(format: "%.5f, %.5f", $0.latitude, $0.longitude) } ?? "Location unavailable") · \(since.formatted(date: .omitted, time: .shortened))")
+                        .font(.subheadline.monospacedDigit())
+                    Text("Medical ID is on this phone's lock screen").font(.subheadline)
                 }
-                .foregroundStyle(paper)
-                .padding(24)
+                .foregroundStyle(KitColor.ink)
+                .kitCard(shadow: true)
             }
+            let actions = VStack(spacing: 16) {
+                if let url = URL(string: "tel://995") {
+                    Link(destination: url) { KitButtonLabel(title: "Call 995", icon: "kit-icon-phone", style: .primary) }
+                        .accessibilityLabel("Call 995")
+                }
+                HoldButton(title: "Hold 3 s to stop alarm", icon: "kit-icon-stop", seconds: 3, bar: (paper, .white.opacity(0.25)), action: onStop)
+            }
+            let figure = KitAlarmedFigure(ring: paper, scale: 0.9)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            let usual = VStack(alignment: .leading, spacing: 12) {
+                message
+                figure
+                actions
+            }
+            .padding(24)
+            SafetyLayout(usual: usual, message: message, actions: actions)
+            .foregroundStyle(paper)
+            .frame(maxHeight: .infinity, alignment: .top)
             .scrollBounceBehavior(.basedOnSize)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background((reduceMotion || flashing ? Color(hex: Self.red) : ink).ignoresSafeArea())
         }
         .environment(\.colorScheme, .light)
@@ -126,7 +163,6 @@ struct HelpAlarmView: View {
         .accessibilityAddTraits(.isModal)
         .onAppear {
             UIAccessibility.post(notification: .screenChanged, argument: "HELP alarm. Call 995. Don't move them.")
-            AudioServicesPlayAlertSound(SystemSoundID(1005))
         }
     }
 }

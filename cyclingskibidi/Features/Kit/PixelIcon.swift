@@ -203,24 +203,49 @@ extension PixelArt {
     }
 }
 
-/// A place's pixel icon on a Kit tile, for map pins. Says what the place is to VoiceOver.
+/// A place on the map, drawn as Apple Maps draws its own: a coloured dot with a white symbol, its name underneath.
 struct PlacePin: View {
     let category: String
     let name: String
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        // Figma v3 · 02 pins: a square pixel tile, 2 pt ink border; food terracotta,
-        // rest stops paper, everything else sage. Light scheme so the ink stays dark on the map.
-        PixelIcon(rows: PixelArt.forCategory(category), size: 16)
-            .foregroundStyle(KitColor.ink)
-            .padding(6)
-            .background(["hawker", "restaurant", "cafe"].contains(category) ? KitColor.terracotta
-                        : RestStops.amenityCategories.contains(category) ? KitColor.paper : KitColor.sage, in: .circle)
-            .overlay(Circle().strokeBorder(.white, lineWidth: 2))
-            .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
-            .environment(\.colorScheme, .light)
+        let icon = Discovery.icon(for: category), tint = Self.tint(for: category)
+        Image(systemName: icon.symbol)
+            .font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+            .frame(width: 26, height: 26)
+            .background(tint.gradient, in: .circle)
+            .overlay(Circle().strokeBorder(.white, lineWidth: 1.5))
+            .shadow(color: .black.opacity(0.25), radius: 1.5, y: 1)
+            // Hangs below without moving the dot off its place.
+            .overlay(alignment: .top) {
+                label(tint).fixedSize(horizontal: false, vertical: true).frame(width: 104).offset(y: 28)
+            }
             .accessibilityElement()
-            .accessibilityLabel("\(Discovery.icon(for: category).label): \(name)")
+            .accessibilityLabel("\(icon.label): \(name)")
+    }
+
+    /// Coloured text with the map's paper round it, so it reads over roads and parks.
+    private func label(_ tint: Color) -> some View {
+        let halo: Color = colorScheme == .dark ? .black : .white
+        return Text(name).font(.system(size: 11, weight: .semibold)).lineLimit(2).multilineTextAlignment(.center)
+            .foregroundStyle(tint.mix(with: colorScheme == .dark ? .white : .black, by: 0.35))
+            .shadow(color: halo, radius: 0.5).shadow(color: halo, radius: 0.5).shadow(color: halo, radius: 1).shadow(color: halo, radius: 1)
+    }
+
+    /// Apple Maps' own groups: food orange, green spaces green, culture pink, transport blue, shops yellow.
+    static func tint(for category: String) -> Color {
+        switch category {
+        case "hawker", "restaurant", "cafe": .orange
+        case "park", "nationalPark", "playground", "stadium", "zoo": .green
+        case "beach", "marina", "waterway", "reservoir", "aquarium", "drinkingWater": .cyan
+        case "museum", "artwork", "attraction", "amusementPark", "viewpoint", "library": .pink
+        case "station", "stationExit", "bikeParking", "bikeRental": .blue
+        case "mall": .yellow
+        case "toilets": .purple
+        case "heritage", "worship", "bridge": .brown
+        default: .gray
+        }
     }
 }
 

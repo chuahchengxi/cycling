@@ -10,8 +10,10 @@ import SwiftUI
 import SwiftData
 
 struct StatsView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var quickRoutes: [Route]
     /// Opens a quick route on the Routes screen (a sheet closes first; a tab just switches).
@@ -54,7 +56,8 @@ struct StatsView: View {
                     quickSection
                     ridesSection
                 }
-                .padding(16)
+                .padding(.vertical, 16)
+                .scenePadding(.horizontal)   // in line with the large title on every iPhone
             }
             .kitScreen()
             .navigationDestination(for: Ride.self) { RideDetailView(ride: $0) }
@@ -79,6 +82,7 @@ struct StatsView: View {
                     Text(option.rawValue)
                         .font(.footnote.weight(.semibold))
                         .lineLimit(1).minimumScaleFactor(0.6)
+                        .padding(.horizontal, 4)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(window == option ? KitColor.paper : KitColor.ink)
                         .background(window == option ? KitColor.ink : KitColor.paper)
@@ -93,16 +97,16 @@ struct StatsView: View {
         }
         .background(KitColor.paper)
         .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)   // four labels share one row
     }
 
     private var totalsGrid: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2),
                   spacing: 12) {
             let distance = splitValueUnit(Fmt.km(totalDistance))
             statTile(caption: "Distance", value: distance.0, unit: distance.1)
 
-            let moving = movingTime
-            statTile(caption: "Moving", value: moving.0, unit: moving.1)
+            statTile(caption: "Moving", value: Fmt.duration(totalTime))
 
             let speed = splitValueUnit(Fmt.speed(averageSpeed))
             statTile(caption: "Avg speed", value: speed.0, unit: speed.1)
@@ -135,18 +139,12 @@ struct StatsView: View {
         return parts.count == 2 ? (String(parts[0]), String(parts[1])) : (text, "")
     }
 
-    private var movingTime: (String, String) {
-        let seconds = Int(totalTime.rounded())
-        let hours = seconds / 3600, minutes = (seconds % 3600) / 60
-        return (hours > 0 ? "\(hours)h \(minutes)m" : "\(minutes)m", "")
-    }
-
     /// Days that actually cover ground — the cells worth colouring in.
     private var ridingDays: Int { daily.filter { $0.km > 0 }.count }
 
     /// Distance summed per calendar day, for the heatmap. All rides: the grid is always 20 weeks.
     private var daily: [(day: Date, km: Double)] {
-        let cal = Calendar.current
+        let cal = Closures.sg
         let grouped = Dictionary(grouping: rides) { cal.startOfDay(for: $0.startedAt) }
         return grouped
             .map { (day: $0.key, km: $0.value.reduce(0) { $0 + $1.distanceKM }) }
@@ -155,7 +153,7 @@ struct StatsView: View {
 
     /// Twenty weeks of square cells, ending today, so the grid reads like the board.
     private var heatDays: [(day: Date, km: Double)] {
-        let cal = Calendar.current
+        let cal = Closures.sg
         let today = cal.startOfDay(for: .now)
         let byDay = Dictionary(uniqueKeysWithValues: daily.map { ($0.day, $0.km) })
         return (0..<140).compactMap { offset in
@@ -179,17 +177,19 @@ struct StatsView: View {
     private var chartSection: some View {
         if ridingDays > 0 {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))) {
                     Text("Rides, last 20 weeks").font(.footnote.weight(.semibold))
-                    Spacer(minLength: 4)
-                    Text("Less").font(.caption2).foregroundStyle(KitColor.muted)
-                    HStack(spacing: 2) {
-                        ForEach([KitColor.line, KitColor.sage.opacity(0.45), KitColor.sage, KitColor.accentStrong],
-                                id: \.self) { color in
-                            Rectangle().fill(color).frame(width: 10, height: 10)
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 4) }
+                    HStack(spacing: 8) {
+                        Text("Less").font(.caption2).foregroundStyle(KitColor.muted)
+                        HStack(spacing: 2) {
+                            ForEach([KitColor.line, KitColor.sage.opacity(0.45), KitColor.sage, KitColor.accentStrong],
+                                    id: \.self) { color in
+                                Rectangle().fill(color).frame(width: 10, height: 10)
+                            }
                         }
+                        Text("More").font(.caption2).foregroundStyle(KitColor.muted)
                     }
-                    Text("More").font(.caption2).foregroundStyle(KitColor.muted)
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 20),
                           spacing: 3) {
@@ -235,8 +235,9 @@ struct StatsView: View {
         if !quickRoutes.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 KitHeader("Quick routes")
+                let bike = RiderProfile.decode(profileRaw)?.bike ?? .regular
                 ForEach(quickRoutes) { route in
-                    Button { onOpenRoute(route) } label: { RouteCard(route: route) }
+                    Button { onOpenRoute(route) } label: { RouteCard(route: route, bike: bike) }
                         .buttonStyle(.plain)
                         .contextMenu {
                             Button("Delete", systemImage: "trash", role: .destructive) { context.delete(route); try? context.save() }
@@ -265,10 +266,11 @@ struct StatsView: View {
 }
 
 struct RideRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let ride: Ride
 
     var body: some View {
-        HStack(spacing: 12) {
+        (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 12))) {
             Image("kit-icon-bike").renderingMode(.template).resizable()
                 .frame(width: 22, height: 22)
                 .foregroundStyle(KitColor.ink)
@@ -279,10 +281,10 @@ struct RideRow: View {
                 Text(ride.routeName.isEmpty ? "Ride" : ride.routeName)
                     .font(.subheadline.weight(.semibold)).lineLimit(1)
                 Text("\(ride.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(ride.source.rawValue)")
-                    .font(.footnote).foregroundStyle(KitColor.muted).lineLimit(2)
+                    .font(.footnote).foregroundStyle(KitColor.muted).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             }
-            Spacer(minLength: 4)
-            VStack(alignment: .trailing, spacing: 2) {
+            if !dynamicTypeSize.isAccessibilitySize { Spacer(minLength: 4) }
+            VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
                 Text(Fmt.km(ride.distanceMeters))
                     .font(.kitNumber(.headline)).lineLimit(1).minimumScaleFactor(0.7)
                 Text(Fmt.clock(ride.movingSeconds))

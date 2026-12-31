@@ -1,18 +1,24 @@
 """Bundled road network for offline routing: cyclable OSM ways in Singapore as a
 compact directed graph. Build time only; see extract.py for the input.
 
-    python -I scripts/map/roads.py layers.pickle
+    python -I scripts/map/roads.py layers.pickle [--datamall datamall/]
 
 Output cyclingskibidi/roads.bin, little-endian (must match RoadGraph.swift):
     "RDG2", n:u32, m:u32,
     lat:i32[n] lon:i32[n] (degrees * 1e6), first:u32[n+1] (CSR row starts),
-    to:u32[m], len:u16[m] (half-metres), cls:u8[m], flags:u8[m]
+    to:u32[m], len:u16[m] (half-metres), cls:u8[m], flags:u8[m], optional "SRF1" surface:u8[m]
 Classes: 0 cycleway, 1 path/footway, 2 minor road, 3 tertiary, 4 secondary,
 5 primary, 6 trunk. Expressways and steps are left out: no cycling there.
-Flags (EdgeFlags in the app): 1 footpath, 2 barrier, 4 narrow (< 1.2 m), 8 lit, 16 unlit.
+Flags (EdgeFlags in the app): 1 footpath, 2 barrier, 4 narrow (< 1.2 m), 8 lit, 16 unlit,
+32 LTA cycling path, 64 covered path.
+
+With --datamall DIR (scripts/datamall/pull.py), paths (classes 0-1) are checked against LTA's
+CyclingPath and Footpath layers; the closer one decides. Along an LTA cycling path: flag 32,
+never a footpath. Along an LTA footpath: a footpath, unless OSM says it's a cycleway or
+signed for bicycles (park connectors aren't in LTA's cycling layer). Roads are left alone.
 
 Also writes cyclingskibidi/walk.bin, the same format: every way a person may walk
-(steps included), every edge both ways, flags 0. Read by RoadNetwork.walkGraph().
+(steps included), every edge both ways, flag 32 for covered edges only. Read by RoadNetwork.walkGraph().
 
     python -I scripts/map/roads.py --check      # flag self-checks, no data needed
 """
@@ -58,8 +64,14 @@ def rideable(tags):
     hw = tags.get("highway")
     if hw not in CLASS or tags.get("area") == "yes": return False
     if tags.get("bicycle") == "no": return False
+    # Offline routes must work at any time, including outside Sunday lane hours.
+    if "bicycle:conditional" in tags and "bicycle" not in tags: return False
     if tags.get("access") in ("private", "no") and tags.get("bicycle") not in ("yes", "designated"): return False
     return True
+
+def oneway(tags, c):
+    if c == 1 or tags.get("oneway:bicycle") == "no": return "no"
+    return tags.get("oneway", "yes" if tags.get("junction") == "roundabout" else "no")
 
 def walkable(tags):
     """Whether a person may walk a way: any road class we route on, or steps; a pedestrian
@@ -71,7 +83,85 @@ def walkable(tags):
     if tags.get("access") in ("private", "no") and tags.get("foot") not in ("yes", "designated", "permissive"): return False
     return True
 
-FOOTWAY, BARRIER, NARROW, LIT, UNLIT = 1, 2, 4, 8, 16
+FOOTWAY, BARRIER, NARROW, LIT, UNLIT, LTA_CYCLING = 1, 2, 4, 8, 16, 32
+MAYFOOT = 128         # build-time only: OSM doesn't say bicycles may use this path; never written
+LTA_TOL = 3.0         # ponytail: metres from an LTA line; tune with datamall/review/paths.geojson
+CYCLEWAY_TOL = 5.0    # an OSM cycleway is often drawn between LTA's cycling path and footpath lines
+
+def lta_flags(f, c, dc, df):
+    """Flags after LTA: dc/df the edge's mean distance to a cycling path/footpath it runs along, or None.
+    An OSM cycleway along an LTA cycling path is one, whatever footpath LTA draws beside it (a shared
+    corridor is two LTA lines, one OSM line). An OSM footway or path goes to the closer LTA line."""
+    if dc is not None and (c == 0 or df is None or dc <= df): return (f | LTA_CYCLING) & ~FOOTWAY
+    if df is not None and f & MAYFOOT: return f | FOOTWAY
+    return f
+
+def lta_paths(kept, edges, root):
+    """Applies lta_flags to every path edge. Prints counts and writes a review sample."""
+    import json, random
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import match, shp, svy21
+    def index(layer): return match.Index([part for g, _ in shp.read(shp.path(layer, root)) for part in g])
+    cyc, foot = index("CyclingPath"), index("Footpath")
+    xy = [svy21.from_wgs84(lat, lon)[::-1] for lon, lat in kept]
+    memo, out, km = {}, [], defaultdict(float)
+    for a, b, d, c, f in edges:
+        if c <= 1:
+            k = (min(a, b), max(a, b))
+            if k not in memo:
+                memo[k] = (match.along(cyc, xy[a], xy[b], CYCLEWAY_TOL if c == 0 else LTA_TOL), match.along(foot, xy[a], xy[b], LTA_TOL))
+            g = lta_flags(f, c, *memo[k])
+            if a < b:   # count each way once (km of path)
+                if f & FOOTWAY and not g & FOOTWAY: km["footpath -> LTA cycling"] += d / 2000
+                if g & FOOTWAY and not f & FOOTWAY: km["path -> LTA footpath"] += d / 2000
+                if g & LTA_CYCLING: km["LTA cycling, total"] += d / 2000
+            f = g
+        out.append((a, b, d, c, f))
+    for name, v in km.items(): print(f"  {name}: {v:.0f} km")
+    lta_km = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for g, _ in shp.read(shp.path("CyclingPath", root)) for part in g for p, q in zip(part, part[1:])) / 1000
+    print(f"  LTA cycling path: {lta_km:.0f} km in the layer, {km['LTA cycling, total'] / max(lta_km, 1):.0%} matched to OSM paths")
+    rnd, feats = random.Random(1), []
+    for name, test in (("lost footpath", lambda f, g: f & FOOTWAY and not g & FOOTWAY), ("gained footpath", lambda f, g: g & FOOTWAY and not f & FOOTWAY)):
+        hits = [(a, b) for (a, b, _, _, f), (_, _, _, _, g) in zip(edges, out) if a < b and test(f, g)]
+        for a, b in rnd.sample(hits, min(200, len(hits))):
+            feats.append({"type": "Feature", "properties": {"change": name},
+                          "geometry": {"type": "LineString", "coordinates": [list(kept[a]), list(kept[b])]}})
+    os.makedirs(os.path.join(root, "review"), exist_ok=True)
+    json.dump({"type": "FeatureCollection", "features": feats}, open(os.path.join(root, "review", "paths.geojson"), "w"))
+    return out
+
+WALK_COVERED = 32  # walk.bin has no cycling classification
+ROAD_COVERED = 64
+
+def outline(parts):
+    import shapely
+    # Build all rings together so holes and separate islands survive.
+    return shapely.build_area(shapely.MultiLineString(parts))
+
+def mark_covered(kept, edges, root, bit):
+    import shapely
+    import numpy as np
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../datamall"))
+    import shp, svy21
+    roofs = [outline(g) for g, _ in shp.read(shp.path("CoveredLinkWay", root))]
+    bridges = "PedestrainOverheadbridge_UnderPass"
+    roofs.extend(outline(g) for g, attrs in shp.read(shp.path(bridges, root))
+                 if attrs.get("SHLTR_IND") == "Y")
+    tree = shapely.STRtree(roofs)
+    xy = np.array([svy21.from_wgs84(lat, lon) for lon, lat in kept])
+    count = 0
+    for start in range(0, len(edges), 50000):
+        batch = edges[start:start + 50000]
+        a, b = np.array([(a, b) for a, b, *_ in batch]).T
+        mid = (xy[a] + xy[b]) / 2
+        hits, _ = tree.query(shapely.points(mid[:, 1], mid[:, 0]), predicate="within")
+        for i in np.unique(hits):
+            u, v, d, c, f = batch[i]
+            # A sheltered footbridge does not shelter the street below it.
+            if bit == ROAD_COVERED and c > 1: continue
+            edges[start + i] = (u, v, d, c, f | bit)
+            count += 1
+    print(f"  LTA covered: {count} directed edges from {len(roofs)} outlines")
 
 def way_flags(tags):
     """Flags that hold for the whole way (barriers are per node, added per edge)."""
@@ -90,12 +180,33 @@ def way_flags(tags):
     return f
 
 def check():
+    from shapely import Point
+    roof = outline([[(0,0),(8,0),(8,8),(0,8),(0,0)], [(2,2),(6,2),(6,6),(2,6),(2,2)]])
+    assert roof.contains(Point(1,1)) and not roof.contains(Point(4,4))
     assert way_flags({"highway": "footway"}) == FOOTWAY
     assert way_flags({"highway": "footway", "bicycle": "designated"}) == 0, "a shared path is not a footpath"
     assert way_flags({"highway": "footway", "footway": "crossing"}) == 0, "a road crossing is not a footpath"
     assert way_flags({"highway": "cycleway", "width": "1.0 m", "lit": "yes"}) == NARROW | LIT
     assert way_flags({"highway": "path", "width": "2", "lit": "no"}) == UNLIT
     assert way_flags({"highway": "residential", "width": "wide"}) == 0, "an unreadable width is ignored"
+    # LTA: the closer layer decides; OSM's bicycle permission beats an LTA footpath.
+    assert lta_flags(FOOTWAY, 1, 0.5, None) == LTA_CYCLING, "an OSM footway along an LTA cycling path"
+    assert lta_flags(FOOTWAY | MAYFOOT, 1, 1.5, 0.4) == FOOTWAY | MAYFOOT, "a footway nearer the footpath beside it"
+    assert lta_flags(0, 0, 1.5, 0.4) == LTA_CYCLING, "a cycleway between LTA's two lines of a shared path"
+    assert lta_flags(MAYFOOT, 1, None, 0.5) == MAYFOOT | FOOTWAY, "an OSM path along an LTA footpath"
+    assert lta_flags(0, 0, None, 0.5) == 0, "an OSM cycleway or signed path stays rideable"
+    assert lta_flags(LIT, 1, None, None) == LIT
+    sunday = {"highway": "cycleway", "bicycle:conditional": "designated @ (Su 05:00-11:00)"}
+    assert not rideable(sunday)
+    assert rideable(dict(sunday, bicycle="yes"))
+    assert not rideable(dict(sunday, bicycle="no"))
+    assert oneway({"junction": "roundabout"}, 3) == "yes"
+    assert oneway({"junction": "roundabout", "oneway": "no"}, 3) == "no"
+    assert oneway({"junction": "circular"}, 3) == "no"
+    assert oneway({"oneway": "yes"}, 0) == "yes"
+    assert oneway({"oneway": "-1"}, 0) == "-1"
+    assert oneway({"oneway": "yes", "oneway:bicycle": "no"}, 0) == "no"
+    assert oneway({"oneway": "yes"}, 1) == "no"
     assert walkable({"highway": "steps"})
     assert walkable({"highway": "footway", "bicycle": "no"})
     assert not walkable({"highway": "motorway"})
@@ -109,27 +220,44 @@ def check():
     assert sorted((a, b) for a, b, *_ in edges) == [(0, 1), (1, 0)]
     print("roads.py checks pass")
 
+# Keep material in the upper bits during the graph build and split it off at export.
+# 0 is unmapped. Codes match RouteSurface in RoutePathBreakdown.swift.
+SURFACE = {
+    "asphalt": 1, "concrete": 2, "concrete:plates": 2, "concrete:lanes": 2,
+    "paving_stones": 3, "bricks": 3, "tiles": 3, "sett": 3, "cobblestone": 3,
+    "paved": 4, "wood": 5, "gravel": 6, "fine_gravel": 6, "compacted": 6,
+    "dirt": 7, "earth": 7, "ground": 7, "sand": 7, "mud": 7, "grass": 7, "unpaved": 7,
+}
+
 def main():
     if sys.argv[1] == "--check": return check()
     L = pickle.load(open(sys.argv[1], "rb"))
+    dm = sys.argv[sys.argv.index("--datamall") + 1] if "--datamall" in sys.argv else None
     barriers = L["barriers"]
     ways = []
     for tags, pts, refs in L["roads"]:
         if not rideable(tags): continue
         c = CLASS[tags["highway"]]
-        ow = tags.get("oneway", "no")
-        if c < 2 or tags.get("oneway:bicycle") == "no": ow = "no"
-        ways.append((c, ow, pts, refs, way_flags(tags)))
+        ow = oneway(tags, c)
+        may_foot = MAYFOOT if c == 1 and tags.get("bicycle") not in ("yes", "designated") else 0
+        ways.append((c, ow, pts, refs, way_flags(tags) | may_foot | (SURFACE.get(tags.get("surface"), 0) << 8)))
 
     kept, edges, sizes = build_graph(ways, barriers)
-    write_graph(OUT, kept, edges)
-    for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT)):
+    if dm:
+        edges = lta_paths(kept, edges, dm)
+    edges = sorted((a, b, d, c, f & ~MAYFOOT) for a, b, d, c, f in edges)   # the same order as without MAYFOOT
+    if dm: mark_covered(kept, edges, dm, ROAD_COVERED)
+    surfaces = bytes(f >> 8 for *_, f in edges)
+    print(f"  Mapped surfaces: {len(surfaces)-surfaces.count(0)} directed edges")
+    write_graph(OUT, kept, edges, surfaces)
+    for name, bit in (("footpath", FOOTWAY), ("barrier", BARRIER), ("narrow", NARROW), ("lit", LIT), ("unlit", UNLIT), ("LTA cycling", LTA_CYCLING)):
         print(f"  {name}: {sum(1 for e in edges if e[4] & bit)} edges")
     print(f"{len(kept)} nodes, {len(edges)} directed edges, {len(sizes)} components (largest {max(sizes)}), {os.path.getsize(OUT)} bytes")
 
     walk = [(1 if tags["highway"] == "steps" else CLASS[tags["highway"]], "no", pts, refs, 0)
             for tags, pts, refs in L["roads"] if walkable(tags)]
     kept, edges, sizes = build_graph(walk, set())
+    if dm: mark_covered(kept, edges, dm, WALK_COVERED)
     write_graph(WALK_OUT, kept, edges)
     print(f"walk: {len(kept)} nodes, {len(edges)} directed edges, {os.path.getsize(WALK_OUT)} bytes")
 
@@ -180,7 +308,7 @@ def build_graph(ways, barriers, min_component=MIN_COMPONENT):
     edges = sorted((remap[a], remap[b], d, c, f) for a, b, d, c, f in edges if alive[a] and alive[b])
     return kept, edges, sizes
 
-def write_graph(path, kept, edges):
+def write_graph(path, kept, edges, surfaces=None):
     n, m = len(kept), len(edges)
     first = [0] * (n + 1)
     for a, *_ in edges: first[a + 1] += 1
@@ -193,7 +321,8 @@ def write_graph(path, kept, edges):
         f.write(struct.pack(f"<{m}I", *[e[1] for e in edges]))
         f.write(struct.pack(f"<{m}H", *[e[2] for e in edges]))
         f.write(struct.pack(f"<{m}B", *[e[3] for e in edges]))
-        f.write(struct.pack(f"<{m}B", *[e[4] for e in edges]))
+        f.write(bytes(e[4] & 255 for e in edges))
+        if surfaces is not None: f.write(b"SRF1" + surfaces)
 
 if __name__ == "__main__":
     main()

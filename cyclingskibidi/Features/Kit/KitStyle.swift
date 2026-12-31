@@ -48,7 +48,8 @@ extension View {
     func kitCard(_ fill: Color = KitColor.paper, shadow: Bool = false, padding: CGFloat = 14) -> some View {
         self.padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(fill)
+            // As a view: `.background(fill)` would run on under the home indicator and round itself inside a rounded card.
+            .background { fill }
             .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
             .background(alignment: .topLeading) { if shadow { KitColor.shadow.offset(x: 3, y: 3) } }
     }
@@ -108,8 +109,12 @@ struct MapTopBar<Trailing: View>: View {
             Spacer(minLength: 0)
             trailing.frame(minWidth: 48, minHeight: 48)
         }
+        .fixedSize(horizontal: false, vertical: true)   // an empty trailing side must not stretch the bar down the map
         .foregroundStyle(.primary)
         .padding(.horizontal, 16)
+        // Like the system's bars: capped, with a long press showing it large.
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .accessibilityShowsLargeContentViewer()
     }
 }
 
@@ -124,6 +129,61 @@ extension View {
     @ViewBuilder func mapGlass<S: Shape>(_ shape: S) -> some View {
         if #available(iOS 26, *) { glassEffect(.regular.interactive(), in: shape) }
         else { background(.thinMaterial, in: shape) }
+    }
+}
+
+extension View {
+    /// The sheet over a full-screen map. An iPhone on its side has no height for one (iOS would cover
+    /// the whole map with it), so there it's a panel on the left and the map keeps the rest.
+    func mapPanel<Panel: View>(isPresented: Binding<Bool>, onDismiss: @escaping () -> Void = {},
+                               @ViewBuilder panel: @escaping () -> Panel) -> some View {
+        modifier(MapPanel(isPresented: isPresented, onDismiss: onDismiss, panel: panel))
+    }
+}
+
+/// For sheets the rider can't swipe away: `isPresented` is read, never written.
+private struct MapPanel<Panel: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let onDismiss: () -> Void
+    @ViewBuilder let panel: () -> Panel
+    @Environment(\.verticalSizeClass) private var height
+    private var sideways: Bool { height == .compact }
+    /// What the sheet is told. iOS loses a "close" asked for while the sheet is still sliding up and
+    /// leaves it stuck open over the whole screen, so a close waits until the sheet is up.
+    @State private var presented = false
+    @State private var opened = false
+
+    func body(content: Content) -> some View {
+        let wanted = isPresented && !sideways
+        content
+            .task(id: wanted) {
+                let giveUp = Date.now.addingTimeInterval(5)   // the sheet never arrived
+                while !wanted, presented, !opened, Date.now < giveUp {
+                    do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                }
+                presented = wanted
+            }
+            .safeAreaInset(edge: .leading, spacing: 0) {
+                if sideways && isPresented {
+                    panel().frame(width: 340).frame(maxHeight: .infinity)
+                        .background(KitColor.paper, ignoresSafeAreaEdges: .all)
+                }
+            }
+            // Only code closes these sheets (no swipe), so iOS's own "closed" on a turn of the phone isn't written back.
+            .sheet(isPresented: Binding(get: { presented }, set: { _ in }),
+                   onDismiss: { opened = false; onDismiss() }) { panel().background(DidAppear { opened = true }) }
+            .onChange(of: isPresented) { if sideways && !isPresented { onDismiss() } }
+    }
+}
+
+/// Tells when the screen it's on has finished arriving; SwiftUI's `onAppear` comes at the start of the slide.
+private struct DidAppear: UIViewControllerRepresentable {
+    let action: () -> Void
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+    func updateUIViewController(_ c: Controller, context: Context) { c.action = action }
+    final class Controller: UIViewController {
+        var action: () -> Void = {}
+        override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); action() }
     }
 }
 
@@ -194,8 +254,10 @@ struct KitButtonLabel: View {
         .contentShape(Rectangle())
         // Sage and terracotta are light fills: their ink stays dark in both themes (AA).
         .environment(\.colorScheme, filled ? .light : colorScheme)
+        .opacity(isEnabled ? 1 : 0.5)
     }
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
 }
 
 /// The label chip ("KIT · NO BIKES"): pixel icon, small caps, 2 pt ink border.

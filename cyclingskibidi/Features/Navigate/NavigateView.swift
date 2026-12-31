@@ -11,21 +11,26 @@
 import SwiftUI
 import SwiftData
 import MapKit
-import AudioToolbox
 import UserNotifications
 import Combine
 
 struct NavigateView: View {
-    let route: Route
-
     @Environment(Trip.self) private var trip
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var sideways: Bool { verticalSizeClass == .compact }
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
 
-    @State private var focus: MapFocus? = .user(heading: true)
+    @State private var focus: MapFocus?
     /// The camera rides along (tilted, ahead of you, zoom by speed) until the rider pans; Recenter resumes.
     @State private var following = true
+    @State private var recenterAt: Date?
+    @State private var lastCameraPosition: CLLocationCoordinate2D?
+    @AppStorage(AppSettings.autoRecenter) private var autoRecenter = true
+    @AppStorage(AppSettings.batterySaver) private var batterySaver = false
     /// Which figures the ride box shows (Settings → During a ride).
     @AppStorage(RideStat.storageKey) private var rideStats = ""
     @State private var detent: PresentationDetent = .height(190)
@@ -36,6 +41,8 @@ struct NavigateView: View {
     /// A sight the rider tapped on the map: its full brief in a Kit card. (Passing one goes in the banner.)
     @State private var tappedSight: Sight?
     @State private var confirmEnd = false
+    /// End ride tapped: the panel closes, then the ride screen asks. A question on the panel would go when the phone turns.
+    @State private var ending = false
     /// "Sunset: lights on" in the banner for 8 s, once per ride.
     @State private var sunsetBanner = false
 
@@ -43,7 +50,14 @@ struct NavigateView: View {
 
     var body: some View {
         Group {
-            if let ride = trip.finished {
+            if trip.saveFailed {
+                VStack {
+                    Text("Couldn’t save your ride.")
+                    KitButton(title: "Try again", style: .primary) { trip.save(in: context) }
+                    KitButton(title: "Keep it for later") { trip.keepForLater(in: context) }
+                }
+                .interactiveDismissDisabled()
+            } else if let ride = trip.finished {
                 // Only dismiss here: clearing the trip now would show the ride screen again for a
                 // frame, which started a new ride and spoke the first direction. ContentView clears it.
                 FinishedView(ride: ride, kitNote: recorder.kitSummary) { dismiss() }
@@ -59,37 +73,45 @@ struct NavigateView: View {
     /// Collapsed nav-sheet detent. The side buttons clear this plus the home-
     /// indicator inset the sheet sits on, so the bottom one isn't tucked under it.
     private static let collapsedSheet: CGFloat = 190
+    /// What the sheet covers at the bottom: nothing on its side, where it's a panel on the left.
+    private var sheetHeight: CGFloat { sideways ? 0 : Self.collapsedSheet }
 
     private var navigating: some View {
         GeometryReader { geo in
+            let clearance = geo.safeAreaInsets.bottom + sheetHeight + 12
             ZStack(alignment: .top) {
-                map
-                GuidanceBanner(step: recorder.currentStep,
-                               distance: recorder.distanceToManeuver,
-                               offRoute: recorder.offRoute,
-                               rerouting: recorder.rerouting,
-                               message: bannerMessage,
-                               onStop: {
-                                   if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: true) }
-                                   recorder.passingSight = nil
-                                   // Stopping is a break: pause the clock and show Resume.
-                                   recorder.pause()
-                                   detent = .fraction(0.5)
-                               },
-                               onSkip: { if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: false) }; recorder.passingSight = nil },
-                               onDismiss: { recorder.dismissRerouteFailure(); recorder.dismissKitNote() },
-                               onTimeout: { recorder.passingSight = nil })
-                .padding(.horizontal, 12)
+                map.ignoresSafeArea(edges: showSheet && !ending ? [.top, .trailing] : [.top, .horizontal])   // beside the side panel, if it's there
+                if dynamicTypeSize.isAccessibilitySize {
+                    // Leave room below the scrollable guidance for the map and its buttons.
+                    VStack(alignment: .trailing, spacing: 10) {
+                        ScrollView { guidance }
+                            .scrollBounceBehavior(.basedOnSize)
+                            .frame(maxHeight: max(0, geo.size.height - sheetHeight) / 2)
+                        if bannerMessage?.kind == .passing {
+                            HStack(spacing: 8) {
+                                KitButton(title: "Stop here", style: .primary, action: stopHere)
+                                KitButton(title: "Skip", action: skip)
+                            }
+                            .lineLimit(1).minimumScaleFactor(0.5)
+                            .padding(.horizontal, 12)
+                        }
+                        Spacer(minLength: 0)
+                        sideButtons
+                    }
+                    .padding(.bottom, clearance)
+                } else {
+                    guidance
+                }
             }
             .overlay(alignment: .bottomTrailing) {
-                sideButtons.padding(.bottom, geo.safeAreaInsets.bottom + Self.collapsedSheet + 12)
+                if !dynamicTypeSize.isAccessibilitySize { sideButtons.padding(.bottom, clearance) }
             }
             .overlay { tappedSightCard }
-            .overlay(alignment: .bottom) { parkCard.padding(.bottom, geo.safeAreaInsets.bottom + Self.collapsedSheet + 12) }
+            .overlay(alignment: .bottom) { parkCard.padding(.bottom, clearance) }
             .overlay { arrivedCard }
+            .overlay(alignment: .bottom) { if placing { placementBar } }   // under the takeovers, or it covers their buttons
             .overlay { kitAlarm }
             .overlay { fallOverlay }
-            .overlay(alignment: .bottom) { if placing { placementBar } }
             .animation(.default, value: recorder.passingSight?.id)
             .animation(.default, value: tappedSight?.id)
             .animation(.default, value: placing)
@@ -102,32 +124,47 @@ struct NavigateView: View {
             .ignoresSafeArea(edges: .bottom)
         }
         .onAppear(perform: begin)
-        // Kit's answer appears with Kit's face, is read to VoiceOver, then gives the banner back.
-        .onChange(of: recorder.kitNote) { _, note in
-            guard let note else { return }
+        // Wait for Kit's turn in the banner, including after a full-screen warning.
+        .task(id: visibleKitNote) {
+            guard let note = visibleKitNote else { return }
             UIAccessibility.post(notification: .announcement, argument: note)
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(BannerMessage.passingSeconds))
-                if recorder.kitNote == note { recorder.dismissKitNote() }
-            }
+            try? await Task.sleep(for: .seconds(BannerMessage.passingSeconds))
+            if !Task.isCancelled, recorder.kitNote == note { recorder.dismissKitNote() }
+        }
+        // The banner shows it; VoiceOver hears it once per approach.
+        .onChange(of: recorder.crossingAnnouncementID) {
+            guard let c = recorder.crossingAhead else { return }
+            UIAccessibility.post(notification: .announcement, argument: "\(c.title) \(c.detail)")
+        }
+        .onChange(of: recorder.wrongWay) {
+            if recorder.wrongWay { UIAccessibility.post(notification: .announcement, argument: GuidanceBanner.turnRound) }
         }
         // A ride keeps the screen awake, so the HELP screen is there when someone picks the phone up.
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: recorder.fallPhase) { _, phase in
             guard phase != .none else { return }
-            pending = nil; placing = false   // the takeover must not sit under the obstacle form
-            if case .ringing = phase { postHelpNotification() }
+            pending = nil; placing = false; confirmEnd = false; ending = false   // the takeover must not sit under a form or question
+            showSheet = true   // placing had put the panel away; it's back after "I'm OK"
+        }
+        .onChange(of: recorder.alarm?.key) { _, key in
+            if key != nil { pending = nil; confirmEnd = false; ending = false }   // nor a warning under the form or "End this ride?"
         }
         // The countdown's deadline lives on the recorder; the view just ticks it.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
             recorder.tickFall()
+            if autoRecenter, !following, let deadline = recenterAt, Date.now >= deadline,
+               recorder.phase == .running, !placing, pending == nil, tappedSight == nil,
+               recorder.alarm == nil, recorder.fallPhase == .none, sideways || detent == .height(190) {
+                recenter()
+            }
         }
         // Every marked hazard warns on approach, whatever route is being ridden.
         .onChange(of: obstacles, initial: true) { recorder.hazards = obstacles.filter(\.isActive) }
-        .sheet(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
-            get: { showSheet && recorder.alarm == nil && recorder.fallPhase == .none },
-            set: { if recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } })) {
-            navSheet
+        .mapPanel(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
+            get: { showSheet && !ending && !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none },
+            set: { if !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } }),
+                  onDismiss: { if ending { confirmEnd = true } }) {
+            Group { if sideways { ScrollView { navSheet } } else { navSheet } }
                 // The 190 pt detent can't grow, so its numbers stop at AX1 and shrink rather than truncate.
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .minimumScaleFactor(0.6)
@@ -142,6 +179,13 @@ struct NavigateView: View {
             ObstacleReportView(coordinate: item.coordinate, onSaveClosed: { recorder.rerouteAround(closed: $0) })
                 .presentationDetents([.medium])
         }
+        .alert("End this ride?", isPresented: $confirmEnd) {
+            Button("End ride", role: .destructive, action: end)
+            Button("Keep riding", role: .cancel) {}
+        } message: {
+            Text(recorder.wentNowhere ? "You haven't moved, so there's no ride to save." : "Your ride is saved to your stats.")
+        }
+        .onChange(of: confirmEnd) { if !confirmEnd { ending = false } }
         .alert("Location is off", isPresented: .constant(recorder.authorizationDenied)) {
             Button("Open Settings") {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -152,11 +196,64 @@ struct NavigateView: View {
         }
     }
 
+    private var guidance: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let message = bannerMessage
+            // Show the pass-by separately so the banner never starts its countdown at large sizes.
+            let persistent = dynamicTypeSize.isAccessibilitySize && message?.kind == .passing
+            if persistent, let message {
+                KitBubble(label: message.label, text: message.text, mood: message.mood)
+            }
+            GuidanceBanner(step: recorder.currentStep,
+                           distance: recorder.distanceToManeuver,
+                           offRoute: recorder.offRoute,
+                           rerouting: recorder.rerouting,
+                           wrongWay: recorder.wrongWay,
+                           approachingRoute: recorder.approachingRoute,
+                           message: persistent ? nil : message,
+                           onStop: stopHere, onSkip: skip,
+                           onDismiss: {
+                               if message?.kind == .failure { recorder.dismissRerouteFailure() }
+                               else { recorder.dismissKitNote() }
+                           },
+                           onTimeout: { if !Task.isCancelled { recorder.passingSight = nil } },
+                           onReroute: recorder.canReroute ? { recorder.rerouteNow() } : nil)
+            RideStatusView(recorder: recorder, batterySaver: batterySaver)
+            if message == nil && !placing && !recorder.autoPaused && !recorder.approachingRoute {
+                UpcomingClimbView(recorder: recorder)
+                    .environment(\.climbRouteLine, line)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, sideways ? 12 : 0)   // no status bar to sit under
+    }
+
+    private func stopHere() {
+        if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: true) }
+        recorder.passingSight = nil
+        // Stopping is a break: pause the clock and show Resume.
+        recorder.pause()
+        detent = .fraction(0.5)
+    }
+
+    private func skip() {
+        if let s = recorder.passingSight { recorder.kitVerdict(s, stopped: false) }
+        recorder.passingSight = nil
+    }
+
+    private var visibleKitNote: String? {
+        guard scenePhase == .active, recorder.alarm == nil, recorder.fallPhase == .none, sideways || detent != .large,
+              pending == nil, !recorder.arrived else { return nil }
+        return bannerMessage?.kitAnswer
+    }
+
     /// The one Kit message in the guidance banner (Figma v3 · 04, 05, 14, 16).
     private var bannerMessage: BannerMessage? {
         BannerMessage.pick(failure: recorder.rerouteFailure, blocked: recorder.rerouteBlockedReason,
                            walking: recorder.walkingThrough,
+                           buzz: AppSettings.flag(AppSettings.warnBeep),
                            hazard: recorder.alarm == nil ? recorder.nearHazard : nil,   // the takeover replaces it
+                           crossing: recorder.crossingAhead,
                            sunset: sunsetBanner,
                            passing: recorder.passingSight,
                            kit: recorder.kitNote)
@@ -165,7 +262,7 @@ struct NavigateView: View {
     /// Park and walk: at the parking, where to lock up and the walk on (Kit, voice says it once).
     @ViewBuilder
     private var parkCard: some View {
-        if recorder.atParking, let leg = recorder.walkLeg, recorder.alarm == nil, recorder.fallPhase == .none {
+        if !placing, recorder.atParking, let leg = recorder.walkLeg, recorder.alarm == nil, recorder.fallPhase == .none {
             KitBubble(label: "Kit · park here", text: "\(leg.parkLine)\n\(leg.walkLine)") {
                 KitButton(title: "Start walking", icon: "kit-icon-play", style: .primary) {
                     recorder.startWalking()
@@ -181,10 +278,10 @@ struct NavigateView: View {
     /// At the door: the trip is done. Done saves the ride (ridden part only) as End ride does.
     @ViewBuilder
     private var arrivedCard: some View {
-        if recorder.arrived, let leg = recorder.walkLeg {
+        if let message = recorder.arrivalMessage {
             ZStack {
                 Color.black.opacity(0.25).ignoresSafeArea()
-                KitBubble(label: "Kit", text: "You've arrived at \(leg.destinationName)") {
+                KitBubble(label: "Kit", text: message) {
                     KitButton(title: "Done", icon: "kit-icon-check", style: .primary, action: end)
                 }
                 .padding(.horizontal, 20)
@@ -217,11 +314,12 @@ struct NavigateView: View {
                              if case .noBikes = alarm.kind {
                                  recorder.dismissAlarm()
                                  following = false
+                                 recenterAt = nil
                                  focus = .region(MKCoordinateRegion(center: alarm.coordinate.cl, latitudinalMeters: 400, longitudinalMeters: 400))
                              } else { recorder.alarmSecondary() }
                          },
                          onNotThere: { recorder.silenceAlarm() })
-                .id(alarm.key)   // a new alarm replays its haptic and tone
+                .id(alarm.key)   // a new alarm replays its haptic
                 .transition(.opacity)
         }
     }
@@ -236,6 +334,7 @@ struct NavigateView: View {
                          onRingNow: { recorder.ringNow() })
                 .transition(.opacity)
         case .ringing(let since):
+            let helpSpot = recorder.helpSpot
             HelpAlarmView(since: since, place: helpSpot.place, kmAlong: recorder.distance / 1000,
                           coordinate: helpSpot.coordinate, onStop: { recorder.stopHelp() })
                 .transition(.opacity)
@@ -244,24 +343,17 @@ struct NavigateView: View {
         }
     }
 
-    /// The place named on the HELP screen: the closest sight within 300 m, or a generic
-    /// connector. The coordinates are always the rider's own raw fix: that's where help goes.
-    private var helpSpot: (place: String, coordinate: CLLocationCoordinate2D?) {
-        guard let rider = recorder.location ?? recorder.snapped else { return ("Park connector", nil) }
-        let nearest = recorder.sights
-            .map { ($0, Geo.distance(rider, $0.coordinate)) }
-            .filter { $0.1 <= 300 }
-            .min { $0.1 < $1.1 }?.0
-        return (nearest?.name ?? "Park connector", rider)
-    }
-
     private var map: some View {
         // Only taps while placing do anything; pan/zoom are untouched.
         OfflineMap(lines: [MapLine(coords: line, color: .systemBlue, width: 7)],
                    pins: mapPins, focus: focus, showsUser: true,
                    onTap: { coord in if placing { place(at: coord) } },
-                   onUserMove: { following = false }, night: recorder.isDark)
-            .onChange(of: recorder.snapped.map { "\($0.latitude),\($0.longitude)" }) { follow() }
+                   onUserMove: { following = false; recenterAt = nil },
+                   onMoveFinished: { recenterAt = Date.now.addingTimeInterval(12) },
+                   rotates: true, night: recorder.isDark)
+            .onChange(of: recorder.snapped.map { Coord($0) }) { _, point in
+                if point != nil { follow(force: false) }
+            }
     }
 
     private var mapPins: [MapPin] {
@@ -282,21 +374,24 @@ struct NavigateView: View {
         }
         pins += recorder.sights.map { sight in
             MapPin(id: sight.id.uuidString, coordinate: sight.coordinate, title: sight.name,
-                   look: .view(AnyView(SightBadge(sight: sight))), onTap: { tappedSight = sight })
+                   look: .view(AnyView(SightBadge(sight: sight))), onTap: placing ? nil : { tappedSight = sight })
         }
         return pins
     }
 
     /// Map controls (Kit, Figma 217:340): square icon buttons; hazards are caution gold.
     private var sideButtons: some View {
-        VStack(spacing: 10) {
-            KitIconButton(icon: "kit-icon-hazard", label: "Mark obstacle", caution: true, size: 52) {
-                placing = true
-                showSheet = false
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(HStackLayout(spacing: 10)) : AnyLayout(VStackLayout(spacing: 10))
+        return layout {
+            if recorder.stage == .riding {
+                KitIconButton(icon: "kit-icon-hazard", label: "Mark obstacle", caution: true, size: 52) {
+                    placing = true
+                    showSheet = false
+                }
             }
             KitIconButton(icon: "kit-icon-locate", label: "Recenter map", size: 52) {
-                following = true
-                if recorder.snapped == nil { focus = .user(heading: true) } else { follow() }
+                recenter()
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -317,6 +412,7 @@ struct NavigateView: View {
         .foregroundStyle(KitColor.ink)
         .kitCard(shadow: true, padding: 12)
         .padding(.horizontal, 16)
+        .padding(.trailing, sideways ? 60 : 0)   // beside the map buttons, which sit this low sideways
         .padding(.bottom, 24)
     }
 
@@ -331,14 +427,28 @@ struct NavigateView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 18)
 
-            if detent != .height(190) {
+            if recorder.plannedBike == .rental, recorder.stage == .riding {
+                // Pickup is over once navigation starts. Give the timer and controls first claim on space.
+                ViewThatFits(in: .vertical) {
+                    Text("Includes \(Fmt.duration(recorder.plannedBike.parkBikeSeconds)) to park your rental bike.")
+                        .font(.footnote)
+                        .foregroundStyle(KitColor.ink)
+                        .padding(.horizontal, 8)
+                        .background(KitColor.paper)   // the sheet is glass: a dark map would show through behind it
+                        .padding(.top, 4)
+                    Color.clear.frame(height: 0)
+                }
+                .layoutPriority(detent == .large ? 0 : -1)
+            }
+
+            if sideways || detent != .height(190) {
                 controls.padding(.top, 18)
             }
-            if detent == .large {
+            if sideways || detent == .large {
                 Divider().padding(.top, 12)
-                turnList
+                if sideways { turns } else { ScrollView { turns } }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 0).layoutPriority(-2)
         }
     }
 
@@ -362,18 +472,22 @@ struct NavigateView: View {
                     }
                 }
                 // A hold, so a bump or a wet glove can't end the ride.
-                KitButton(title: "End ride", icon: "kit-icon-stop", style: .destructive) { confirmEnd = true }
-                    .confirmationDialog("End this ride?", isPresented: $confirmEnd, titleVisibility: .visible) {
-                        Button("End ride", role: .destructive, action: end)
-                        Button("Keep riding", role: .cancel) {}
-                    } message: { Text("Your ride is saved to your stats.") }
+                KitButton(title: "End ride", icon: "kit-icon-stop", style: .destructive) { ending = true }
             }
-            // Answered from the bundled places, then ridden to as the next stop.
-            HStack(spacing: 12) {
-                KitButton(title: "Nearest water", style: .tertiary) { recorder.rideToNearest("drinkingWater", called: "water") }
-                KitButton(title: "Nearest toilet", style: .tertiary) { recorder.rideToNearest("toilets", called: "toilet") }
+            if recorder.stage == .riding {
+                // Answered from the bundled places, then ridden to as the next stop.
+                HStack(spacing: 12) {
+                    KitButton(title: "Nearest water", style: .tertiary) {
+                        detent = .height(190)
+                        recorder.rideToNearest("drinkingWater", called: "water")
+                    }
+                    KitButton(title: "Nearest toilet", style: .tertiary) {
+                        detent = .height(190)
+                        recorder.rideToNearest("toilets", called: "toilet")
+                    }
+                }
+                .disabled(recorder.rerouting)
             }
-            .disabled(recorder.rerouting)
             #if DEBUG
             KitButton(title: "Simulate fall", icon: "kit-icon-hazard", style: .tertiary) { recorder.fallDetected() }
             #endif
@@ -382,24 +496,42 @@ struct NavigateView: View {
         .padding(.bottom, 12)
     }
 
-    private var turnList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                ForEach(recorder.upcomingSteps) { step in
-                    StepRow(step: step,
-                            distanceLabel: Fmt.km(max(0, step.maneuverOffset - recorder.distanceAlong)))
-                }
+    private var turns: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(recorder.upcomingSteps) { step in
+                StepRow(step: step,
+                        distanceLabel: Fmt.km(max(0, step.maneuverOffset - recorder.distanceAlong)))
             }
-            .padding(20)
         }
+        .padding(20)
     }
 
     // MARK: Actions
 
+    private func recenter() {
+        following = true
+        recenterAt = nil
+        follow()
+    }
+
     /// Point the ride camera at the rider's next stretch.
-    private func follow() {
-        guard following, let at = recorder.snapped else { return }
-        let cam = Self.rideCamera(at: at, course: recorder.course, speed: recorder.speed, toTurn: recorder.distanceToManeuver)
+    private func follow(force: Bool = true) {
+        guard following, !placing else { return }
+        guard let at = recorder.snapped else {
+            // Keep the departure visible while GPS is warming up or unavailable.
+            guard let start = line.first else { return }
+            let next = line.first { Geo.distance(start, $0) >= 12 }
+            let heading = next.map { Geo.bearing(from: start, to: $0) } ?? 0
+            focus = .camera(center: start, heading: batterySaver ? 0 : heading, distance: 950, pitch: batterySaver ? 0 : 20)
+            return
+        }
+        if batterySaver {
+            if !force, let previous = lastCameraPosition, Geo.distance(previous, at) < 25 { return }
+            lastCameraPosition = at
+            focus = .camera(center: at, heading: 0, distance: 950, pitch: 0)
+            return
+        }
+        let cam = Self.rideCamera(at: at, course: recorder.course, speed: recorder.rollingSpeed, toTurn: recorder.distanceToManeuver)
         focus = .camera(center: cam.center, heading: recorder.course, distance: cam.distance, pitch: cam.pitch)
     }
 
@@ -407,12 +539,14 @@ struct NavigateView: View {
     /// rider sits low on screen with the way forward above them.
     nonisolated static func rideCamera(at p: CLLocationCoordinate2D, course: Double, speed: Double, toTurn: Double)
         -> (center: CLLocationCoordinate2D, distance: Double, pitch: Double) {
-        let near = toTurn > 0 && toTurn < 120
-        let distance = near ? 350 : min(max(450 + speed * 60, 450), 1000)   // ~700 m at 15 km/h
-        let ahead = distance * 0.2, b = course * .pi / 180
+        // Ease in over the approach instead of jumping at a single GPS threshold.
+        let approach = toTurn > 0 ? min(1, max(0, (180 - toTurn) / 100)) : 0
+        let cruise = min(max(740 + speed * 48, 740), 1250)
+        let distance = cruise + (610 - cruise) * approach
+        let ahead = distance * 0.085, b = course * .pi / 180
         let center = CLLocationCoordinate2D(latitude: p.latitude + ahead * cos(b) / 111_320,
                                             longitude: p.longitude + ahead * sin(b) / (111_320 * cos(p.latitude * .pi / 180)))
-        return (center, distance, near ? 35 : 50)
+        return (center, distance, 42 - 12 * approach)
     }
 
     static func selfCheckCamera() {
@@ -420,26 +554,33 @@ struct NavigateView: View {
         let slow = rideCamera(at: p, course: 0, speed: 2, toTurn: 500), fast = rideCamera(at: p, course: 0, speed: 8, toTurn: 500)
         assert(fast.distance > slow.distance, "faster shows more road")
         assert(rideCamera(at: p, course: 0, speed: 8, toTurn: 80).distance < fast.distance, "a close turn zooms in")
+        let before = rideCamera(at: p, course: 0, speed: 8, toTurn: 121)
+        let after = rideCamera(at: p, course: 0, speed: 8, toTurn: 119)
+        assert(abs(before.distance - after.distance) < 14, "GPS jitter must not jump the zoom")
         assert(slow.center.latitude > p.latitude, "looks ahead northward at course 0")
         assert(rideCamera(at: p, course: 90, speed: 2, toTurn: 500).center.longitude > p.longitude, "looks ahead east at course 90")
     }
 
     private func begin() {
-        guard trip.finished == nil, recorder.phase == .idle else { return }   // never restart a ride that's over
-        line = route.polyline.coordinates
+        guard trip.finished == nil else { return }
+        line = recorder.currentLine
+        follow()
         recorder.onReroute = { plan in line = plan.polyline.coordinates }
         recorder.onWalkLine = { line = $0.coordinates }
-        recorder.onAlarmWarn = { _ in   // first warning: a tap and a short tone, no takeover yet
+        recorder.onWalkExit = {
+            guard AppSettings.flag(AppSettings.warnBeep) else { return }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
+        recorder.onAlarmWarn = { _ in
             guard AppSettings.flag(AppSettings.warnBeep) else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            AudioServicesPlayAlertSound(SystemSoundID(1005))
         }
         recorder.onSunset = {
             sunsetBanner = true
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             Task { try? await Task.sleep(for: .seconds(8)); sunsetBanner = false }
         }
-        recorder.start()
+        if recorder.phase == .idle { recorder.start() }
         UIApplication.shared.isIdleTimerDisabled = true
         var askNotifications = (RiderProfile.decode(UserDefaults.standard.string(forKey: RiderProfile.storageKey) ?? "") ?? RiderProfile()).fallSensitivity != .off
         #if DEBUG
@@ -448,17 +589,6 @@ struct NavigateView: View {
         if askNotifications {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
-    }
-
-    /// The lock screen shows where the rider is, for whoever finds a locked phone.
-    private func postHelpNotification() {
-        let content = UNMutableNotificationContent()
-        content.title = "HELP · 救命 · TOLONG · உதவி"
-        let coords = helpSpot.coordinate.map { String(format: "%.5f, %.5f", $0.latitude, $0.longitude) } ?? "location unavailable"
-        content.body = "A cyclist may have fallen near \(helpSpot.place) (\(coords)). Call 995. Don't move them."
-        content.sound = .default
-        content.interruptionLevel = .active
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "help", content: content, trigger: nil))
     }
 
     /// Snap the tapped point onto the displayed route and stage it for the form.
@@ -471,10 +601,7 @@ struct NavigateView: View {
     }
 
     private func end() {
-        let ride = recorder.finish()
-        context.insert(ride)
-        try? context.save()
-        trip.finished = ride
+        trip.end(in: context)
     }
 }
 
@@ -502,7 +629,11 @@ struct PassBySightCard: View {
                 }
                 .accessibilityLabel("Close")
             }
-            SightDetail(sight: sight, showsCategory: false)
+            // Scrolls when there's no height for all of it.
+            ViewThatFits(in: .vertical) {
+                SightDetail(sight: sight, showsCategory: false)
+                ScrollView { SightDetail(sight: sight, showsCategory: false).frame(maxWidth: .infinity, alignment: .leading) }
+            }
             if let onMore { KitButton(title: "Details", icon: "kit-icon-chevron", style: .tertiary, action: onMore) }
         }
         .foregroundStyle(KitColor.ink)
@@ -514,33 +645,39 @@ struct PassBySightCard: View {
 
 /// The Kit message that slides into the guidance banner. One at a time, most urgent first.
 nonisolated struct BannerMessage: Equatable {
-    enum Kind: Equatable { case failure, blocked, walking, hazard, kit, sunset, passing }
+    enum Kind: Equatable { case failure, blocked, walking, hazard, crossing, kit, sunset, passing }
     let kind: Kind
     let label: String
     let text: String
-    /// Replaces the distance row ("Rerouting", "Walk your bike").
+    /// Replaces the distance row for a blocked reroute.
     var headline: String? = nil
     /// Replaces the instruction line.
     var subtitle: String? = nil
+    var kitAnswer: String? { kind == .kit ? text : nil }
     var mood: KitAvatar.Mood { kind == .passing || kind == .sunset || kind == .kit ? .happy : .alarmed }
     /// Pass-bys hide on their own after this long (the pixel bar shows time left); warnings stay.
     static let passingSeconds = 8.0
 
-    static func pick(failure: String?, blocked: String?, walking: String?, hazard: HazardAlert?, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
-        if let failure { return .init(kind: .failure, label: "Kit · no way round", text: failure) }
+    static func pick(failure: String?, blocked: String?, walking: String?, buzz: Bool = false, hazard: HazardAlert?, crossing: KitAlarm? = nil, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
+        if let failure { return .init(kind: .failure, label: "Kit · sorry", text: failure) }   // the text says why: no way, no signal, none nearby
         if let blocked {
-            return .init(kind: .blocked, label: "Kit · keeping you off the expressway",
-                         text: "New routes only use roads and paths where bikes are allowed.",
-                         headline: "Rerouting", subtitle: blocked)
+            return .init(kind: .blocked, label: "Kit · no way round",
+                         text: "Bikes aren't allowed on the way round I found. I'll try again in 100 m.",
+                         headline: "Off route", subtitle: blocked)
         }
-        if let walking {
-            return .init(kind: .walking, label: "Kit · on foot",
-                         text: "No cycling here. Your moving time is paused; I'll buzz when you can ride again.",
-                         headline: "Walk your bike", subtitle: walking)
-        }
-        if let hazard {
+        if let hazard, walking == nil {
             let note = hazard.note.isEmpty ? "Slow down and go carefully." : hazard.note
             return .init(kind: .hazard, label: "Kit · \(hazard.kind.rawValue) in \(Fmt.km(hazard.distance))", text: note)
+        }
+        if let crossing {   // under the turn, which stays readable
+            // What it is goes in the label ("Busy crossing", "School zone"), so it's first at any text size.
+            let what = crossing.title.prefix { $0 != ":" }.replacing(" ahead", with: "")
+            let walk = walking == nil ? "" : "Walk your bike. "
+            return .init(kind: .crossing, label: "Kit · \(what) in \(Fmt.km(crossing.distance))", text: "\(walk)\(crossing.title.hasSuffix(".") ? crossing.title : crossing.title + ".") \(crossing.detail)")
+        }
+        if let walking {
+            return .init(kind: .walking, label: "Kit · \(walking)",
+                         text: buzz ? "Walk your bike. I'll buzz when you can ride again." : "Walk your bike.")
         }
         if let kit { return .init(kind: .kit, label: "Kit · found it", text: kit) }
         if sunset { return .init(kind: .sunset, label: "Kit · sunset", text: "Sunset: lights on, white at the front and red at the back.") }
@@ -557,39 +694,61 @@ nonisolated struct BannerMessage: Equatable {
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: nil) == nil, "nothing to say, no box")
         assert(pick(failure: "x", blocked: "y", walking: "z", hazard: hazard, passing: sight)?.kind == .failure, "a failed reroute wins")
         assert(pick(failure: nil, blocked: "y", walking: "z", hazard: hazard, passing: sight)?.kind == .blocked, "then the blocked reroute")
-        assert(pick(failure: nil, blocked: nil, walking: "Henderson Waves", hazard: hazard, passing: sight)?.headline == "Walk your bike")
+        let walk = pick(failure: nil, blocked: nil, walking: "Henderson Waves", hazard: hazard, passing: sight)
+        assert(walk?.text == "Walk your bike." && walk?.headline == nil && walk?.subtitle == nil,
+               "pushing keeps the turn and distance visible without promising a disabled buzz")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: sight)?.kind == .hazard, "a hazard beats a pass-by")
+        let crossing = KitAlarm(key: "x", kind: .crossing, title: "Busy crossing ahead: no lights", detail: "Slow down and look both ways.", distance: 50, coordinate: Coord(lat: 1.3, lon: 103.8))
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, crossing: crossing, passing: sight)?.kind == .hazard, "a marked hazard beats a crossing")
+        let c = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, crossing: crossing, sunset: true, passing: sight, kit: "x")
+        assert(c?.kind == .crossing && c?.text == "Busy crossing ahead: no lights. Slow down and look both ways.", "a crossing beats Kit's chat")
+        assert(c?.label == "Kit · Busy crossing in 50 m", "the label says what it is: \(c?.label ?? "")")
+        assert(c?.headline == nil && c?.subtitle == nil, "the next turn stays readable under a crossing")
+        let both = pick(failure: nil, blocked: nil, walking: "Footpath", hazard: nil, crossing: crossing, passing: nil)
+        assert(both?.text.contains("Walk your bike.") == true && both?.text.contains(crossing.detail) == true &&
+               both?.headline == nil && both?.subtitle == nil, "a crossing while pushing keeps both warnings under the turn")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: nil)?.text == "Slow down and go carefully.")
         let p = pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight)
         assert(p?.kind == .passing && p?.mood == .happy && p?.text == "Red bridge", "pass-by: happy Kit, the place's name")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, sunset: true, passing: sight)?.kind == .sunset, "sunset beats a pass-by")
         assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, sunset: true, passing: nil)?.kind == .hazard, "a hazard beats sunset")
-        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight, kit: "Nearest water: Tap, 40 metres.")?.kind == .kit, "Kit's answer beats a pass-by")
+        let answer = "Nearest water: Tap, 40 metres."
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: hazard, passing: sight, kit: answer)?.kitAnswer == nil, "a hazard delays the answer timer")
+        assert(pick(failure: nil, blocked: nil, walking: nil, hazard: nil, passing: sight, kit: answer)?.kitAnswer == answer, "the answer gets its turn before a pass-by")
     }
 }
 
 /// Kit/guidance banner (Figma 229:2405): native material with the turn, the instruction
 /// and, when Kit has something to say, Kit's message in the same card.
 struct GuidanceBanner: View {
+    static let turnRound = "Turn round when it's safe"
     let step: StoredStep?
     let distance: Double
     let offRoute: Bool
     let rerouting: Bool
+    let wrongWay: Bool
+    var approachingRoute = false
     var message: BannerMessage? = nil
     var onStop: () -> Void = {}
     var onSkip: () -> Void = {}
     var onDismiss: () -> Void = {}
     var onTimeout: () -> Void = {}
+    /// Shown as "Reroute from here"; nil hides it.
+    var onReroute: (() -> Void)? = nil
 
     private var headline: String {
         if let h = message?.headline { return h }
         if rerouting { return "Recalculating…" }
         if offRoute { return "Off route" }
+        if approachingRoute { return "Join the route" }
         return Fmt.km(distance)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if wrongWay {
+                Label(Self.turnRound, systemImage: "arrow.uturn.backward").font(.headline)
+            }
             HStack(spacing: 10) {
                 turnIcon.accessibilityHidden(true)
                 Text(headline).font(.system(.largeTitle, weight: .medium))
@@ -597,7 +756,7 @@ struct GuidanceBanner: View {
                 Spacer(minLength: 0)
             }
             .foregroundStyle((rerouting || offRoute) && message?.headline == nil ? Color.orange : Color.primary)
-            Text(message?.subtitle ?? step?.instruction ?? "Follow the route")
+            Text(message?.subtitle ?? (approachingRoute ? "Directions begin on the blue line." : step?.instruction ?? "Follow the route"))
                 .font(.body.weight(.medium))
             if let message {
                 KitBubble(label: message.label, text: message.text, mood: message.mood) {
@@ -618,6 +777,7 @@ struct GuidanceBanner: View {
                     PassByCountdown(onTimeout: onTimeout).id(message.text)   // a new place restarts the clock
                 }
             }
+            if let onReroute { KitButton(title: "Reroute from here", icon: "kit-icon-locate", style: .primary, action: onReroute) }
         }
         .accessibilityElement(children: .contain)
         .padding(.horizontal, 18).padding(.vertical, 14)
@@ -629,9 +789,11 @@ struct GuidanceBanner: View {
     /// The pixel turn arrow for right and left turns (mirrored); SF Symbols for the rest.
     @ViewBuilder private var turnIcon: some View {
         let m = step?.maneuver
-        if message?.kind == .walking || message?.kind == .blocked || rerouting || offRoute {
+        if approachingRoute && message == nil {
+            Image(systemName: "point.topleft.down.to.point.bottomright.curvepath").font(.title2)
+        } else if message?.kind == .blocked || rerouting || offRoute {
             Image("kit-icon-turn-right").renderingMode(.template).resizable().frame(width: 32, height: 32)
-                .scaleEffect(x: message?.kind == .walking ? 1 : -1)
+                .scaleEffect(x: -1)
         } else if m == .right || m == .slightRight || m == .sharpRight {
             Image("kit-icon-turn-right").renderingMode(.template).resizable().frame(width: 32, height: 32)
         } else if m == .left || m == .slightLeft || m == .sharpLeft {
@@ -719,12 +881,19 @@ struct KitTimer: View {
     let elapsed: Double
     let stats: [(value: String, caption: String)]
     let progress: Double
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    /// The side panel is narrow but scrolls: big text goes one to a row there.
+    private var layout: AnyLayout {
+        verticalSizeClass == .compact && dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 0))
+    }
 
     var body: some View {
         VStack(spacing: 10) {
             Text(Fmt.clock(elapsed)).font(.kitNumber(.title)).monospacedDigit()
                 .accessibilityLabel("Riding for \(Fmt.clock(elapsed))")
-            HStack(spacing: 0) {
+            layout {
                 ForEach(stats.indices, id: \.self) { i in
                     KitStat(value: stats[i].value, caption: stats[i].caption).frame(maxWidth: .infinity)
                 }

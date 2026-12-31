@@ -13,12 +13,17 @@ import MapKit
 
 struct RideDetailView: View {
     let ride: Ride
+    @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
 
     var body: some View {
         List {
             if coords.count > 1 {
                 Section {
-                    map.frame(height: 220).listRowInsets(.init())
+                    map.frame(height: 220)
+                        .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2).allowsHitTesting(false))
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
                 }
             }
 
@@ -32,6 +37,9 @@ struct RideDetailView: View {
                         Text("Source: \(ride.source.rawValue)")
                             .font(.caption).foregroundStyle(KitColor.muted)
                             .accessibilityLabel("Source, \(ride.source.rawValue)")
+                        if let summary = RiderProfile.decode(profileRaw)?.contextSummary(on: ride.startedAt) {
+                            Text("That day: \(summary)").font(.subheadline)
+                        }
                     }
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
                         KitStat(value: Fmt.km(ride.distanceMeters), caption: "Distance")
@@ -48,7 +56,7 @@ struct RideDetailView: View {
                 .listRowBackground(Color.clear)
             }
 
-            if elevation.count > 1 {
+            if elevation.count > 1, elevation.contains(where: { $0.alt != 0 }) {   // all zeros: the ride came without altitude
                 Section("Elevation") {
                     elevationChart
                         .frame(height: 170)

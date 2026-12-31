@@ -20,8 +20,10 @@ struct SheetView: View {
     var kitByModel = false
     /// "Re-planned for your folding bike", or why there's no legal way for it.
     var bikeNote: String? = nil
+    let startStatus: (allowed: Bool, warning: String?)
+    let bike: BikeType
     var restLevel: RiderLevel = .regular
-    /// Kit's after-dark line (`nightLine`); nil by day. Grows the collapsed brief to `nightDetent`.
+    /// Kit's after-dark line (`nightLine`); nil by day.
     var night: String? = nil
     /// What the lit re-plan did. Shown in place of the Lit route button once it ran.
     var litNote: String? = nil
@@ -30,13 +32,20 @@ struct SheetView: View {
     /// Drop the park-and-walk and ride to the door; nil hides the button.
     var onRideToDoor: (() -> Void)? = nil
     @Binding var currentDetent: PresentationDetent
+    /// The collapsed brief's own height, so the sheet can fit it exactly.
+    var onBriefHeight: (CGFloat) -> Void = { _ in }
     var onStart: () -> Void
     var onReplan: () -> Void = {}
     /// Ride to this sight as a stop, or drop it. Nil hides the actions.
     var onAddStop: ((Sight) -> Void)? = nil
     var onRemoveStop: ((Sight) -> Void)? = nil
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selectedSight: Sight?
+    @State private var roadMetres = 0.0
+    private var kidsWarning: String? {
+        RoutePathKind.kidsWarning(bike: bike, mode: route.mode, roadMetres: roadMetres)
+    }
     /// No-bike crossings and walk stretches, worked out once per line off the main actor.
     @State private var noBike: (crossings: [(line: NoBikeLine?, along: Double, legLength: Double)], walk: [(name: String, along: Double, length: Double)]) = ([], [])
 
@@ -44,31 +53,66 @@ struct SheetView: View {
     @State private var hazards: [(hazard: Hazard, along: Double, at: Coord)] = []
     @State private var showHazards = false
 
-    /// Just the summary line and Start: no empty space above the button.
-    static let collapsedDetent = PresentationDetent.height(160)
-    /// Collapsed with Kit's night bubble between the summary and Start.
-    static let nightDetent = PresentationDetent.height(320)
+    /// Just the summary line and Start, until the brief is measured.
+    static let collapsedHeight: CGFloat = 160
+    static let collapsedDetent = PresentationDetent.height(collapsedHeight)
+    /// Room for the pinned distance and Start at large text sizes, or the kids' warning.
+    static let tallHeight: CGFloat = 320
     private var collapsed: Bool { currentDetent != .large }
+    private var short: Bool { collapsed && !dynamicTypeSize.isAccessibilitySize && kidsWarning == nil }
+
+    private var scanID: [AnyHashable] {
+        [AnyHashable(route.polylineData), AnyHashable(route.noBikeData)] + closures.active.map { AnyHashable($0.id) }
+    }
+
+    private static func acceptsScan(_ id: [AnyHashable], current: [AnyHashable], cancelled: Bool) -> Bool {
+        !cancelled && id == current
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if collapsed {
-                summary.padding(.top, 24)
-                nightBubble.padding(.horizontal, 20).padding(.top, 16)
-                startButton.padding(.horizontal, 20).padding(.top, 16)
-                Spacer(minLength: 0)
+            if dynamicTypeSize.isAccessibilitySize && startStatus.warning == nil {
+                Text(Fmt.km(route.distanceMeters)).font(.title2.bold())
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.top, 24)
+            }
+            if short {
+                // The sheet is as tall as this; it scrolls only if the screen can't fit it.
+                ScrollView {
+                    VStack(spacing: 16) {
+                        summary
+                        nightBubble.padding(.horizontal, 20)
+                        startButton.padding(.horizontal, 20)
+                    }
+                    .padding(.vertical, 24)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height, action: onBriefHeight)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
-                        summary
+                        if dynamicTypeSize.isAccessibilitySize {
+                            if startStatus.warning != nil { Text(Fmt.km(route.distanceMeters)).font(.title2.bold()) }
+                            Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel))).font(.title2.bold())
+                            Text(route.difficulty.rawValue).font(.title2.bold())
+                            ModeTag(mode: route.mode)
+                        } else {
+                            summary
+                        }
+                        if let kidsWarning {
+                            Label(kidsWarning, systemImage: "exclamationmark.triangle").font(.subheadline)
+                        }
                         nightBubble
-                        if route.bike != .regular { KitChip(text: route.bike.label, icon: route.bike.kitIcon) }
+                        if bike != .regular { KitChip(text: bike.label, icon: bike.kitIcon) }
+                        RentalTimeNote(bike: bike)
                         if let bikeNote { KitBubble(label: "Kit", text: bikeNote) }
                         parkBubble
                         returnBikeLine
                         heatHint
                         climb
                         elevationGraph
+                        RoutePathBreakdown(route: route, roadMetres: $roadMetres)
                         if !noBike.crossings.isEmpty || !noBike.walk.isEmpty { noBikeList }
                         if let line = Hazards.briefLine(hazards.map(\.hazard)) { hazardList(line) }
                         if closures.active.contains(where: { $0.kind == .closure }) || !closures.expired.isEmpty { closureList }
@@ -86,22 +130,31 @@ struct SheetView: View {
                 .safeAreaInset(edge: .bottom) {
                     startButton
                         .padding([.horizontal, .bottom], 20)
+                        .padding(.top, 12)
                         .frame(maxWidth: .infinity)
                         .background(KitColor.paper)   // nothing from the scroll content shows through the footer
                 }
             }
         }
+        // One colour with the footer; the short brief keeps the sheet's glass.
+        .background { if !short { KitColor.paper.ignoresSafeArea() } }
         .sheet(item: $selectedSight) { SightSheet(sight: $0) }
-        .task(id: [AnyHashable(route.polylineData)] + closures.active.map { AnyHashable($0.id) }) {
+        .task(id: scanID) {
+            let id = scanID
+            noBike = ([], [])
+            hazards = []
             let (polyline, found) = (route.polyline, route.noBikeCrossings)
             let walk = closures.active.filter { $0.kind == .noCycling }
             let circles = walk.flatMap(\.noGoCircles), names = walk.flatMap { c in c.noGoCircles.map { _ in c.name } }
-            (noBike, hazards) = await Task.detached {
+            let result = await Task.detached {
                 let line = polyline.map(\.cl), cum = Geo.cumulative(line)
-                return ((found.map { NoBike.describe($0, on: line, cumulative: cum) },
+                var seen: Set<String> = []   // an out-and-back meets each one twice; the brief lists the place once
+                return ((NoBike.merged(found).map { NoBike.describe($0, on: line, cumulative: cum) },
                          NoBike.walkStretches(on: polyline, walk: circles, names: names)),
-                        Hazards.along(line, cumulative: cum))
+                        Hazards.along(line, cumulative: cum).filter { seen.insert($0.hazard.key).inserted })
             }.value
+            guard Self.acceptsScan(id, current: scanID, cancelled: Task.isCancelled) else { return }
+            (noBike, hazards) = result
         }
     }
 
@@ -127,17 +180,17 @@ struct SheetView: View {
 
     private var summaryFigures: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 16) {
+            HStack(spacing: 16) {
                 Text(Fmt.km(route.distanceMeters))
                 summaryDivider
-                Text(Fmt.duration(route.currentExpectedSeconds))
+                Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel)))
                 summaryDivider
                 Text(route.difficulty.rawValue)
             }
             .lineLimit(1).minimumScaleFactor(0.7)
             VStack(alignment: .leading, spacing: 4) {
                 Text(Fmt.km(route.distanceMeters))
-                Text(Fmt.duration(route.currentExpectedSeconds))
+                Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel)))
                 Text(route.difficulty.rawValue)
             }
         }
@@ -147,7 +200,7 @@ struct SheetView: View {
     @ViewBuilder
     private var parkBubble: some View {
         if let leg = route.walkLeg {
-            KitBubble(label: "Kit · park and walk", text: "\(leg.parkLine)\nthen \(leg.minutes) min walk to \(leg.destinationName)") {
+            KitBubble(label: "Kit · park and walk", text: "\(leg.parkLine)\nthen \(leg.minutes) min walk to \(leg.destinationName)\(leg.coverageNote)") {
                 if let onRideToDoor {
                     Button("Ride to the door instead", systemImage: "bicycle", action: onRideToDoor)
                         .buttonStyle(.bordered).tint(KitColor.ink).disabled(replanning)
@@ -179,6 +232,12 @@ struct SheetView: View {
     }
 
     static func selfCheckNight() {
+        #if DEBUG
+        let old: [AnyHashable] = [Data([1]), "closed"], new: [AnyHashable] = [Data([2]), "closed"]
+        assert(!acceptsScan(old, current: new, cancelled: false), "a late scan cannot replace the new line's warnings")
+        assert(!acceptsScan(new, current: new, cancelled: true), "ignore a cancelled scan even after switching back")
+        assert(acceptsScan(new, current: new, cancelled: false))
+        #endif
         let sg = Coord(lat: 1.3521, lon: 103.8198)
         func at(_ h: Int, _ m: Int) -> Date { Closures.sg.date(bySettingHour: h, minute: m, second: 0, of: Closures.day("2026-11-30")!)! }
         assert(nightLine(start: at(12, 0), seconds: 3600, at: sg) == nil, "a midday hour is daylight")
@@ -219,9 +278,7 @@ struct SheetView: View {
     /// metrics and the smaller mode label all line up rather than the mode text
     /// floating above the numbers.
     private var summaryDivider: some View {
-        Divider()
-            .frame(height: 22)
-            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+        Divider().frame(height: 22)
     }
 
     private var climb: some View {
@@ -234,11 +291,11 @@ struct SheetView: View {
     }
 
     private var uphill: some View {
-        Label("Uphill \(Int(route.ascentMeters)) m", systemImage: "arrow.up.right").lineLimit(2)
+        Label("Uphill \(Int(route.ascentMeters)) m", systemImage: "arrow.up.right").lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
     }
 
     private var downhill: some View {
-        Label("Downhill \(Int(route.descentMeters)) m", systemImage: "arrow.down.right").lineLimit(2)
+        Label("Downhill \(Int(route.descentMeters)) m", systemImage: "arrow.down.right").lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
     }
 
     /// Kit/chart · elevation (Figma v3 · 03): board fill, 2 pt ink border, sage bars, ochre steepest climb.
@@ -250,9 +307,9 @@ struct SheetView: View {
             // Floor just under the lowest point, so a 30 m climb still reads as a climb.
             let low = bars.min() ?? 0, high = max(bars.max() ?? 1, low + 1), floor = low - (high - low) * 0.25
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .firstTextBaseline) {
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline))) {
                     Text("Elevation · climbs \(Int(route.ascentMeters)) m").font(.footnote.weight(.semibold))
-                    Spacer()
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer() }
                     Text(Fmt.km(route.distanceMeters)).font(.kitNumber(.headline))
                 }
                 Chart(Array(bars.enumerated()), id: \.offset) { i, metres in
@@ -348,7 +405,7 @@ struct SheetView: View {
             if showHazards {
                 ForEach(Array(hazards.enumerated()), id: \.offset) { _, h in
                     Label("\(h.hazard.title) · \(Fmt.km(h.along))",
-                          systemImage: h.hazard.kind == .dismount ? "figure.walk" : "exclamationmark.triangle")
+                          systemImage: h.hazard.mustWalk ? "figure.walk" : "exclamationmark.triangle")
                         .font(.subheadline.weight(.semibold))
                 }
             }
@@ -413,7 +470,9 @@ struct SheetView: View {
 
     @ViewBuilder
     private func stopActions(_ sight: Sight) -> some View {
-        if let onAddStop { Button("Add as a stop", systemImage: "plus.circle") { onAddStop(sight) } }
+        if let onAddStop, !RouteDetailView.isPin(sight, in: route.waypoints) {
+            Button("Add as a stop", systemImage: "plus.circle") { onAddStop(sight) }
+        }
         if let onRemoveStop { Button("Remove from the route", systemImage: "minus.circle", role: .destructive) { onRemoveStop(sight) } }
     }
 
@@ -466,8 +525,13 @@ struct SheetView: View {
 
     /// The one Kit primary button on the brief: same square sage button as every other screen.
     private var startButton: some View {
-        KitButton(title: "Start ride", icon: "kit-icon-play", style: .primary, action: onStart)
-            .disabled(route.polyline.count < 2 || replanning)
+        VStack(spacing: 8) {
+            if let warning = startStatus.warning, !replanning {
+                Text(warning).font(.footnote.bold()).fixedSize(horizontal: false, vertical: true)
+            }
+            KitButton(title: "Start ride", icon: "kit-icon-play", style: .primary, action: onStart)
+                .disabled(route.polyline.count < 2 || replanning || !startStatus.allowed)
+        }
     }
 }
 

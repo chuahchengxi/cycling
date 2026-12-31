@@ -101,6 +101,7 @@ nonisolated enum Discovery {
         places += BikeParking.bundled().map {
             Sight(name: $0.name, category: "bikeParking", lat: $0.lat, lon: $0.lon, address: parkingDetail($0))
         }
+        places += StationExits.bundled().map { Sight(name: $0.name, category: "stationExit", lat: $0.lat, lon: $0.lon) }
         return (places, facts)
     }()
 
@@ -115,6 +116,11 @@ nonisolated enum Discovery {
     static let smallCorridor: Double = 100
     static let largeCorridor: Double = 300
 
+    static func closestApproach(_ sight: Sight, shape: [Coord], line: [CLLocationCoordinate2D], cumulative: [Double]) -> Geo.Snap? {
+        let points = [sight.coordinate] + shape.map(\.cl)
+        return points.compactMap { Geo.snap($0, to: line, cumulative: cumulative) }.min { $0.lateral < $1.lateral }
+    }
+
     /// Pure corridor filter: keep candidates whose nearest point is within the
     /// corridor (300 m for large places, 100 m otherwise), stamp each with how far
     /// along the route that point sits, drop duplicates (same name at the same
@@ -128,8 +134,7 @@ nonisolated enum Discovery {
             guard !c.name.isEmpty else { continue }
             let f = c.osmID.flatMap { facts[$0] }
             let corridor = f?.isLarge == true ? max(largeCorridor, small) : small
-            let points = [c.coordinate] + (f?.shape ?? []).map(\.cl)
-            guard let s = points.compactMap({ Geo.snap($0, to: polyline, cumulative: cumulative) }).min(by: { $0.lateral < $1.lateral }),
+            guard let s = closestApproach(c, shape: f?.shape ?? [], line: polyline, cumulative: cumulative),
                   s.lateral <= corridor else { continue }
             let key = "\(c.name.lowercased())|\(Int(c.lat * 1000))|\(Int(c.lon * 1000))"
             guard seen.insert(key).inserted else { continue }
@@ -223,38 +228,90 @@ nonisolated enum Discovery {
         return picked.map { sights[$0] }.sorted { $0.offsetAlong < $1.offsetAlong }
     }
 
+    /// What a point on the map is at: the nearest named sight or station within 200 m.
+    @concurrent nonisolated static func nearestName(to c: CLLocationCoordinate2D) async -> String? {
+        places.lazy.filter { ($0.category != "artwork" && leisureCategories.contains($0.category)) || $0.category == "station" }
+            .map { ($0.name, Geo.distance(c, $0.coordinate)) }.filter { $0.1 <= 200 }.min { $0.1 < $1.1 }?.0
+    }
+
+    static func prepareSearch() {
+        _ = searchIndex
+        Addresses.prepare()
+    }
+
+    /// Everything a rider can type as a destination: places, street addresses and postal codes.
+    /// The bundled data answers first; Apple's search is asked only when it has no real answer.
+    nonisolated static func find(_ query: String, near center: CLLocationCoordinate2D) async -> [Sight] {
+        async let places = searchPlaces(query, near: center)
+        async let addresses = Addresses.search(query, near: center)
+        let (p, a) = await (places, addresses)
+        if a.exact { return a.hits + p }
+        guard p.isEmpty, a.hits.allSatisfy({ $0.category == "street" }) else { return p + a.hits }
+        // A search per keystroke would be refused; wait for a pause in the typing.
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled else { return [] }
+        return await Addresses.online(query) + a.hits
+    }
+
+    // A first query can arrive while the launch task is still building the index.
+    @concurrent nonisolated static func searchPlaces(_ query: String, near center: CLLocationCoordinate2D,
+                                                    within metres: Double = .infinity, leisureOnly: Bool = false) async -> [Sight] {
+        search(query, near: center, within: metres, leisureOnly: leisureOnly)
+    }
+
     /// Places whose name or category matches every word of `query`, nearest `center` first.
     /// `leisureOnly` limits it to sights (the taste panel); place search uses everything.
-    static func search(_ query: String, near center: CLLocationCoordinate2D, within metres: Double = .infinity,
-                       leisureOnly: Bool = false, in places: [Sight]? = nil, limit: Int = 20) -> [Sight] {
+    private static func search(_ query: String, near center: CLLocationCoordinate2D, within metres: Double = .infinity,
+                               leisureOnly: Bool = false, in places: [Sight]? = nil, limit: Int = 20) -> [Sight] {
+        assert(!Thread.isMainThread, "Place search must run off the main thread")
         let folded = searchWords(query).map(fold)
-        return (places.map { $0.map(searchEntry) } ?? searchIndex)
-            .compactMap { e -> (Sight, Bool, Double)? in
+        // 604 station exits would bury "Chinatown" (the station) under its own exits: only "… exit" finds them.
+        let exits = folded.contains("exit")
+        // So would the bike racks bury every town: they come last unless asked for.
+        let racks = folded.contains { ["bike", "bicycle", "parking", "rack"].contains($0) }
+        let name = folded.filter { !["mrt", "lrt", "station"].contains($0) }
+        let index = places.map { $0.map(searchEntry) } ?? searchIndex
+        guard !Task.isCancelled else { return [] }
+        return index
+            .compactMap { e -> (Sight, Int, Double)? in
                 guard !leisureOnly || leisureCategories.contains(e.sight.category) else { return nil }
-                guard folded.allSatisfy(e.hay.contains) else { return nil }
-                // Whole words rank first, so "park" isn't buried under "Bike parking".
-                return (e.sight, folded.allSatisfy(e.words.contains), Geo.distance(center, e.sight.coordinate))
+                guard exits || e.sight.category != "stationExit" else { return nil }
+                guard folded.allSatisfy({ e.hay.contains($0) || e.words.contains($0) }) else { return nil }
+                // The place called exactly that, then whole words, so "park" isn't buried under "Bike parking".
+                let rank = e.name == name ? 0 : !racks && e.sight.category == "bikeParking" ? 3 : folded.allSatisfy(e.words.contains) ? 1 : 2
+                return (e.sight, rank, Geo.distance(center, e.sight.coordinate))
             }
             .filter { $0.2 <= metres }
-            .sorted { ($0.1 ? 0 : 1, $0.2) < ($1.1 ? 0 : 1, $1.2) }
+            .sorted { ($0.1, $0.2) < ($1.1, $1.2) }
             .prefix(limit).map(\.0)
     }
 
     private static func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
     /// Lower-cased words, plurals trimmed: "temples" finds "temple".
     private static func searchWords(_ s: String) -> [String] {
-        s.lowercased().split { !$0.isLetter && !$0.isNumber }.map { w in w.count > 3 && w.hasSuffix("s") ? String(w.dropLast()) : String(w) }
+        s.lowercased().split { !$0.isLetter && !$0.isNumber }.map { w in
+            guard w.count > 3, w.hasSuffix("s") else { return String(w) }
+            if w.hasSuffix("ies") { return String(w.dropLast(3)) + "y" }
+            return String(w.dropLast(w.hasSuffix("ches") || w.hasSuffix("shes") ? 2 : 1))
+        }
     }
-    /// What a place answers to: name, label, keywords and our research, folded once.
-    private static func searchEntry(_ p: Sight) -> (sight: Sight, hay: String, words: Set<String>) {
+    /// What a place answers to: name, label, keywords and our research, folded once. `name` is nil for one
+    /// that can't be asked for by name: called just "Library" or "Food court", or art named after its town.
+    private static func searchEntry(_ p: Sight) -> (sight: Sight, name: [String]?, hay: String, words: Set<String>) {
         let note = facts[p.osmID ?? ""]?.note
         let researched = [note?.note ?? "", (note?.dishes ?? []).joined(separator: " "),
                           (note?.stalls ?? []).map(\.name).joined(separator: " "), note?.best_time ?? ""].joined(separator: " ")
-        let hay = fold(p.name + " " + icon(for: p.category).label + " " + keywords(p.category) + " " + researched)
-        return (p, hay, Set(searchWords(hay)))
+        let kind = icon(for: p.category).label + " " + keywords(p.category)
+        let hay = fold(p.name + " " + kind + " " + researched)
+        let name = searchWords(fold(p.name))
+        let generic = p.category == "artwork" || Set(name).isSubset(of: searchWords(fold(kind)))
+        return (p, generic ? nil : name, hay, Set(searchWords(hay)))
     }
     /// Every bundled place's search text, built once (36k places with LTA parking: per keystroke was too slow).
-    private static let searchIndex = places.map(searchEntry)
+    private static let searchIndex = {
+        assert(!Thread.isMainThread, "Build the place index off the main thread")
+        return places.map(searchEntry)
+    }()
 
     /// Lat/lon box round a line, padded by `pad` metres.
     private static func box(_ line: [CLLocationCoordinate2D], pad: Double) -> ((CLLocationCoordinate2D) -> Bool)? {
@@ -271,12 +328,13 @@ nonisolated enum Discovery {
         case "hawker":  return "food court bib gourmand michelin"
         case "cafe":    return "coffee"
         case "station": return "mrt lrt train bus interchange"
+        case "stationExit": return "mrt lrt train station"
         case "toilets": return "toilet restroom loo washroom wc bathroom public"
         case "drinkingWater": return "water tap fountain refill bottle"
         case "shelter": return "shade rain"
-        case "repair": return "pump"
-        case "bikeParking": return "rack parking"
-        case "bikeRental": return "hire rent"
+        case "repair": return "bicycle pump"
+        case "bikeParking": return "bicycle rack parking"
+        case "bikeRental": return "bicycle hire rent"
         case "heritage": return "historic monument"
         default:        return ""
         }
@@ -303,6 +361,7 @@ nonisolated enum Discovery {
         case "viewpoint":           return ("binoculars.fill", "Viewpoint")
         case "worship":             return ("building.fill", "Place of worship")
         case "station":             return ("tram.fill", "Station")
+        case "stationExit":         return ("door.right.hand.open", "Station exit")
         case "mall":                return ("bag.fill", "Mall")
         case "bridge":              return ("road.lanes", "Bridge")
         case "waterway":            return ("water.waves", "River or canal")
@@ -316,11 +375,13 @@ nonisolated enum Discovery {
         case "repair":              return ("wrench.and.screwdriver.fill", "Bike repair station")
         case "bikeParking":         return ("parkingsign", "Bike parking")
         case "bikeRental":          return ("bicycle", "Bike rental")
+        case "address":             return ("mappin", "Address")
+        case "street":              return ("road.lanes", "Street")
         default:                    return ("mappin.and.ellipse", "Point of interest")
         }
     }
 
-    static func selfCheck() {
+    @concurrent nonisolated static func selfCheck() async {
         assert(places.count > 1000, "places.json missing from the bundle: \(places.count)")
         // Corridor filter: a short west→east line; a point ~90 m off it is kept
         // and stamped with its offset, one ~2 km off is dropped, and a duplicate
@@ -351,6 +412,19 @@ nonisolated enum Discovery {
         let farPark = Sight(name: "Telok Kurau Park", category: "park", lat: 1.31, lon: 103.81)
         assert(search("park", near: line[0], in: [rack, farPark]).map(\.name) == ["Telok Kurau Park", "Bike parking"], "whole words first")
         assert(search("parki", near: line[0], in: [rack, farPark]).map(\.name) == ["Bike parking"], "prefix typing still works")
+        // A town's name finds its station first, not the bike racks round it.
+        for town in ["tampines", "bishan", "bedok", "punggol", "Tampines MRT"] {
+            let first = search(town, near: .init(latitude: 1.2995, longitude: 103.7872)).first
+            assert(first?.category == "station" && town.lowercased().hasPrefix(first?.name.lowercased() ?? "-"), "\(town) → \(first?.name ?? "nothing")")
+        }
+        // "Library" is every library's name: the nearest comes first, not one that's just called that.
+        let plain = Sight(name: "Library", category: "library", lat: 1.33, lon: 103.80)
+        let named = Sight(name: "Bedok Public Library", category: "library", lat: 1.301, lon: 103.80)
+        let art = Sight(name: "Bedok", category: "artwork", lat: 1.32, lon: 103.80)
+        for q in ["library", "libraries"] { assert(search(q, near: line[0], in: [plain, named]).map(\.name) == [named.name, plain.name], "\(q): nearest first") }
+        assert(search("bedok", near: line[0], in: [art, named]).first?.name == named.name, "art named after its town isn't the town")
+        assert(!search("beaches", near: line[0]).isEmpty && !search("churches", near: line[0]).isEmpty, "plurals in -es")
+        assert(search("bicycle parking", near: line[0], in: [rack]).count == 1, "bicycle parking alias")
         assert(icon(for: "MKPOICategoryPark").label == "Park", "old MapKit categories must still map")
         // Real data: the bundle knows Gardens by the Bay.
         assert(!search("gardens by the bay", near: line[0]).isEmpty, "Gardens by the Bay missing from places.json")
@@ -361,10 +435,20 @@ nonisolated enum Discovery {
         assert(racks.filter { $0.name == "Hillview MRT A1" }.count == 1, "Hillview MRT A1 once: \(racks.map(\.name))")
         assert(racks.first { $0.name == "Hillview MRT A1" }?.address.contains("racks") == true, "racks shown under the name")
         assert(places.filter { $0.category == "bikeParking" }.count == BikeParking.bundled().count, "only LTA parking")
+        assert(search("hillview exit a", near: hillview).first?.name == "Hillview MRT Exit A", "MRT exits are searchable")
+        assert(!search("hillview", near: hillview).contains { $0.category == "stationExit" }, "exits only when asked for")
         assert(parkingDetail(ParkingSpot(name: "x", lat: 0, lon: 0, racks: 1, sheltered: true)) == "1 rack · covered")
         let t1 = Date.now
         _ = search("chinatown", near: hillview)
-        print("Discovery: \(places.count) places, first search \(ms) ms (builds the index), next \(Int(Date.now.timeIntervalSince(t1) * 1000)) ms")
+        print("Discovery: \(places.count) places, bike parking \(ms) ms, Chinatown \(Int(Date.now.timeIntervalSince(t1) * 1000)) ms")
+
+        let esplanade = await nearestName(to: .init(latitude: 1.288967, longitude: 103.854085))
+        assert(esplanade != nil, "the Marina Bay loop's start is at a known place")
+        let sea = await nearestName(to: .init(latitude: 1.21, longitude: 103.95))
+        assert(sea == nil)
+        let cafes = await searchPlaces("cafe", near: hillview)
+        assert(!cafes.isEmpty && cafes.map(\.id) == search("café", near: hillview).map(\.id),
+               "Ride search must preserve the same places and order")
 
         // Old saves (no osmID) still decode.
         let old = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Park","category":"park","lat":1.3,"lon":103.8,"offsetAlong":0,"address":"","phone":"","url":""}"#
@@ -451,6 +535,7 @@ struct DiscoveryPanel: View {
 
     @AppStorage("leisureTastes") private var tastes = ""
     @State private var results: [Sight] = []
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -486,15 +571,20 @@ struct DiscoveryPanel: View {
             }
         }
         .onAppear(perform: search)   // auto-search on first show
+        .onDisappear { searchTask?.cancel() }
     }
 
     /// Leisure places on screen, matching the tastes typed (all of them when blank).
     private func search() {
         let radius = max(region.span.latitudeDelta, region.span.longitudeDelta) * PCNGraph.metresPerDegree / 2
         // Many parks share a name ("Playground"): one chip each, the first (nearest) kept.
-        var seen = Set<String>()
-        results = Discovery.search(tastes, near: region.center, within: max(radius, 1000), leisureOnly: true)
-            .filter { seen.insert($0.name).inserted }
+        searchTask?.cancel()
+        searchTask = Task { [tastes] in
+            let hits = await Discovery.searchPlaces(tastes, near: region.center, within: max(radius, 1000), leisureOnly: true)
+            guard !Task.isCancelled, tastes == self.tastes else { return }
+            var seen = Set<String>()
+            results = hits.filter { seen.insert($0.name).inserted }
+        }
     }
 }
 
@@ -527,7 +617,7 @@ struct SightDetail: View {
         if let text = sight.note, !text.isEmpty, text != kind, !text.hasPrefix("Hawker centre, local dishes") {
             out.append(("pawprint", text))
         }
-        if let text = n?.note, !text.isEmpty, text != sight.note { out.append(("text.quote", text)) }
+        if let text = n?.note, !text.isEmpty, text != sight.note, text != (sight.note ?? "") + "." { out.append(("text.quote", text)) }
         for stall in n?.stalls ?? [] {
             let tag = stall.bib.map { "Michelin Bib Gourmand \($0)" } ?? stall.since.map { "since \($0)" }
             out.append(("fork.knife", tag.map { "\(stall.name), \($0)" } ?? stall.name))

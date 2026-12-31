@@ -19,9 +19,14 @@ struct cyclingskibidiApp: App {
         }
     }()
 
+    private let trip = Trip()
+    @Environment(\.scenePhase) private var scenePhase
+
     init() {
+        trip.launch(in: container.mainContext)
         // 1.7 MB of no-bike ways: decode it off the main actor before the first plan needs it.
         Task.detached { _ = NoBike.lines }
+        Task.detached { Discovery.prepareSearch() }
         #if DEBUG
         // Only on request (the test script passes -selfcheck): on a phone they hold up launch.
         if ProcessInfo.processInfo.arguments.contains("-selfcheck") { Self.runSelfChecks() }
@@ -53,39 +58,36 @@ struct cyclingskibidiApp: App {
         PCNGraph.selfCheckAStar()
         Elevation.selfCheck()
         Providers.selfCheck()
+        GPXParser.selfCheck()
         Closures.selfCheck()
         Hazards.selfCheck()
         BikeParking.selfCheck()
         Sun.selfCheck()
-        Task { await PCNDataset.selfCheck() }
-        Task { await PCNRouting.selfCheck() }
-        Task { await RoadNetwork.selfCheck() }
-        Task { await RoadNetwork.selfCheckWalk() }
-        Task { await ParkAndWalk.selfCheck() }
         RoadGraph.selfCheckBikes()
         RoadGraph.selfCheckCrossings()
         RoadGraph.selfCheckLit()
         SheetView.selfCheckNight()
         TilePack.selfCheck()
         RideMode.selfCheck()
+        QuickRideComparison.selfCheck()
+        QuickRideView.selfCheck()
+        Route.selfCheckWalkClosures()
+        RoutePathKind.selfCheckKidsWarning()
         Routing.selfCheck()
         RideRecorder.speechOff = true
         RideRecorder.selfCheckState()
-        Task { await RideRecorder.selfCheckWalk() }
         RideRecorder.selfCheckNoBike()
         RideRecorder.selfCheckAlarms()
         RideRecorder.selfCheckSunset()
         RideRecorder.selfCheckFall()
         RideRecorder.speechOff = false
         FlowLayout.selfCheck()
-        Discovery.selfCheck()
         CreateRouteFlow.selfCheck()
         Obstacle.selfCheck()
         FallDetector.selfCheck()
         AlarmSound.selfCheck()
         RiderProfile.selfCheck()
         Kit.selfCheck()
-        Task { await KitModel.selfCheck() }
         KitLearning.selfCheck()
         RestStops.selfCheck()
         HeatHint.selfCheck()
@@ -100,18 +102,42 @@ struct cyclingskibidiApp: App {
         KitChart.selfCheck()
         KitFont.selfCheck()
         NoBike.selfCheck()
-        Task { await Routing.selfCheckNoBike() }
-        Task { await RestStops.selfCheckReal() }
-        Task { await Routing.selfCheckScenic() }
-        Task { await PresetLoops.selfCheck() }
+        let checks: [Task<Void, Never>] = [
+            Task { await Discovery.selfCheck() },
+            Task { await Addresses.selfCheck() },
+            Task { MapPin.selfCheckTaps(); OfflineMap.selfCheckPan() },
+            Task { await PCNDataset.selfCheck() },
+            Task { await PCNRouting.selfCheck() },
+            Task { await RoadNetwork.selfCheck() },
+            Task { await RoadNetwork.selfCheckWalk() },
+            Task { await RoadNetwork.selfCheckLTAPaths() },
+            Task { await ParkAndWalk.selfCheck() },
+            Task { await RideRecorder.selfCheckWalk() },
+            Task { await RideRecorder.selfCheckDeparture() },
+            Task { await RideRecorder.selfCheckRecovery() },
+            Task { await RideRecorder.selfCheckLateReroutes() },
+            Task { await KitModel.selfCheck() },
+            Task { await Routing.selfCheckTimes() },
+            Task { await Routing.selfCheckNoBike() },
+            Task { await RestStops.selfCheckReal() },
+            Task { await Routing.selfCheckScenic() },
+            Task { await PresetLoops.selfCheck() },
+        ]
+        Task {
+            for check in checks { await check.value }
+            print("SELFCHECK all done")
+        }
         print("SELFCHECK sync done")
     }
     #endif
 
     var body: some Scene {
         WindowGroup {
-        ContentView()
+            ContentView().environment(trip)
         }
         .modelContainer(container)
+        .onChange(of: scenePhase) {
+            if scenePhase == .background { trip.recorder.checkpoint() }
+        }
     }
 }

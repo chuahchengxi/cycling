@@ -17,9 +17,12 @@ struct RouteDetailView: View {
 
     @Environment(Trip.self) private var trip
     @Environment(\.modelContext) private var context
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var sideways: Bool { verticalSizeClass == .compact }
     @Query private var obstacles: [Obstacle]
-    @Query(sort: \Ride.startedAt, order: .reverse) private var rides: [Ride]
+    @Environment(\.riderLevel) private var level
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     private var profile: RiderProfile { RiderProfile.decode(profileRaw) ?? RiderProfile() }
 
@@ -37,7 +40,9 @@ struct RouteDetailView: View {
         #endif
         return SheetView.collapsedDetent
     }()
+    @State private var briefHeight = SheetView.collapsedHeight
     @State private var focus: MapFocus?
+    @State private var movedMap = false
     /// Bundled closures and the rider's own closed marks this route rides — checked when opened.
     @State private var closureHits: (active: [Closure], expired: [Closure]) = ([], [])
     @State private var replanning = false
@@ -45,23 +50,49 @@ struct RouteDetailView: View {
     /// The last re-plan still crossed a closure (no way round).
     @State private var replanFailed = false
     @State private var bikeNote: String?
+    @State private var gapCheck: (id: [AnyHashable], gap: Bool, reverse: Bool)?
+    @State private var startWhenChecked: [AnyHashable]?
+    /// Deleted from the list while this screen's work was still running: touching it would crash.
+    private var gone: Bool { route.modelContext == nil }
+    private var gapID: [AnyHashable] { [route.polylineData, route.waypointData, route.fallbackData, route.bike, profile.bike] }
+    private var startStatus: (allowed: Bool, warning: String?) {
+        Self.startStatus(planned: route.bike, bike: profile.bike, gap: gapCheck?.id == gapID ? gapCheck?.gap : nil,
+                         reverse: gapCheck?.reverse == true)
+    }
+
+    private static func startStatus(planned: BikeType, bike: BikeType, gap: Bool?, reverse: Bool = false) -> (allowed: Bool, warning: String?) {
+        if bike.restricted && planned != bike { return (false, "No route for this bike.") }
+        guard let gap else { return (false, nil) }
+        if reverse { return (false, "This route goes against traffic.") }
+        return (true, gap ? "Straight line with no mapped path." : nil)
+    }
+
     /// What the Lit route re-plan did; set once it has run.
     @State private var litNote: String?
     @State private var kitByModel = false
-    @State private var restLevel: RiderLevel?
     /// Saving a quick route: it gets a name and joins Routes.
+    /// The brief closes first, then the screen asks: a question on the brief would go when the phone turns.
     @State private var naming = false
+    @State private var askName = false
     @State private var saveName = ""
     /// The title was tapped: where the route starts and ends, under the bar.
     @State private var showEnds = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ends: (start: String, finish: String)?
 
+    private static var statusBarHeight: CGFloat {
+        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.safeAreaInsets.top ?? 0
+    }
+
     /// Kit's after-dark line for riding this now (Review: rides starting after dark get no sunset maths).
     private var night: String? {
-        route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds, at: $0) }
+        route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds(for: profile.bike, level: level), at: $0) }
     }
-    private var lowDetent: PresentationDetent { night == nil ? SheetView.collapsedDetent : SheetView.nightDetent }
+    private var lowHeight: CGFloat {
+        let kidsFast = RoutePathKind.kidsWarning(bike: profile.bike, mode: route.mode) != nil
+        return dynamicTypeSize.isAccessibilitySize || kidsFast ? SheetView.tallHeight : briefHeight
+    }
+    private var lowDetent: PresentationDetent { .height(lowHeight) }
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
 
@@ -83,8 +114,15 @@ struct RouteDetailView: View {
                        c.circles.map { MapDisc(center: .init(latitude: $0.lat, longitude: $0.lon), radius: $0.radiusM,
                                                color: .systemRed.withAlphaComponent(c.kind == .closure ? 0.3 : 0.15)) }
                    },
-                   pins: mapPins, focus: focus, showsUser: true)
-        .ignoresSafeArea()
+                   pins: mapPins, focus: focus, showsUser: true, onUserMove: { movedMap = true },
+                   covered: UIEdgeInsets(top: 56, left: 0, bottom: sideways ? 0 : lowHeight + 14, right: 0))
+        .ignoresSafeArea(edges: sideways ? [.vertical, .trailing] : .all)   // sideways it starts beside the panel
+        // The brief was measured, or the phone turned: frame again, unless the rider has moved the map.
+        // Once a turn of the phone has settled, so it fits the map's new shape.
+        .task(id: [lowHeight, sideways ? 1 : 0]) {
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled, !movedMap { frameRoute() }
+        }
         // The map fills the screen; Back and the title float on their own glass (no bar blur).
         .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
         .navigationBarBackButtonHidden(true)
@@ -93,7 +131,7 @@ struct RouteDetailView: View {
                 MapTopBar(title: route.name, onBack: { backPending = true; sheetShown = false },
                           onTitle: { withAnimation(.snappy) { showEnds.toggle() } }, titleExpanded: showEnds) {
                     if route.isQuick {
-                        Button("Save") { saveName = ""; naming = true }
+                        Button("Save") { saveName = ""; naming = true; sheetShown = false }
                             .font(.headline).padding(.horizontal, 16).frame(minHeight: 48).mapGlass(.capsule)
                     }
                 }
@@ -101,8 +139,27 @@ struct RouteDetailView: View {
                     endsCard.transition(reduceMotion ? .opacity : .scale(scale: 0.9, anchor: .top).combined(with: .opacity))
                 }
             }
+            // Opened from an active search, iOS keeps that hidden search bar's space: sit under the status bar regardless.
+            .padding(.top, Self.statusBarHeight)
+            .ignoresSafeArea(.container, edges: .top)
         }
         .task { let found = await RoutePlace.ends(of: route); withAnimation(.smooth) { ends = found } }
+        .task(id: gapID) {
+            let id = gapID, line = route.polyline, bike = profile.bike
+            let pins = route.waypoints, fallbacks = route.fallbackData
+            let connectors = await PCNDataset.graph()
+            let roads = await RoadNetwork.graph()
+            let (gap, reverse) = await Task.detached {
+                let reverse = zip(line, line.dropFirst()).contains { roads?.reversesOneWay($0, $1, bike: bike) == true }
+                return (fallbacks != nil || Self.hasLongGap(line, waypoints: pins, connectors: connectors, roads: roads), reverse)
+            }.value
+            guard !Task.isCancelled, gapID == id else { return }
+            gapCheck = (id, gap, reverse)
+            if startWhenChecked == id {
+                startWhenChecked = nil
+                if !gap && !reverse { start() }
+            }
+        }
         .sensoryFeedback(.selection, trigger: showEnds)
         #if DEBUG
         .onAppear { if Demo.screen == "detail-ends" { showEnds = true } }
@@ -123,17 +180,35 @@ struct RouteDetailView: View {
             guard route.mode != .fast, route.polyline.count > 1 else { return }
             await pick()
         }
-        .sheet(isPresented: $sheetShown, onDismiss: {
+        .alert("Save this route", isPresented: $askName) {
+            TextField("Route name", text: $saveName)
+            Button("Save") {
+                let name = saveName.trimmed
+                route.name = name.isEmpty ? "Route \(route.createdAt.formatted(date: .abbreviated, time: .shortened))" : name
+                route.isQuick = false
+                try? context.save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("It moves from Quick routes to your Routes.") }
+        .onChange(of: askName) { if !askName { naming = false; sheetShown = true } }
+        .mapPanel(isPresented: $sheetShown, onDismiss: {
             // Begin navigation only once the brief sheet is fully dismissed.
             // Presenting the navigate cover while this sheet is still up is the
             // "the current sheet is blocking the next one" failure.
-            if startPending { startPending = false; trip.begin(route) }
+            if startPending {
+                startPending = false
+                if startStatus.allowed { trip.begin(route, bike: profile.bike, level: level) }
+                else { sheetShown = true }
+            }
             if backPending { backPending = false; dismiss() }
+            else if naming { askName = true }
         }) {
-            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote, restLevel: restLevel ?? RiderLevel.effective(profile: profile, rides: rides),
+            SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote,
+                      startStatus: startStatus, bike: profile.bike, restLevel: level,
                       night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
                       onRideToDoor: route.walkLeg == nil ? nil : { rideToDoor() },
-                      currentDetent: $detent, onStart: {
+                      currentDetent: sideways ? .constant(.large) : $detent,
+                      onBriefHeight: { briefHeight = $0 }, onStart: {
                 // Saved routes are rechecked at ride start too: a closure may have begun since opening.
                 checkClosures()
                 replanFailed = false
@@ -144,16 +219,6 @@ struct RouteDetailView: View {
                 Button("Ride anyway") { start() }
                 Button("Cancel", role: .cancel) {}
             }
-            // Presented from the brief: only the topmost sheet can present.
-            .alert("Save this route", isPresented: $naming) {
-                TextField("Route name", text: $saveName)
-                Button("Save") {
-                    route.name = saveName.isEmpty ? "Route \(route.createdAt.formatted(date: .abbreviated, time: .shortened))" : saveName
-                    route.isQuick = false
-                    try? context.save()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("It moves from Quick routes to your Routes.") }
             // From the brief: only the topmost sheet can present another.
             .sheet(item: $detailSight) { SightSheet(sight: $0) }
             .presentationDetents([lowDetent, .large], selection: $detent)
@@ -209,7 +274,9 @@ struct RouteDetailView: View {
         }
         pins += route.restStops.map { r in
             MapPin(id: "rest-\(r.id.uuidString)", coordinate: r.coordinate, title: "Rest stop, \(r.name)",
-                   look: .marker(symbol: r.amenities.contains("drinkingWater") ? "drop.fill" : Discovery.icon(for: r.amenities.first ?? "").symbol, tint: UIColor(KitColor.accentStrong)))
+                   look: .view(AnyView(PlacePin(category: r.amenities.contains("drinkingWater") ? "drinkingWater" : r.amenities.first ?? "", name: r.name))),
+                   onTap: { tapped = Sight(name: r.name, category: r.amenities.first ?? "", lat: r.coordinate.latitude, lon: r.coordinate.longitude,
+                                           note: "Rest stop: " + r.amenities.map { Discovery.icon(for: $0).label.lowercased() }.formatted()) })
         }
         pins += route.sights.map { s in
             MapPin(id: s.id.uuidString, coordinate: s.coordinate, title: s.name, look: .view(AnyView(SightBadge(sight: s))), onTap: { tapped = s })
@@ -226,6 +293,7 @@ struct RouteDetailView: View {
     }
 
     private func start() {
+        guard startStatus.allowed else { return }
         startPending = true
         sheetShown = false
     }
@@ -234,24 +302,36 @@ struct RouteDetailView: View {
         closureHits = Closures.hits(route.polyline, in: Closures.bundled() + Closures.marked + route.walkClosures, on: Closures.now)
     }
 
+    private static func replanLit(_ requested: Bool?, saved: Bool?) -> Bool {
+        requested ?? saved ?? false
+    }
+
     /// Re-plan the saved route through its waypoints; routing now bends round active closures.
-    private func replan(thenStart: Bool = false, forBike: Bool = false, lit: Bool = false) {
+    private func replan(thenStart: Bool = false, forBike: Bool = false, lit requested: Bool? = nil,
+                        pins: [Coord]? = nil, dropWalk: Bool = false) {
         guard !replanning else { return }
         replanning = true
+        startWhenChecked = nil
         let bike = profile.bike
+        let lit = Self.replanLit(requested, saved: route.lit)
         Task {
             defer { replanning = false }
             let plan: RoutePlan?
             do {
-                plan = try await Routing.plan(through: route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike, lit: lit)
+                plan = try await Routing.plan(through: pins ?? route.waypoints, mode: route.mode, context: profile.today, scenic: route.scenic, bike: bike, level: level, lit: lit)
             } catch {
                 plan = nil
                 bikeNote = error.localizedDescription   // no legal way for this bike: say so, keep the old line
             }
+            guard !gone else { return }
             if let plan, plan.polyline.count > 1 {
+                // Commit edits only once their replacement geometry is available.
+                if let pins { route.waypointData = Blob.encode(pins) }
+                if dropWalk { route.walkLegData = nil }
+                litNote = requested == true ? Self.litMessage(plan, previous: route.polyline) : nil
+                route.lit = lit
                 route.apply(plan)   // new line, turns and climb chart together
-                if forBike { bikeNote = "Re-planned for your \(bike.phrase)." }
-                if lit { litNote = plan.lit ? "I've moved it onto lit ways." : "A lit way would be over 30 % longer, so I kept this one." }
+                bikeNote = forBike ? "Re-planned for your \(bike.phrase)." : nil
                 // Sights follow the new line: found afresh for Leisure, offline.
                 await pick()
                 checkClosures()
@@ -260,22 +340,55 @@ struct RouteDetailView: View {
             guard thenStart else { return }
             // Only start if the new line is actually clear; otherwise ask again, honestly.
             checkClosures()
-            if blockingClosures.isEmpty { start() } else { replanFailed = true; confirmClosedStart = true }
+            if !blockingClosures.isEmpty { replanFailed = true; confirmClosedStart = true }
+            else if gapCheck?.id != gapID { startWhenChecked = gapID }
+            else if startStatus.warning == nil { start() }
         }
+    }
+
+    private static func litMessage(_ plan: RoutePlan, previous: [Coord]) -> String {
+        guard plan.lit else { return "A lit way would be over 30 % longer, so I kept this one." }
+        let same = previous.elementsEqual(plan.polyline) { $0.lat == $1.lat && $0.lon == $1.lon }
+        return same ? "This is already the best-lit way I know." : "I've moved it onto lit ways."
     }
 
     /// Drop the park-and-walk: the last pin moves from the parking to the place itself.
     private func rideToDoor() {
-        guard let leg = route.walkLeg, let first = route.waypoints.first else { return }
-        route.waypointData = Blob.encode([first, leg.destination])
-        route.walkLegData = nil
-        replan()
+        var pins = route.waypoints
+        guard let leg = route.walkLeg, pins.count >= 2 else { return }
+        pins[pins.count - 1] = leg.destination
+        replan(pins: pins, dropWalk: true)
     }
 
     /// Ride to a sight: it becomes a pin between the two pins it falls between, then re-plan.
     private func addStop(_ sight: Sight) {
-        let line = route.polyline.map(\.cl), cum = Geo.cumulative(line), pins = route.waypoints
-        guard pins.count >= 2, !Self.isPin(sight, in: pins) else { return }
+        Task {
+            let roads = await RoadNetwork.graph()
+            let pins = route.waypoints, line = route.polyline, bike = profile.bike
+            guard !replanning, pins.count >= 2, !Self.isPin(sight, in: pins) else { return }
+            let updated = await Task.detached {
+                let shape = sight.osmID.flatMap { Discovery.facts[$0] }.flatMap {
+                    $0.isLarge || !$0.shape.isEmpty ? $0.shape : nil
+                }
+                // Use the router's 15 m tolerance for treating a point as already on the network.
+                let near = roads?.nearest(Coord(sight.coordinate), radius: PCNRouting.gapEpsilon, bike: bike) != nil
+                return Self.adding(sight, to: pins, line: line.coordinates, shape: shape, nearRoad: near)
+            }.value
+            guard !gone, route.waypoints == pins, route.polyline == line else { return }
+            replan(pins: updated)
+        }
+    }
+
+    nonisolated private static func adding(_ sight: Sight, to pins: [Coord], line: [CLLocationCoordinate2D],
+                                          shape: [Coord]?, nearRoad: Bool) -> [Coord] {
+        let cum = Geo.cumulative(line)
+        var stop = Coord(sight.coordinate), along = sight.offsetAlong
+        if !nearRoad, let shape,
+           let snap = Discovery.closestApproach(sight, shape: shape, line: line, cumulative: cum) {
+            stop = Coord(snap.coordinate)
+            stop.stopID = Coord.stopNumber(sight.osmID)
+            along = snap.along
+        }
         // Snap each pin forward from the last, so an out-and-back's return pins get return-leg distances.
         var from = 0
         let alongs = pins.map { p -> Double in
@@ -284,20 +397,18 @@ struct RouteDetailView: View {
             return s.along
         }
         var updated = pins
-        updated.insert(Coord(sight.coordinate), at: Self.stopIndex(along: sight.offsetAlong, pinAlongs: alongs))
-        route.waypointData = Blob.encode(updated)
-        replan()
+        updated.insert(stop, at: stopIndex(along: along, pinAlongs: alongs))
+        return updated
     }
 
     /// Drop a sight: a pin placed on it goes (never the start or finish), else it leaves the picks.
     private func removeStop(_ sight: Sight) {
         let pins = route.waypoints
         let kept = pins.enumerated().filter { i, p in
-            i == 0 || i == pins.count - 1 || Geo.distance(p.cl, sight.coordinate) > Self.pinRadius
+            i == 0 || i == pins.count - 1 || !Self.matches(p, sight)
         }.map(\.element)
         if kept.count < pins.count {
-            route.waypointData = Blob.encode(kept)
-            replan()
+            replan(pins: kept)
         } else {
             let left = route.sights.filter { $0.id != sight.id }
             route.sightData = left.isEmpty ? nil : Blob.encode(left)
@@ -307,33 +418,90 @@ struct RouteDetailView: View {
 
     nonisolated static let pinRadius: Double = 30
     nonisolated static func isPin(_ sight: Sight, in pins: [Coord]) -> Bool {
-        pins.contains { Geo.distance($0.cl, sight.coordinate) <= pinRadius }
+        pins.contains { matches($0, sight) }
+    }
+
+    nonisolated private static func matches(_ pin: Coord, _ sight: Sight) -> Bool {
+        if let id = pin.stopID { return id == Coord.stopNumber(sight.osmID) }
+        return Geo.distance(pin.cl, sight.coordinate) <= pinRadius
     }
     /// Where a stop `along` metres into the ride goes among pins at `pinAlongs`: after the
     /// last pin before it, never before the start or after the finish.
     nonisolated static func stopIndex(along: Double, pinAlongs: [Double]) -> Int {
-        let after = pinAlongs.dropFirst().dropLast().firstIndex { $0 > along } ?? pinAlongs.count - 1
+        let after = pinAlongs.dropFirst().dropLast().firstIndex { $0 >= along } ?? pinAlongs.count - 1
         return max(1, min(after, pinAlongs.count - 1))
     }
 
+    /// Older saves have no fallback list. Check each straight waypoint leg, ignoring stored altitude and stop IDs.
+    nonisolated static func hasLongGap(_ line: [Coord], waypoints: [Coord] = [], connectors: PCNGraph, roads: RoadGraph?) -> Bool {
+        zip(line, line.dropFirst()).contains { a, b in
+            let distance = Geo.distance(a.cl, b.cl)
+            guard distance > PCNRouting.gapEpsilon else { return false }
+            guard distance > 500 || line.count == 2 || zip(waypoints, waypoints.dropFirst()).contains(where: {
+                $0.lat == a.lat && $0.lon == a.lon && $1.lat == b.lat && $1.lon == b.lon
+            }) else { return false }
+            return RoutePathKind.distances([a, b], connectors: connectors, roads: roads).paths[.unknown] != nil
+        }
+    }
+
+    #if DEBUG
     static func selfCheck() {
+        let failed = startStatus(planned: .regular, bike: .pab, gap: false)
+        assert(!failed.allowed && failed.warning != nil, "a failed bike change must explain why Start is disabled")
+        assert(!startStatus(planned: .pab, bike: .tricycle, gap: false).allowed)
+        assert(startStatus(planned: .pab, bike: .pab, gap: false).allowed)
+        assert(!startStatus(planned: .regular, bike: .regular, gap: nil).allowed, "wait for the current line's gap check")
+        assert(!startStatus(planned: .regular, bike: .regular, gap: true, reverse: true).allowed, "block a saved route against traffic")
+        let fallback = startStatus(planned: .regular, bike: .regular, gap: true)
+        assert(fallback.allowed && fallback.warning != nil, "warn beside Start without blocking a straight fallback")
+
+        let a = Coord(lat: 1.30, lon: 103.8), b = Coord(lat: 1.31, lon: 103.8)
+        let line = [a, b]
+        assert(replanLit(nil, saved: true), "editing a lit route must keep its lighting preference")
+        assert(!replanLit(false, saved: true) && replanLit(true, saved: nil))
+        assert(!replanLit(nil, saved: nil))
+        let lit = RoutePlan(polyline: line, lit: true)
+        assert(litMessage(lit, previous: [Coord(a.cl, alt: 4), b]) == "This is already the best-lit way I know.")
+        assert(litMessage(lit, previous: [a, Coord(lat: 1.305, lon: 103.81), b]) == "I've moved it onto lit ways.")
+
+        let lake = Sight(name: "Lake", lat: 1.307, lon: 103.81, osmID: "w692147571")
+        let shore = Coord(lat: 1.304, lon: 103.8001)
+        let pins = adding(lake, to: line, line: line.coordinates, shape: [shore], nearRoad: false)
+        assert(Geo.distance(pins[1].cl, Coord(lat: 1.304, lon: 103.8).cl) < 1)
+        let saved = Blob.decode([Coord].self, Blob.encode(pins))!
+        assert(isPin(lake, in: saved) && saved.filter { !matches($0, lake) } == line)
+        let cafe = Sight(name: "Cafe", lat: 1.304, lon: 103.8001, osmID: "n692147571")
+        assert(!isPin(cafe, in: saved), "a nearby place must not remove the lake stop")
+        assert(adding(cafe, to: line, line: line.coordinates, shape: nil, nearRoad: false)[1] == Coord(cafe.coordinate))
+        assert(adding(lake, to: line, line: line.coordinates, shape: [shore], nearRoad: true)[1] == Coord(lake.coordinate))
+        do {
+            let a = Coord(lat: 1.3, lon: 103.8), b = Coord(lat: 1.3, lon: 103.81), c = Coord(lat: 1.3, lon: 103.82)
+            let connectors = PCNGraph(polylines: [[a, b]])
+            assert(!hasLongGap([a, b], connectors: connectors, roads: nil), "a long mapped edge is fine")
+            assert(hasLongGap([a, b, c], connectors: connectors, roads: nil), "warn about a gap within a longer trip")
+            let stops = [103.800, 103.803, 103.805].map { Coord(lat: 1.380, lon: $0) }
+            let elevated = stops.map { Coord($0.cl, alt: 5) }
+            assert(hasLongGap(elevated, waypoints: stops, connectors: connectors, roads: nil), "warn for short unmapped legs on an old save")
+            let short = [Coord(lat: 1.380, lon: 103.800), Coord(lat: 1.380, lon: 103.801)]
+            assert(hasLongGap(short, connectors: connectors, roads: nil), "a short straight fallback still needs a warning")
+        }
         assert(stopIndex(along: 500, pinAlongs: [0, 1000]) == 1, "between start and finish")
+        assert(stopIndex(along: 1000, pinAlongs: [0, 1000, 2000]) == 1, "insert before an equal offset")
         assert(stopIndex(along: 1500, pinAlongs: [0, 1000, 2000]) == 2, "after the middle pin")
         assert(stopIndex(along: 200, pinAlongs: [0, 1000, 2000]) == 1, "before the middle pin")
         assert(stopIndex(along: 9000, pinAlongs: [0, 1000, 2000]) == 2, "never after the finish")
     }
+    #endif
 
     /// Kit's quick picks now, saved; the model's later if it answers for this same line.
     private func pick() async {
         guard route.mode != .fast, route.polyline.count > 1 else { return }
-        let (line, mode, profile) = (route.polyline, route.mode, profile)
-        let level = RiderLevel.effective(profile: profile, rides: rides)
+        let (line, mode, profile, level) = (route.polyline, route.mode, profile, level)
         let (found, stops) = await Task.detached {
             (Kit.picks(along: line, mode: mode, profile: profile), RestStops.along(line, mode: mode, level: level))
         }.value
-        guard route.polyline == line else { return }
+        guard !gone, route.polyline == line else { return }
         kitByModel = false
-        restLevel = level
         route.sightData = found.quick.isEmpty ? nil : Blob.encode(found.quick)
         route.restStopData = stops.isEmpty ? nil : Blob.encode(stops)
         try? context.save()
@@ -341,7 +509,7 @@ struct RouteDetailView: View {
             // Not once the ride has started: it already copied the quick picks, and the
             // saved route should show what's being ridden.
             guard let better = await KitModel.refine(line: line, quick: found.quick, candidates: found.candidates, profile: profile),
-                  route.polyline == line, trip.route == nil else { return }
+                  !gone, route.polyline == line, trip.route == nil else { return }
             route.sightData = Blob.encode(better)
             kitByModel = true
             try? context.save()
@@ -350,7 +518,7 @@ struct RouteDetailView: View {
 
     /// Fit the whole route on screen with a little air around it.
     private func frameRoute() {
-        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), pad: 1.6)
+        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: sideways ? 0 : lowHeight)
     }
 }
 
