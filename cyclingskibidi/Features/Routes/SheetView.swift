@@ -23,7 +23,7 @@ struct SheetView: View {
     let startStatus: (allowed: Bool, warning: String?)
     let bike: BikeType
     var restLevel: RiderLevel = .regular
-    /// Kit's after-dark line (`nightLine`); nil by day. Grows the collapsed brief to `nightDetent`.
+    /// Kit's after-dark line (`nightLine`); nil by day.
     var night: String? = nil
     /// What the lit re-plan did. Shown in place of the Lit route button once it ran.
     var litNote: String? = nil
@@ -32,6 +32,8 @@ struct SheetView: View {
     /// Drop the park-and-walk and ride to the door; nil hides the button.
     var onRideToDoor: (() -> Void)? = nil
     @Binding var currentDetent: PresentationDetent
+    /// The collapsed brief's own height, so the sheet can fit it exactly.
+    var onBriefHeight: (CGFloat) -> Void = { _ in }
     var onStart: () -> Void
     var onReplan: () -> Void = {}
     /// Ride to this sight as a stop, or drop it. Nil hides the actions.
@@ -51,11 +53,13 @@ struct SheetView: View {
     @State private var hazards: [(hazard: Hazard, along: Double, at: Coord)] = []
     @State private var showHazards = false
 
-    /// Just the summary line and Start: no empty space above the button.
-    static let collapsedDetent = PresentationDetent.height(160)
-    /// Room for Kit's night bubble or the pinned distance and Start at large text sizes.
-    static let nightDetent = PresentationDetent.height(320)
+    /// Just the summary line and Start, until the brief is measured.
+    static let collapsedHeight: CGFloat = 160
+    static let collapsedDetent = PresentationDetent.height(collapsedHeight)
+    /// Room for the pinned distance and Start at large text sizes, or the kids' warning.
+    static let tallHeight: CGFloat = 320
     private var collapsed: Bool { currentDetent != .large }
+    private var short: Bool { collapsed && !dynamicTypeSize.isAccessibilitySize && kidsWarning == nil }
 
     private var scanID: [AnyHashable] {
         [AnyHashable(route.polylineData), AnyHashable(route.noBikeData)] + closures.active.map { AnyHashable($0.id) }
@@ -73,25 +77,18 @@ struct SheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 20).padding(.top, 24)
             }
-            if collapsed && !dynamicTypeSize.isAccessibilitySize && kidsWarning == nil {
-                let brief = VStack(spacing: 0) {
-                    summary
-                    nightBubble.padding(.horizontal, 20).padding(.top, 16)
-                }
-                let start = startButton.padding(.horizontal, 20)
-                // Keep Start clear of the sheet edge when the tag wraps or the night note grows.
-                ViewThatFits(in: .vertical) {
-                    VStack(spacing: 0) {
-                        brief.padding(.top, 24)
-                        start.padding(.top, 16)
-                        Spacer(minLength: 0)
+            if short {
+                // The sheet is as tall as this; it scrolls only if the screen can't fit it.
+                ScrollView {
+                    VStack(spacing: 16) {
+                        summary
+                        nightBubble.padding(.horizontal, 20)
+                        startButton.padding(.horizontal, 20)
                     }
-                    VStack(spacing: 8) {
-                        ScrollView { brief.padding(.top, 16) }
-                        start
-                    }
+                    .padding(.vertical, 24)
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height, action: onBriefHeight)
                 }
-                .padding(.bottom, 8)
+                .scrollBounceBehavior(.basedOnSize)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
@@ -133,11 +130,14 @@ struct SheetView: View {
                 .safeAreaInset(edge: .bottom) {
                     startButton
                         .padding([.horizontal, .bottom], 20)
+                        .padding(.top, 12)
                         .frame(maxWidth: .infinity)
                         .background(KitColor.paper)   // nothing from the scroll content shows through the footer
                 }
             }
         }
+        // One colour with the footer; the short brief keeps the sheet's glass.
+        .background { if !short { KitColor.paper.ignoresSafeArea() } }
         .sheet(item: $selectedSight) { SightSheet(sight: $0) }
         .task(id: scanID) {
             let id = scanID

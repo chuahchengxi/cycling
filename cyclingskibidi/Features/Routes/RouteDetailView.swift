@@ -19,6 +19,8 @@ struct RouteDetailView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var sideways: Bool { verticalSizeClass == .compact }
     @Query private var obstacles: [Obstacle]
     @Environment(\.riderLevel) private var level
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
@@ -38,7 +40,9 @@ struct RouteDetailView: View {
         #endif
         return SheetView.collapsedDetent
     }()
+    @State private var briefHeight = SheetView.collapsedHeight
     @State private var focus: MapFocus?
+    @State private var movedMap = false
     /// Bundled closures and the rider's own closed marks this route rides — checked when opened.
     @State private var closureHits: (active: [Closure], expired: [Closure]) = ([], [])
     @State private var replanning = false
@@ -48,6 +52,8 @@ struct RouteDetailView: View {
     @State private var bikeNote: String?
     @State private var gapCheck: (id: [AnyHashable], gap: Bool, reverse: Bool)?
     @State private var startWhenChecked: [AnyHashable]?
+    /// Deleted from the list while this screen's work was still running: touching it would crash.
+    private var gone: Bool { route.modelContext == nil }
     private var gapID: [AnyHashable] { [route.polylineData, route.waypointData, route.fallbackData, route.bike, profile.bike] }
     private var startStatus: (allowed: Bool, warning: String?) {
         Self.startStatus(planned: route.bike, bike: profile.bike, gap: gapCheck?.id == gapID ? gapCheck?.gap : nil,
@@ -65,7 +71,9 @@ struct RouteDetailView: View {
     @State private var litNote: String?
     @State private var kitByModel = false
     /// Saving a quick route: it gets a name and joins Routes.
+    /// The brief closes first, then the screen asks: a question on the brief would go when the phone turns.
     @State private var naming = false
+    @State private var askName = false
     @State private var saveName = ""
     /// The title was tapped: where the route starts and ends, under the bar.
     @State private var showEnds = false
@@ -80,10 +88,11 @@ struct RouteDetailView: View {
     private var night: String? {
         route.polyline.first.flatMap { SheetView.nightLine(start: Sun.now, seconds: route.currentExpectedSeconds(for: profile.bike, level: level), at: $0) }
     }
-    private var lowDetent: PresentationDetent {
+    private var lowHeight: CGFloat {
         let kidsFast = RoutePathKind.kidsWarning(bike: profile.bike, mode: route.mode) != nil
-        return dynamicTypeSize.isAccessibilitySize || night != nil || kidsFast || startStatus.warning != nil ? SheetView.nightDetent : SheetView.collapsedDetent
+        return dynamicTypeSize.isAccessibilitySize || kidsFast ? SheetView.tallHeight : briefHeight
     }
+    private var lowDetent: PresentationDetent { .height(lowHeight) }
 
     private var blockingClosures: [Closure] { closureHits.active.filter { $0.kind == .closure } }
 
@@ -105,8 +114,15 @@ struct RouteDetailView: View {
                        c.circles.map { MapDisc(center: .init(latitude: $0.lat, longitude: $0.lon), radius: $0.radiusM,
                                                color: .systemRed.withAlphaComponent(c.kind == .closure ? 0.3 : 0.15)) }
                    },
-                   pins: mapPins, focus: focus, showsUser: true)
-        .ignoresSafeArea()
+                   pins: mapPins, focus: focus, showsUser: true, onUserMove: { movedMap = true },
+                   covered: UIEdgeInsets(top: 56, left: 0, bottom: sideways ? 0 : lowHeight + 14, right: 0))
+        .ignoresSafeArea(edges: sideways ? [.vertical, .trailing] : .all)   // sideways it starts beside the panel
+        // The brief was measured, or the phone turned: frame again, unless the rider has moved the map.
+        // Once a turn of the phone has settled, so it fits the map's new shape.
+        .task(id: [lowHeight, sideways ? 1 : 0]) {
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled, !movedMap { frameRoute() }
+        }
         // The map fills the screen; Back and the title float on their own glass (no bar blur).
         .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
         .navigationBarBackButtonHidden(true)
@@ -115,7 +131,7 @@ struct RouteDetailView: View {
                 MapTopBar(title: route.name, onBack: { backPending = true; sheetShown = false },
                           onTitle: { withAnimation(.snappy) { showEnds.toggle() } }, titleExpanded: showEnds) {
                     if route.isQuick {
-                        Button("Save") { saveName = ""; naming = true }
+                        Button("Save") { saveName = ""; naming = true; sheetShown = false }
                             .font(.headline).padding(.horizontal, 16).frame(minHeight: 48).mapGlass(.capsule)
                     }
                 }
@@ -164,7 +180,18 @@ struct RouteDetailView: View {
             guard route.mode != .fast, route.polyline.count > 1 else { return }
             await pick()
         }
-        .sheet(isPresented: $sheetShown, onDismiss: {
+        .alert("Save this route", isPresented: $askName) {
+            TextField("Route name", text: $saveName)
+            Button("Save") {
+                let name = saveName.trimmed
+                route.name = name.isEmpty ? "Route \(route.createdAt.formatted(date: .abbreviated, time: .shortened))" : name
+                route.isQuick = false
+                try? context.save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("It moves from Quick routes to your Routes.") }
+        .onChange(of: askName) { if !askName { naming = false; sheetShown = true } }
+        .mapPanel(isPresented: $sheetShown, onDismiss: {
             // Begin navigation only once the brief sheet is fully dismissed.
             // Presenting the navigate cover while this sheet is still up is the
             // "the current sheet is blocking the next one" failure.
@@ -174,12 +201,14 @@ struct RouteDetailView: View {
                 else { sheetShown = true }
             }
             if backPending { backPending = false; dismiss() }
+            else if naming { askName = true }
         }) {
             SheetView(route: route, obstacles: nearby, closures: closureHits, replanning: replanning, kitByModel: kitByModel, bikeNote: bikeNote,
                       startStatus: startStatus, bike: profile.bike, restLevel: level,
                       night: night, litNote: litNote, onLitRoute: { replan(lit: true) },
                       onRideToDoor: route.walkLeg == nil ? nil : { rideToDoor() },
-                      currentDetent: $detent, onStart: {
+                      currentDetent: sideways ? .constant(.large) : $detent,
+                      onBriefHeight: { briefHeight = $0 }, onStart: {
                 // Saved routes are rechecked at ride start too: a closure may have begun since opening.
                 checkClosures()
                 replanFailed = false
@@ -190,16 +219,6 @@ struct RouteDetailView: View {
                 Button("Ride anyway") { start() }
                 Button("Cancel", role: .cancel) {}
             }
-            // Presented from the brief: only the topmost sheet can present.
-            .alert("Save this route", isPresented: $naming) {
-                TextField("Route name", text: $saveName)
-                Button("Save") {
-                    route.name = saveName.isEmpty ? "Route \(route.createdAt.formatted(date: .abbreviated, time: .shortened))" : saveName
-                    route.isQuick = false
-                    try? context.save()
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("It moves from Quick routes to your Routes.") }
             // From the brief: only the topmost sheet can present another.
             .sheet(item: $detailSight) { SightSheet(sight: $0) }
             .presentationDetents([lowDetent, .large], selection: $detent)
@@ -304,6 +323,7 @@ struct RouteDetailView: View {
                 plan = nil
                 bikeNote = error.localizedDescription   // no legal way for this bike: say so, keep the old line
             }
+            guard !gone else { return }
             if let plan, plan.polyline.count > 1 {
                 // Commit edits only once their replacement geometry is available.
                 if let pins { route.waypointData = Blob.encode(pins) }
@@ -354,7 +374,7 @@ struct RouteDetailView: View {
                 let near = roads?.nearest(Coord(sight.coordinate), radius: PCNRouting.gapEpsilon, bike: bike) != nil
                 return Self.adding(sight, to: pins, line: line.coordinates, shape: shape, nearRoad: near)
             }.value
-            guard route.waypoints == pins, route.polyline == line else { return }
+            guard !gone, route.waypoints == pins, route.polyline == line else { return }
             replan(pins: updated)
         }
     }
@@ -480,7 +500,7 @@ struct RouteDetailView: View {
         let (found, stops) = await Task.detached {
             (Kit.picks(along: line, mode: mode, profile: profile), RestStops.along(line, mode: mode, level: level))
         }.value
-        guard route.polyline == line else { return }
+        guard !gone, route.polyline == line else { return }
         kitByModel = false
         route.sightData = found.quick.isEmpty ? nil : Blob.encode(found.quick)
         route.restStopData = stops.isEmpty ? nil : Blob.encode(stops)
@@ -489,7 +509,7 @@ struct RouteDetailView: View {
             // Not once the ride has started: it already copied the quick picks, and the
             // saved route should show what's being ridden.
             guard let better = await KitModel.refine(line: line, quick: found.quick, candidates: found.candidates, profile: profile),
-                  route.polyline == line, trip.route == nil else { return }
+                  !gone, route.polyline == line, trip.route == nil else { return }
             route.sightData = Blob.encode(better)
             kitByModel = true
             try? context.save()
@@ -498,7 +518,7 @@ struct RouteDetailView: View {
 
     /// Fit the whole route on screen with a little air around it.
     private func frameRoute() {
-        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: lowDetent == SheetView.collapsedDetent ? 160 : 320)
+        focus = .fit(route.polyline.coordinates + (route.walkLeg?.polyline.coordinates ?? []), sheetHeight: sideways ? 0 : lowHeight)
     }
 }
 

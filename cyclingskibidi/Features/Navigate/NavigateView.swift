@@ -18,6 +18,8 @@ struct NavigateView: View {
     @Environment(Trip.self) private var trip
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var sideways: Bool { verticalSizeClass == .compact }
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     @Query private var obstacles: [Obstacle]
@@ -39,6 +41,8 @@ struct NavigateView: View {
     /// A sight the rider tapped on the map: its full brief in a Kit card. (Passing one goes in the banner.)
     @State private var tappedSight: Sight?
     @State private var confirmEnd = false
+    /// End ride tapped: the panel closes, then the ride screen asks. A question on the panel would go when the phone turns.
+    @State private var ending = false
     /// "Sunset: lights on" in the banner for 8 s, once per ride.
     @State private var sunsetBanner = false
 
@@ -69,18 +73,20 @@ struct NavigateView: View {
     /// Collapsed nav-sheet detent. The side buttons clear this plus the home-
     /// indicator inset the sheet sits on, so the bottom one isn't tucked under it.
     private static let collapsedSheet: CGFloat = 190
+    /// What the sheet covers at the bottom: nothing on its side, where it's a panel on the left.
+    private var sheetHeight: CGFloat { sideways ? 0 : Self.collapsedSheet }
 
     private var navigating: some View {
         GeometryReader { geo in
-            let clearance = geo.safeAreaInsets.bottom + Self.collapsedSheet + 12
+            let clearance = geo.safeAreaInsets.bottom + sheetHeight + 12
             ZStack(alignment: .top) {
-                map
+                map.ignoresSafeArea(edges: showSheet && !ending ? [.top, .trailing] : [.top, .horizontal])   // beside the side panel, if it's there
                 if dynamicTypeSize.isAccessibilitySize {
                     // Leave room below the scrollable guidance for the map and its buttons.
                     VStack(alignment: .trailing, spacing: 10) {
                         ScrollView { guidance }
                             .scrollBounceBehavior(.basedOnSize)
-                            .frame(maxHeight: max(0, geo.size.height - Self.collapsedSheet) / 2)
+                            .frame(maxHeight: max(0, geo.size.height - sheetHeight) / 2)
                         if bannerMessage?.kind == .passing {
                             HStack(spacing: 8) {
                                 KitButton(title: "Stop here", style: .primary, action: stopHere)
@@ -103,9 +109,9 @@ struct NavigateView: View {
             .overlay { tappedSightCard }
             .overlay(alignment: .bottom) { parkCard.padding(.bottom, clearance) }
             .overlay { arrivedCard }
+            .overlay(alignment: .bottom) { if placing { placementBar } }   // under the takeovers, or it covers their buttons
             .overlay { kitAlarm }
             .overlay { fallOverlay }
-            .overlay(alignment: .bottom) { if placing { placementBar } }
             .animation(.default, value: recorder.passingSight?.id)
             .animation(.default, value: tappedSight?.id)
             .animation(.default, value: placing)
@@ -137,7 +143,11 @@ struct NavigateView: View {
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: recorder.fallPhase) { _, phase in
             guard phase != .none else { return }
-            pending = nil; placing = false   // the takeover must not sit under the obstacle form
+            pending = nil; placing = false; confirmEnd = false; ending = false   // the takeover must not sit under a form or question
+            showSheet = true   // placing had put the panel away; it's back after "I'm OK"
+        }
+        .onChange(of: recorder.alarm?.key) { _, key in
+            if key != nil { confirmEnd = false; ending = false }   // nor a warning under "End this ride?"
         }
         // The countdown's deadline lives on the recorder; the view just ticks it.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
@@ -150,10 +160,11 @@ struct NavigateView: View {
         }
         // Every marked hazard warns on approach, whatever route is being ridden.
         .onChange(of: obstacles, initial: true) { recorder.hazards = obstacles.filter(\.isActive) }
-        .sheet(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
-            get: { showSheet && !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none },
-            set: { if !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } })) {
-            navSheet
+        .mapPanel(isPresented: Binding(   // a full-screen takeover hides the nav sheet, whoever asks for it back
+            get: { showSheet && !ending && !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none },
+            set: { if !recorder.arrived && recorder.alarm == nil && recorder.fallPhase == .none { showSheet = $0 } }),
+                  onDismiss: { if ending { confirmEnd = true } }) {
+            Group { if sideways { ScrollView { navSheet } } else { navSheet } }
                 // The 190 pt detent can't grow, so its numbers stop at AX1 and shrink rather than truncate.
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .minimumScaleFactor(0.6)
@@ -168,6 +179,11 @@ struct NavigateView: View {
             ObstacleReportView(coordinate: item.coordinate, onSaveClosed: { recorder.rerouteAround(closed: $0) })
                 .presentationDetents([.medium])
         }
+        .alert("End this ride?", isPresented: $confirmEnd) {
+            Button("End ride", role: .destructive, action: end)
+            Button("Keep riding", role: .cancel) {}
+        } message: { Text("Your ride is saved to your stats.") }
+        .onChange(of: confirmEnd) { if !confirmEnd { ending = false } }
         .alert("Location is off", isPresented: .constant(recorder.authorizationDenied)) {
             Button("Open Settings") {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -207,6 +223,7 @@ struct NavigateView: View {
             }
         }
         .padding(.horizontal, 12)
+        .padding(.top, sideways ? 12 : 0)   // no status bar to sit under
     }
 
     private func stopHere() {
@@ -420,12 +437,12 @@ struct NavigateView: View {
                 .layoutPriority(detent == .large ? 0 : -1)
             }
 
-            if detent != .height(190) {
+            if sideways || detent != .height(190) {
                 controls.padding(.top, 18)
             }
-            if detent == .large {
+            if sideways || detent == .large {
                 Divider().padding(.top, 12)
-                turnList
+                if sideways { turns } else { ScrollView { turns } }
             }
             Spacer(minLength: 0).layoutPriority(-2)
         }
@@ -451,11 +468,7 @@ struct NavigateView: View {
                     }
                 }
                 // A hold, so a bump or a wet glove can't end the ride.
-                KitButton(title: "End ride", icon: "kit-icon-stop", style: .destructive) { confirmEnd = true }
-                    .confirmationDialog("End this ride?", isPresented: $confirmEnd, titleVisibility: .visible) {
-                        Button("End ride", role: .destructive, action: end)
-                        Button("Keep riding", role: .cancel) {}
-                    } message: { Text("Your ride is saved to your stats.") }
+                KitButton(title: "End ride", icon: "kit-icon-stop", style: .destructive) { ending = true }
             }
             if recorder.stage == .riding {
                 // Answered from the bundled places, then ridden to as the next stop.
@@ -479,16 +492,14 @@ struct NavigateView: View {
         .padding(.bottom, 12)
     }
 
-    private var turnList: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                ForEach(recorder.upcomingSteps) { step in
-                    StepRow(step: step,
-                            distanceLabel: Fmt.km(max(0, step.maneuverOffset - recorder.distanceAlong)))
-                }
+    private var turns: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ForEach(recorder.upcomingSteps) { step in
+                StepRow(step: step,
+                        distanceLabel: Fmt.km(max(0, step.maneuverOffset - recorder.distanceAlong)))
             }
-            .padding(20)
         }
+        .padding(20)
     }
 
     // MARK: Actions

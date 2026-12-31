@@ -118,6 +118,7 @@ private struct SourceStep: View {
     }
 
     @State private var showingMap = false
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
     @State private var importingFile = false
     @State private var busy = false
     @State private var message: String?
@@ -173,7 +174,7 @@ private struct SourceStep: View {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.body)
-                    .frame(width: 24)
+                    .frame(width: iconWidth)
                     .foregroundStyle(KitColor.ink)
                 Text(title).font(.body)
                 Spacer(minLength: 4)
@@ -207,7 +208,7 @@ private struct SourceStep: View {
             let plan = try await Routing.plan(through: waypoints, mode: mode, bike: RiderProfile.stored.bike, level: level)
             activeSheet = .preview(PreviewBox(name: parsed.name, waypoints: waypoints, plan: plan))
         } catch {
-            message = error.localizedDescription
+            message = (error as? RoutingError)?.errorDescription ?? "I couldn't read that file. Is it a GPX file?"
         }
     }
 }
@@ -297,7 +298,7 @@ private struct RoutePreview: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            ScrollView { VStack(spacing: 16) {   // scrolls, so the keyboard never covers the name
                 RouteSketch(coords: plan.polyline).frame(height: 160)
                 FlowLayout {
                     Pill(text: Fmt.km(plan.distance))
@@ -307,9 +308,8 @@ private struct RoutePreview: View {
                 }
                 RentalTimeNote(bike: plan.bike)
                 TextField("Route name", text: $editedName).textFieldStyle(.roundedBorder)
-                Spacer()
             }
-            .padding(20)
+            .padding(20) }
             .navigationTitle("Save route")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -321,7 +321,7 @@ private struct RoutePreview: View {
     }
 
     private func save() {
-        let route = Route.make(name: editedName.isEmpty ? name : editedName,
+        let route = Route.make(name: editedName.trimmed.isEmpty ? name : editedName.trimmed,
                                mode: mode, waypoints: waypoints, plan: plan)
         route.scenicRaw = 0   // an imported ride is kept as ridden; re-plans don't bend it
         context.insert(route)

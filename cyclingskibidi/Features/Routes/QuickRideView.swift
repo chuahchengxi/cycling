@@ -17,11 +17,13 @@ struct QuickRideView: View {
     @Environment(Trip.self) private var trip
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var recent: [Route]
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var day = Closures.sg.startOfDay(for: Closures.now)
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     private var bike: BikeType { RiderProfile.decode(profileRaw)?.bike ?? .regular }
 
     @State private var query = ""
+    @State private var searching = false
     @State private var mode: RideMode = .moderate
     @State private var here: CLLocationCoordinate2D?
     @State private var request: QuickRideRequest?
@@ -45,6 +47,7 @@ struct QuickRideView: View {
         assert(visibleResults(("xyz", []), for: "park") == nil, "Hide the old no-match message too")
         assert(visibleResults(("park", [park]), for: "park")?.first?.id == park.id)
         assert(visibleResults(("xyz", []), for: "xyz")?.isEmpty == true)
+        assert(Fmt.duration(0) == "0 min" && Fmt.duration(5) == "1 min", "no movement is no time")
     }
     #endif
 
@@ -57,7 +60,9 @@ struct QuickRideView: View {
                     .contentTransition(.opacity)
 
                 KitHeader("How fast?")
-                HStack(spacing: 10) { ForEach(RideMode.allCases) { modeTile($0) } }
+                (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
+                    ForEach(RideMode.allCases) { modeTile($0) }
+                }
                 Text(mode.subtitle(for: bike, level: level)).font(.footnote).foregroundStyle(KitColor.muted)
                     .contentTransition(.opacity)
 
@@ -75,7 +80,7 @@ struct QuickRideView: View {
         }
         .kitScreen()
         .navigationTitle("Ride")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
+        .searchable(text: $query, isPresented: $searching, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -115,6 +120,7 @@ struct QuickRideView: View {
                 pendingOpen = route
                 request = nil
                 query = ""
+                searching = false
             }
             .id(ride.id)
         }

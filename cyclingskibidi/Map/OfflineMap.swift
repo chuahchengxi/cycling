@@ -130,6 +130,24 @@ struct OfflineMap: UIViewRepresentable {
     var rotates = false
     /// After sunset on a ride: the dark tiles, as in dark mode.
     var night = false
+    /// What floats over the map inside its safe area (title bar, bottom sheet): a place's card opens clear of it.
+    var covered = UIEdgeInsets.zero
+
+    /// How far to pan so `card` sits inside `clear`; a card too tall for it keeps its top (the close button) in view.
+    nonisolated static func pan(_ card: CGRect, into clear: CGRect) -> CGPoint {
+        func shift(_ a: CGFloat, _ b: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat { a < lo || b - a > hi - lo ? a - lo : max(0, b - hi) }
+        return CGPoint(x: shift(card.minX, card.maxX, clear.minX, clear.maxX), y: shift(card.minY, card.maxY, clear.minY, clear.maxY))
+    }
+
+    #if DEBUG
+    static func selfCheckPan() {
+        let clear = CGRect(x: 0, y: 100, width: 400, height: 500)
+        assert(pan(CGRect(x: 50, y: 150, width: 300, height: 300), into: clear) == .zero, "a card in the clear stays put")
+        assert(pan(CGRect(x: 50, y: 60, width: 300, height: 300), into: clear) == CGPoint(x: 0, y: -40), "out from under the title bar")
+        assert(pan(CGRect(x: 150, y: 400, width: 300, height: 300), into: clear) == CGPoint(x: 50, y: 100), "up from the sheet, in from the side")
+        assert(pan(CGRect(x: 0, y: 200, width: 300, height: 600), into: clear).y == 100, "too tall: the close button stays in view")
+    }
+    #endif
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -140,7 +158,7 @@ struct OfflineMap: UIViewRepresentable {
         context.coordinator.parent = self
         context.coordinator.applyTheme(map)
         map.pointOfInterestFilter = .excludingAll
-        map.showsCompass = false   // our own compass, placed under the locate button so they never overlap
+        map.showsCompass = false   // planning maps stay north-up; on a ride it would poke out from behind the turn banner
         map.isRotateEnabled = rotates
         map.cameraBoundary = MKMapView.CameraBoundary(coordinateRegion: TilePack.coverage)
         map.cameraZoomRange = MKMapView.CameraZoomRange(minCenterCoordinateDistance: 150, maxCenterCoordinateDistance: 90_000)
@@ -153,13 +171,10 @@ struct OfflineMap: UIViewRepresentable {
             coordinator.applyTheme(map)
         }
 
-        // Native controls, left as iOS draws them (restyling the tracking button made it
-        // flip between pill and square). The compass sits under the locate button.
-        let compass = MKCompassButton(mapView: map)
-        compass.compassVisibility = .adaptive
-        compass.translatesAutoresizingMaskIntoConstraints = false
-        map.addSubview(compass)
-        var compassTop = compass.topAnchor.constraint(equalTo: map.safeAreaLayoutGuide.topAnchor, constant: 10)
+        map.registerForTraitChanges([UITraitVerticalSizeClass.self]) { (map: MKMapView, _) in coordinator.turned(map) }
+
+        // The native control, left as iOS draws it (restyling the tracking button made it
+        // flip between pill and square).
         if showsUserButton {
             // On a Liquid Glass disc, so it reads as a button rather than a stray arrow.
             let glass = UIVisualEffectView()
@@ -184,12 +199,7 @@ struct OfflineMap: UIViewRepresentable {
                 glass.trailingAnchor.constraint(equalTo: map.safeAreaLayoutGuide.trailingAnchor, constant: -12),
                 glass.topAnchor.constraint(equalTo: map.safeAreaLayoutGuide.topAnchor, constant: 12),
             ])
-            compassTop = compass.topAnchor.constraint(equalTo: glass.bottomAnchor, constant: 10)
-            NSLayoutConstraint.activate([compass.centerXAnchor.constraint(equalTo: glass.centerXAnchor)])
-        } else {
-            NSLayoutConstraint.activate([compass.trailingAnchor.constraint(equalTo: map.safeAreaLayoutGuide.trailingAnchor, constant: -10)])
         }
-        compassTop.isActive = true
         return map
     }
 
@@ -384,8 +394,8 @@ struct OfflineMap: UIViewRepresentable {
                 v.markerTintColor = tint
                 v.titleVisibility = .hidden
                 v.displayPriority = .required
-                // Only route flags outrank a place's card; rest-stop markers must not cover its address.
-                v.zPriority = (a.pin.id == "start" || a.pin.id == "finish" || a.pin.onTop) ? .max : .defaultUnselected
+                // Route flags stand over other pins, but never over a place's card.
+                v.zPriority = (a.pin.id == "start" || a.pin.id == "finish" || a.pin.onTop) ? MKAnnotationViewZPriority(rawValue: MKAnnotationViewZPriority.max.rawValue - 1) : .defaultUnselected
                 return v
             case .view(let content):
                 let v = MKAnnotationView(annotation: a, reuseIdentifier: nil)
@@ -399,7 +409,8 @@ struct OfflineMap: UIViewRepresentable {
                 if a.pin.onTop { v.zPriority = MKAnnotationViewZPriority(rawValue: MKAnnotationViewZPriority.max.rawValue - 2) }
                 if a.pin.callout {
                     v.centerOffset = CGPoint(x: 0, y: -size.height / 2 - 18)   // tail tip just above the place's badge
-                    v.zPriority = MKAnnotationViewZPriority(rawValue: MKAnnotationViewZPriority.max.rawValue - 1)   // under the flags only
+                    v.zPriority = .max
+                    v.isAccessibilityElement = false   // VoiceOver reaches the card's own text and buttons
                 }
                 v.accessibilityLabel = a.pin.title
                 objc_setAssociatedObject(v, &hostKey, host, .OBJC_ASSOCIATION_RETAIN)
@@ -415,18 +426,36 @@ struct OfflineMap: UIViewRepresentable {
 
         /// A callout near the edge pans the map just enough to show all of it.
         func mapView(_ map: MKMapView, didAdd views: [MKAnnotationView]) {
-            guard let v = views.first(where: { ($0.annotation as? PinAnnotation)?.pin.callout == true }) else { return }
-            let safe = map.bounds.inset(by: map.safeAreaInsets).insetBy(dx: 8, dy: 8)
-            let f = v.convert(v.bounds, to: map)
-            let dx = f.minX < safe.minX ? f.minX - safe.minX : f.maxX > safe.maxX ? f.maxX - safe.maxX : 0
-            let dy = f.minY < safe.minY ? f.minY - safe.minY : f.maxY > safe.maxY ? f.maxY - safe.maxY : 0
-            guard dx != 0 || dy != 0 else { return }
-            let mid = CGPoint(x: map.bounds.midX + dx, y: map.bounds.midY + dy)
+            showCard(views.first { ($0.annotation as? PinAnnotation)?.pin.callout == true }, on: map)
+        }
+
+        private var turnedAt = Date.distantPast
+        /// The phone turned: an open card goes back in the clear, now and after any reframing that follows.
+        func turned(_ map: MKMapView) {
+            turnedAt = .now
+            Task { [weak self, weak map] in
+                try? await Task.sleep(for: .milliseconds(700))
+                if let self, let map { self.showOpenCard(on: map) }
+            }
+        }
+        private func showOpenCard(on map: MKMapView) {
+            let card = map.annotations.first { ($0 as? PinAnnotation)?.pin.callout == true }
+            showCard(card.flatMap(map.view(for:)), on: map)
+        }
+
+        private func showCard(_ v: MKAnnotationView?, on map: MKMapView) {
+            guard let v else { return }
+            let clear = map.bounds.inset(by: map.safeAreaInsets).inset(by: parent?.covered ?? .zero).insetBy(dx: 8, dy: 8)
+            let d = OfflineMap.pan(v.convert(v.bounds, to: map), into: clear)
+            guard abs(d.x) >= 1 || abs(d.y) >= 1 else { return }
+            let now = map.convert(map.centerCoordinate, toPointTo: map)
+            let mid = CGPoint(x: now.x + d.x, y: now.y + d.y)
             map.setCenter(map.convert(mid, toCoordinateFrom: map), animated: true)
         }
 
         func mapView(_ map: MKMapView, regionDidChangeAnimated animated: Bool) {
             parent?.onRegionChange?(map.region)
+            if Date.now.timeIntervalSince(turnedAt) < 2 { showOpenCard(on: map) }
         }
     }
 }

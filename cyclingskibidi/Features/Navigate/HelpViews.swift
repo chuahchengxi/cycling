@@ -9,15 +9,33 @@
 import SwiftUI
 import CoreLocation
 
-/// A safety screen's layout: as designed at everyday text sizes, scrolling if it must. Above those,
-/// if it no longer fits, `pinned` takes over: the buttons stay on screen and only the text scrolls.
-struct PinnedWhenLarge<Usual: View, Pinned: View>: View {
+/// A safety screen's layout: as designed at everyday text sizes, scrolling if it must. Above those, if it
+/// no longer fits, the buttons stay on screen and only the text scrolls. On its side: text left, buttons right.
+struct SafetyLayout<Usual: View, Message: View, Actions: View>: View {
     let usual: Usual
-    @ViewBuilder let pinned: Pinned
+    let message: Message
+    let actions: Actions
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
-        if typeSize <= .large { ScrollView { usual } } else { ViewThatFits(in: .vertical) { usual; pinned } }
+        if verticalSizeClass == .compact {
+            HStack(spacing: 0) { text; buttons.frame(width: 320) }
+        } else if typeSize <= .large {
+            ScrollView { usual }
+        } else {
+            ViewThatFits(in: .vertical) {
+                usual
+                VStack(spacing: 12) { text; buttons.padding(.bottom, 24) }
+            }
+        }
+    }
+
+    private var text: some View {
+        ScrollView { message.frame(maxWidth: .infinity, alignment: .leading).padding(16) }
+    }
+    private var buttons: some View {
+        actions.fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16)
     }
 }
 
@@ -63,17 +81,7 @@ struct AreYouOKView: View {
                 actions.padding(.top, 24)
             }
             .padding(24)
-            PinnedWhenLarge(usual: usual) {
-                VStack(spacing: 12) {
-                    ScrollView {
-                        message.frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
-                    }
-                    actions.fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 24)
-                }
-            }
+            SafetyLayout(usual: usual, message: message, actions: actions)
             .frame(maxHeight: .infinity, alignment: .top)
             .scrollBounceBehavior(.basedOnSize)
             .onChange(of: seconds, initial: true) { _, n in
@@ -144,17 +152,7 @@ struct HelpAlarmView: View {
                 actions
             }
             .padding(24)
-            PinnedWhenLarge(usual: usual) {
-                VStack(spacing: 12) {
-                    ScrollView {
-                        message.frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
-                    }
-                    actions.fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 24)
-                }
-            }
+            SafetyLayout(usual: usual, message: message, actions: actions)
             .foregroundStyle(paper)
             .frame(maxHeight: .infinity, alignment: .top)
             .scrollBounceBehavior(.basedOnSize)

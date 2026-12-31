@@ -56,7 +56,8 @@ struct StatsView: View {
                     quickSection
                     ridesSection
                 }
-                .padding(16)
+                .padding(.vertical, 16)
+                .scenePadding(.horizontal)   // in line with the large title on every iPhone
             }
             .kitScreen()
             .navigationDestination(for: Ride.self) { RideDetailView(ride: $0) }
@@ -81,6 +82,7 @@ struct StatsView: View {
                     Text(option.rawValue)
                         .font(.footnote.weight(.semibold))
                         .lineLimit(1).minimumScaleFactor(0.6)
+                        .padding(.horizontal, 4)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .foregroundStyle(window == option ? KitColor.paper : KitColor.ink)
                         .background(window == option ? KitColor.ink : KitColor.paper)
@@ -95,6 +97,7 @@ struct StatsView: View {
         }
         .background(KitColor.paper)
         .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)   // four labels share one row
     }
 
     private var totalsGrid: some View {
@@ -103,8 +106,7 @@ struct StatsView: View {
             let distance = splitValueUnit(Fmt.km(totalDistance))
             statTile(caption: "Distance", value: distance.0, unit: distance.1)
 
-            let moving = totalTime
-            statTile(caption: "Moving", value: moving > 0 ? Fmt.duration(moving) : "0 min")
+            statTile(caption: "Moving", value: Fmt.duration(totalTime))
 
             let speed = splitValueUnit(Fmt.speed(averageSpeed))
             statTile(caption: "Avg speed", value: speed.0, unit: speed.1)
@@ -142,7 +144,7 @@ struct StatsView: View {
 
     /// Distance summed per calendar day, for the heatmap. All rides: the grid is always 20 weeks.
     private var daily: [(day: Date, km: Double)] {
-        let cal = Calendar.current
+        let cal = Closures.sg
         let grouped = Dictionary(grouping: rides) { cal.startOfDay(for: $0.startedAt) }
         return grouped
             .map { (day: $0.key, km: $0.value.reduce(0) { $0 + $1.distanceKM }) }
@@ -151,7 +153,7 @@ struct StatsView: View {
 
     /// Twenty weeks of square cells, ending today, so the grid reads like the board.
     private var heatDays: [(day: Date, km: Double)] {
-        let cal = Calendar.current
+        let cal = Closures.sg
         let today = cal.startOfDay(for: .now)
         let byDay = Dictionary(uniqueKeysWithValues: daily.map { ($0.day, $0.km) })
         return (0..<140).compactMap { offset in
