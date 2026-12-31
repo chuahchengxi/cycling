@@ -31,9 +31,11 @@ struct MapPin: Identifiable {
     var title = ""
     var look: Look
     var onTap: (() -> Void)?
+    /// A callout's close: a tap on the bare map closes it and does nothing else.
+    var onDismiss: (() -> Void)?
     /// Drawn above its coordinate (bottom edge on it) and over every other pin: Kit's card for a tapped place.
     var callout = false
-    /// Drawn above a callout too (route pins: start, finish, numbered stops).
+    /// Drawn above the other pins, under an open card (numbered stops).
     var onTop = false
 
     /// Kit's card for a place, pointing down at it, moving with the map.
@@ -43,8 +45,25 @@ struct MapPin: Identifiable {
                    PassBySightCard(sight: s, onClose: onClose, onMore: onMore)
                    CalloutTail().fill(KitColor.ink).frame(width: 20, height: 11)
                }.frame(width: 300))),
-               callout: true)
+               onDismiss: onClose, callout: true)
     }
+
+    /// Fingers are wide: a tap this close to a pin's centre was meant for the pin.
+    static let reach: CGFloat = 34
+    /// The pin a tap was meant for: the nearest one within reach.
+    static func hit(_ tap: CGPoint, _ pins: [(pin: MapPin, at: CGPoint)]) -> MapPin? {
+        pins.map { ($0.pin, hypot($0.at.x - tap.x, $0.at.y - tap.y)) }.filter { $0.1 <= reach }.min { $0.1 < $1.1 }?.0
+    }
+
+    #if DEBUG
+    static func selfCheckTaps() {
+        func pin(_ id: String) -> MapPin { MapPin(id: id, coordinate: .init(), look: .view(AnyView(EmptyView()))) }
+        let pins = [(pin: pin("a"), at: CGPoint(x: 100, y: 100)), (pin: pin("b"), at: CGPoint(x: 150, y: 100))]
+        assert(hit(CGPoint(x: 100, y: 130), pins)?.id == "a", "a near miss is still the pin's")
+        assert(hit(CGPoint(x: 128, y: 100), pins)?.id == "b", "the nearer of two")
+        assert(hit(CGPoint(x: 100, y: 140), pins) == nil, "a clear tap on the map is the map's")
+    }
+    #endif
 }
 
 /// The little triangle under a callout, pointing at its place.
@@ -107,6 +126,8 @@ struct OfflineMap: UIViewRepresentable {
     /// The rider panned, zoomed or rotated the map by hand.
     var onUserMove: (() -> Void)?
     var onMoveFinished: (() -> Void)?
+    /// Turns with a twist of two fingers. Off except on a ride: names are part of the map picture, so they'd turn too.
+    var rotates = false
     /// After sunset on a ride: the dark tiles, as in dark mode.
     var night = false
 
@@ -120,7 +141,7 @@ struct OfflineMap: UIViewRepresentable {
         context.coordinator.applyTheme(map)
         map.pointOfInterestFilter = .excludingAll
         map.showsCompass = false   // our own compass, placed under the locate button so they never overlap
-        map.isRotateEnabled = true
+        map.isRotateEnabled = rotates
         map.cameraBoundary = MKMapView.CameraBoundary(coordinateRegion: TilePack.coverage)
         map.cameraZoomRange = MKMapView.CameraZoomRange(minCenterCoordinateDistance: 150, maxCenterCoordinateDistance: 90_000)
         let fallback = MapFocus.nearby(.init(latitude: 1.293, longitude: 103.852))
@@ -230,11 +251,9 @@ struct OfflineMap: UIViewRepresentable {
                 gesture.addTarget(self, action: #selector(moved(_:)))
                 map.addGestureRecognizer(gesture)
             }
-            if parent?.onTap != nil {
-                let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
-                tap.require(toFail: doubleTap)
-                map.addGestureRecognizer(tap)
-            }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+            tap.require(toFail: doubleTap)
+            map.addGestureRecognizer(tap)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
@@ -323,12 +342,15 @@ struct OfflineMap: UIViewRepresentable {
         }
 
         @objc func tapped(_ g: UITapGestureRecognizer) {
-            guard let map = g.view as? MKMapView, let onTap = parent?.onTap else { return }
+            guard let map = g.view as? MKMapView else { return }
             let pt = g.location(in: map)
             // A tap on a pin is the pin's, not the map's.
             if sequence(first: map.hitTest(pt, with: nil), next: { $0?.superview }).contains(where: { $0 is MKAnnotationView }) { return }
-            let coord = map.convert(pt, toCoordinateFrom: map)
-            onTap(coord)
+            // Nor is one that just missed it.
+            let tappable = annotations.values.filter { $0.pin.onTap != nil }.map { (pin: $0.pin, at: map.convert($0.coordinate, toPointTo: map)) }
+            if let pin = MapPin.hit(pt, tappable) { pin.onTap?(); return }
+            if let open = annotations.values.first(where: { $0.pin.onDismiss != nil }) { open.pin.onDismiss?(); return }
+            parent?.onTap?(map.convert(pt, toCoordinateFrom: map))
         }
 
         func mapView(_ map: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -374,7 +396,7 @@ struct OfflineMap: UIViewRepresentable {
                 v.frame = host.view.frame
                 v.addSubview(host.view)
                 v.displayPriority = .required
-                if a.pin.onTop { v.zPriority = .max }
+                if a.pin.onTop { v.zPriority = MKAnnotationViewZPriority(rawValue: MKAnnotationViewZPriority.max.rawValue - 2) }
                 if a.pin.callout {
                     v.centerOffset = CGPoint(x: 0, y: -size.height / 2 - 18)   // tail tip just above the place's badge
                     v.zPriority = MKAnnotationViewZPriority(rawValue: MKAnnotationViewZPriority.max.rawValue - 1)   // under the flags only

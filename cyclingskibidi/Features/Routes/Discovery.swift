@@ -228,8 +228,29 @@ nonisolated enum Discovery {
         return picked.map { sights[$0] }.sorted { $0.offsetAlong < $1.offsetAlong }
     }
 
+    /// What a point on the map is at: the nearest named sight or station within 200 m.
+    @concurrent nonisolated static func nearestName(to c: CLLocationCoordinate2D) async -> String? {
+        places.lazy.filter { ($0.category != "artwork" && leisureCategories.contains($0.category)) || $0.category == "station" }
+            .map { ($0.name, Geo.distance(c, $0.coordinate)) }.filter { $0.1 <= 200 }.min { $0.1 < $1.1 }?.0
+    }
+
     static func prepareSearch() {
         _ = searchIndex
+        Addresses.prepare()
+    }
+
+    /// Everything a rider can type as a destination: places, street addresses and postal codes.
+    /// The bundled data answers first; Apple's search is asked only when it has no real answer.
+    nonisolated static func find(_ query: String, near center: CLLocationCoordinate2D) async -> [Sight] {
+        async let places = searchPlaces(query, near: center)
+        async let addresses = Addresses.search(query, near: center)
+        let (p, a) = await (places, addresses)
+        if a.exact { return a.hits + p }
+        guard p.isEmpty, a.hits.allSatisfy({ $0.category == "street" }) else { return p + a.hits }
+        // A search per keystroke would be refused; wait for a pause in the typing.
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled else { return [] }
+        return await Addresses.online(query) + a.hits
     }
 
     // A first query can arrive while the launch task is still building the index.
@@ -342,6 +363,8 @@ nonisolated enum Discovery {
         case "repair":              return ("wrench.and.screwdriver.fill", "Bike repair station")
         case "bikeParking":         return ("parkingsign", "Bike parking")
         case "bikeRental":          return ("bicycle", "Bike rental")
+        case "address":             return ("mappin", "Address")
+        case "street":              return ("road.lanes", "Street")
         default:                    return ("mappin.and.ellipse", "Point of interest")
         }
     }
@@ -394,6 +417,10 @@ nonisolated enum Discovery {
         _ = search("chinatown", near: hillview)
         print("Discovery: \(places.count) places, bike parking \(ms) ms, Chinatown \(Int(Date.now.timeIntervalSince(t1) * 1000)) ms")
 
+        let esplanade = await nearestName(to: .init(latitude: 1.288967, longitude: 103.854085))
+        assert(esplanade != nil, "the Marina Bay loop's start is at a known place")
+        let sea = await nearestName(to: .init(latitude: 1.21, longitude: 103.95))
+        assert(sea == nil)
         let cafes = await searchPlaces("cafe", near: hillview)
         assert(!cafes.isEmpty && cafes.map(\.id) == search("café", near: hillview).map(\.id),
                "Ride search must preserve the same places and order")
@@ -565,7 +592,7 @@ struct SightDetail: View {
         if let text = sight.note, !text.isEmpty, text != kind, !text.hasPrefix("Hawker centre, local dishes") {
             out.append(("pawprint", text))
         }
-        if let text = n?.note, !text.isEmpty, text != sight.note { out.append(("text.quote", text)) }
+        if let text = n?.note, !text.isEmpty, text != sight.note, text != (sight.note ?? "") + "." { out.append(("text.quote", text)) }
         for stall in n?.stalls ?? [] {
             let tag = stall.bib.map { "Michelin Bib Gourmand \($0)" } ?? stall.since.map { "since \($0)" }
             out.append(("fork.knife", tag.map { "\(stall.name), \($0)" } ?? stall.name))

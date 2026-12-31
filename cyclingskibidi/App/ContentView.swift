@@ -15,17 +15,135 @@ final class Trip {
     var finished: Ride?
 
     let recorder = RideRecorder()
+    var showingTrip = false
+    var saveFailed = false
+    var checking = false
+    private var keptForLater = false
+    var pending: (saved: RideStore.Saved, route: Route?)?
+
+    /// Start from the app, since a location launch may have no scene.
+    func launch(in context: ModelContext) {
+        guard !ProcessInfo.processInfo.arguments.contains("-selfcheck") else { return }
+        #if DEBUG
+        guard Demo.screen == nil else { return }
+        #endif
+        let store = RideStore()
+        recorder.store = store
+        guard UserDefaults.standard.bool(forKey: AppSettings.onboarded) else { return }
+        checking = true
+        Task { await recover(from: store, in: context) }
+    }
+
+    func recover(from store: RideStore, in context: ModelContext) async {
+        defer { checking = false }
+        guard let saved = await store.read() else { return }
+        let start = saved.startedAt
+        let source = RideSource.app.rawValue
+        let rides = FetchDescriptor<Ride>(predicate: #Predicate { $0.startedAt == start && $0.sourceRaw == source })
+        if (try? context.fetchCount(rides)) ?? 0 > 0 {
+            store.delete()
+            return
+        }
+        let background = UIApplication.shared.applicationState == .background
+        let id = saved.routeID
+        let request = FetchDescriptor<Route>(predicate: #Predicate { $0.persistentModelID == id })
+        let route = try? context.fetch(request).first
+        guard route != nil || saved.activeFall, saved.shouldResume(background: background),
+              await store.markAttempt(saved) else {
+            pending = (saved, route)
+            return
+        }
+        restore(saved, route: route, in: context)
+    }
+
+    private func restore(_ saved: RideStore.Saved, route: Route?, in context: ModelContext) {
+        let obstacles = (try? context.fetch(FetchDescriptor<Obstacle>())) ?? []
+        Closures.marked = obstacles.compactMap(\.asClosure)
+        recorder.hazards = obstacles.filter(\.isActive)
+        recorder.restore(saved)
+        self.route = route
+        showingTrip = true
+    }
+
+    func resume(_ saved: RideStore.Saved, route: Route, in context: ModelContext) {
+        checking = true
+        pending = nil
+        Task {
+            _ = await recorder.store?.markAttempt(saved)
+            restore(saved, route: route, in: context)
+            checking = false
+        }
+    }
+
+    // After repeated crashes, offer HELP without starting navigation or sensors again.
+    func ringHelp() {
+        guard var saved = pending?.saved, saved.activeFall else { return }
+        let since = Date.now
+        saved.fallPhase = .ringing(since: since)
+        pending?.saved = saved
+        recorder.store?.save(saved, fresh: false)
+        recorder.ringHelp(for: saved)
+    }
+
+    func stopHelp() {
+        guard var saved = pending?.saved else { return }
+        saved.fallPhase = .none
+        pending?.saved = saved
+        recorder.store?.save(saved, fresh: false)
+        recorder.stopHelp()
+    }
+
+    func end(in context: ModelContext, saved: RideStore.Saved? = nil) {
+        guard finished == nil else { return }
+        if let saved {
+            recorder.restore(saved, startRecording: false)
+            pending = nil
+        }
+        let ride = recorder.finish(endedAt: saved?.savedAt ?? .now)
+        context.insert(ride)
+        finished = ride
+        showingTrip = true
+        save(in: context)
+    }
+
+    func save(in context: ModelContext) {
+        do {
+            try context.save()
+            recorder.store?.delete()
+            saveFailed = false
+        } catch {
+            saveFailed = true
+        }
+    }
+
+    func keepForLater(in context: ModelContext) {
+        guard saveFailed, let finished else { return }
+        context.delete(finished)
+        keptForLater = true
+        showingTrip = false
+    }
 
     func begin(_ route: Route, bike: BikeType, level: RiderLevel) {
+        guard !checking, pending == nil, recorder.phase == .idle else { return }
+        // Resolve the saved ride before a new recording can overwrite it.
+        if keptForLater, let store = recorder.store, let context = route.modelContext {
+            keptForLater = false
+            checking = true
+            Task { await recover(from: store, in: context) }
+            return
+        }
+        try? route.modelContext?.save()   // give the route a permanent identifier before recording
         recorder.reset()
         recorder.load(route: route, bike: bike, level: level)
         self.route = route
+        showingTrip = true
     }
 
     func clear() {
         recorder.reset()
         route = nil
         finished = nil
+        saveFailed = false
     }
 }
 
@@ -41,7 +159,7 @@ struct ContentView: View {
     }
 
     @Environment(\.modelContext) private var context
-    @State private var trip = Trip()
+    @Environment(Trip.self) private var trip
     @State private var path = NavigationPath()
     enum AppTab { case ride, routes, stats }
     @State private var tab = AppTab.ride
@@ -55,8 +173,38 @@ struct ContentView: View {
     }
 
     var body: some View {
+        if trip.checking {
+            ProgressView()
+        } else if let pending = trip.pending {
+            let saved = pending.saved
+            if case .ringing(let since) = trip.recorder.fallPhase {
+                let spot = trip.recorder.helpSpot
+                HelpAlarmView(since: since, place: spot.place, kmAlong: saved.distance / 1000,
+                              coordinate: spot.coordinate, onStop: trip.stopHelp)
+            } else {
+                Color.clear.alert("You have an unfinished ride", isPresented: .constant(true)) {
+                    if saved.activeFall { Button("Ring HELP", action: trip.ringHelp) }
+                    if let route = pending.route, !saved.ended {
+                        Button("Continue ride") { trip.resume(saved, route: route, in: context) }
+                    }
+                    Button("Save ride") { trip.end(in: context, saved: saved) }
+                    Button("Discard") {
+                        trip.recorder.store?.delete()
+                        trip.pending = nil
+                    }
+                } message: {
+                    Text("\(saved.routeName) · \(Fmt.km(saved.distance)) so far")
+                }
+            }
+        } else {
+            tabs
+        }
+    }
+
+    private var tabs: some View {
+        @Bindable var trip = trip
         // Ride (quick, from where you are) first; saved routes second.
-        TabView(selection: $tab) {
+        return TabView(selection: $tab) {
             Tab("Ride", systemImage: "bicycle", value: AppTab.ride) {
                 NavigationStack { QuickRideView(setupComplete: !showWelcome) }
             }
@@ -75,10 +223,8 @@ struct ContentView: View {
         .fullScreenCover(isPresented: Binding(get: { showWelcome }, set: { _ in })) {
             OnboardingView()
         }
-        .environment(trip)
-        .fullScreenCover(item: $trip.route, onDismiss: { trip.clear(); path = NavigationPath() }) { route in   // ride over: back to Routes
-            NavigateView(route: route)
-                .environment(trip)
+        .fullScreenCover(isPresented: $trip.showingTrip, onDismiss: { trip.clear(); path = NavigationPath() }) {
+            NavigateView()
         }
         .task { _ = await PCNDataset.graph() }
         .task { _ = await RoadNetwork.graph() }
@@ -141,5 +287,6 @@ struct ContentView: View {
 
 #Preview {
     ContentView()
+        .environment(Trip())
         .modelContainer(for: [Route.self, Obstacle.self, Ride.self], inMemory: true)
 }

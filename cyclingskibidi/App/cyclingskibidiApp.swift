@@ -19,7 +19,11 @@ struct cyclingskibidiApp: App {
         }
     }()
 
+    private let trip = Trip()
+    @Environment(\.scenePhase) private var scenePhase
+
     init() {
+        trip.launch(in: container.mainContext)
         // 1.7 MB of no-bike ways: decode it off the main actor before the first plan needs it.
         Task.detached { _ = NoBike.lines }
         Task.detached { Discovery.prepareSearch() }
@@ -100,6 +104,8 @@ struct cyclingskibidiApp: App {
         NoBike.selfCheck()
         let checks: [Task<Void, Never>] = [
             Task { await Discovery.selfCheck() },
+            Task { await Addresses.selfCheck() },
+            Task { MapPin.selfCheckTaps() },
             Task { await PCNDataset.selfCheck() },
             Task { await PCNRouting.selfCheck() },
             Task { await RoadNetwork.selfCheck() },
@@ -107,6 +113,8 @@ struct cyclingskibidiApp: App {
             Task { await RoadNetwork.selfCheckLTAPaths() },
             Task { await ParkAndWalk.selfCheck() },
             Task { await RideRecorder.selfCheckWalk() },
+            Task { await RideRecorder.selfCheckDeparture() },
+            Task { await RideRecorder.selfCheckRecovery() },
             Task { await RideRecorder.selfCheckLateReroutes() },
             Task { await KitModel.selfCheck() },
             Task { await Routing.selfCheckTimes() },
@@ -125,8 +133,11 @@ struct cyclingskibidiApp: App {
 
     var body: some Scene {
         WindowGroup {
-        ContentView()
+            ContentView().environment(trip)
         }
         .modelContainer(container)
+        .onChange(of: scenePhase) {
+            if scenePhase == .background { trip.recorder.checkpoint() }
+        }
     }
 }

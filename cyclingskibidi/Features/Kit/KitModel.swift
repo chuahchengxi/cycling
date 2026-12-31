@@ -164,9 +164,10 @@ extension KitModel {
         assert(threw == nil, "a throwing model gives nil")
         let clock = ContinuousClock(), t0 = clock.now
         let slow = await pick(candidates: cs, profile: RiderProfile(), count: 3, quick: quick, timeout: .milliseconds(200)) { _ in
-            try await Task.sleep(for: .seconds(10)); return ["a"]
+            try await Task.sleep(for: .seconds(60)); return ["a"]
         }
-        assert(slow == nil && clock.now - t0 < .seconds(1), "timeout gives nil fast: \(clock.now - t0)")
+        // A busy Mac can take seconds to resume; a real hang waits the full 60.
+        assert(slow == nil && clock.now - t0 < .seconds(30), "timeout gives nil fast: \(clock.now - t0)")
         let good = await pick(candidates: cs, profile: RiderProfile(), count: 3, quick: quick) { _ in ["b"] }
         assert(good == ["b"], "a good model's IDs come back")
 

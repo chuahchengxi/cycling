@@ -180,7 +180,7 @@ struct SheetView: View {
 
     private var summaryFigures: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 16) {
+            HStack(spacing: 16) {
                 Text(Fmt.km(route.distanceMeters))
                 summaryDivider
                 Text(Fmt.duration(route.currentExpectedSeconds(for: bike, level: restLevel)))
@@ -278,9 +278,7 @@ struct SheetView: View {
     /// metrics and the smaller mode label all line up rather than the mode text
     /// floating above the numbers.
     private var summaryDivider: some View {
-        Divider()
-            .frame(height: 22)
-            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] }
+        Divider().frame(height: 22)
     }
 
     private var climb: some View {

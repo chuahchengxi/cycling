@@ -10,7 +10,6 @@
 //
 
 import SwiftUI
-import AudioToolbox
 
 nonisolated struct KitAlarm: Equatable, Sendable {
     enum Kind: Equatable, Sendable { case hazard(ObstacleKind), closure, walk, noBikes(expressway: Bool), dismount, crossing }
@@ -130,7 +129,6 @@ struct KitAlarmView: View {
         .onAppear {
             UIAccessibility.post(notification: .screenChanged, argument: nil)
             UINotificationFeedbackGenerator().notificationOccurred(.error)
-            AudioServicesPlayAlertSound(SystemSoundID(1005))   // short alert tone
         }
     }
 

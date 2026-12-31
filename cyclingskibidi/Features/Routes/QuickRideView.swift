@@ -16,6 +16,8 @@ struct QuickRideView: View {
     @Environment(\.modelContext) private var context
     @Environment(Trip.self) private var trip
     @Query(filter: #Predicate<Route> { $0.isQuick }, sort: \Route.createdAt, order: .reverse) private var recent: [Route]
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var day = Closures.sg.startOfDay(for: Closures.now)
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     private var bike: BikeType { RiderProfile.decode(profileRaw)?.bike ?? .regular }
 
@@ -73,7 +75,7 @@ struct QuickRideView: View {
         }
         .kitScreen()
         .navigationTitle("Ride")
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Where to?")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Address, postal code or place")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -90,11 +92,13 @@ struct QuickRideView: View {
         // Ride over: back to this tab's start.
         .onChange(of: trip.route == nil) { _, over in if over { opened = nil } }
         .sensoryFeedback(.selection, trigger: mode)
+        .task(id: scenePhase) { try? await refreshRideDay($day) }
+        .onChange(of: day) { request = nil }
         .onChange(of: profileRaw) { request = nil }
         .onChange(of: query) { request = nil; if query.isEmpty { results = nil } }
         .task(id: [AnyHashable(query), AnyHashable(here.map { Coord($0) })]) { [query, here] in
             guard !query.isEmpty else { return }
-            let hits = await Discovery.searchPlaces(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
+            let hits = await Discovery.find(query, near: here ?? .init(latitude: 1.3521, longitude: 103.8198))
             guard !Task.isCancelled, query == self.query else { return }
             results = (query, hits)
         }
@@ -138,6 +142,11 @@ struct QuickRideView: View {
     /// Nothing typed: draw your own, or ride a recent one again.
     private var start: some View {
         VStack(alignment: .leading, spacing: 14) {
+            RiderChoices(profile: Binding(
+                get: { RiderProfile.decode(profileRaw) ?? RiderProfile() },
+                set: { profileRaw = $0.encoded }
+            ), group: .context, contextTitle: "Anything special about today's ride?")
+            .id(day)
             KitButton(title: "Draw a route on the map", icon: "kit-icon-flag", style: .secondary) { drawing = true }
             if !recent.isEmpty {
                 KitHeader("Recent").padding(.top, 6)
@@ -158,7 +167,7 @@ struct QuickRideView: View {
         return VStack(alignment: .leading, spacing: 12) {
             KitHeader("From your location")
             if results.isEmpty {
-                KitBubble(label: "Kit · Nothing yet", text: "I don't know a place called \u{201C}\(query)\u{201D}. Try a park, a hawker centre or an MRT station.", mood: .alarmed)
+                KitBubble(label: "Kit · Nothing yet", text: "I don't know a place called \u{201C}\(query)\u{201D}. Try a street address, a postal code, a park or an MRT station.", mood: .alarmed)
                     .transition(.opacity)
             }
             ForEach(Array(results.enumerated()), id: \.element.id) { i, place in
@@ -166,7 +175,7 @@ struct QuickRideView: View {
                     let icon = Discovery.icon(for: place.category)
                     card(Image(systemName: icon.symbol), title: place.name,
                          // Bike parking adds its racks and cover ("30 racks · covered").
-                         subtitle: [icon.label, place.category == "bikeParking" && !place.address.isEmpty ? place.address : nil,
+                         subtitle: [icon.label, ["bikeParking", "address"].contains(place.category) && !place.address.isEmpty ? place.address : nil,
                                     here.map { "\(Fmt.km(Geo.distance($0, place.coordinate))) away" }].compactMap { $0 }.joined(separator: " · "))
                 }
                 .buttonStyle(.kitPress)

@@ -7,7 +7,22 @@
 
 import SwiftUI
 
+// The device's calendar day can change at a different time from Singapore's.
+// Restart on foreground and wake at the next Singapore midnight while visible.
+func refreshRideDay(_ day: Binding<Date>) async throws {
+    while !Task.isCancelled {
+        let now = Closures.now
+        day.wrappedValue = Closures.sg.startOfDay(for: now)
+        guard let end = Closures.sg.dateInterval(of: .day, for: now)?.end else { return }
+        try await Task.sleep(for: .seconds(end.timeIntervalSince(now)))
+    }
+}
+
 struct InterestsSheet: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var day = Closures.sg.startOfDay(for: Closures.now)
+    @State private var editedDay: Date?
+    @State private var expanded = false
     @AppStorage(RiderProfile.storageKey) private var raw = ""
     @Environment(\.dismiss) private var dismiss
     @State private var profile = RiderProfile()
@@ -23,7 +38,11 @@ struct InterestsSheet: View {
                           text: "Pick a few. I'll choose stops along your routes and learn from where you actually stop.")
 
                 RiderChoices(profile: $profile, group: .interests)
-                RiderChoices(profile: $profile, group: .context)
+                RiderChoices(profile: $profile, group: .context) {
+                    editedDay = Closures.now
+                }
+                .id(day)
+                earlierDays
                 RiderChoices(profile: $profile, group: .bike)
                 RiderChoices(profile: $profile, group: .level)
             }
@@ -31,8 +50,18 @@ struct InterestsSheet: View {
         }
         .safeAreaInset(edge: .bottom) {
             KitButton(title: "Done", icon: "kit-icon-check", style: .primary) {
-                if profile.level != RiderProfile.stored.level { profile.levelAnsweredAt = .now }
-                raw = profile.encoded
+                // Only commit edits for the current day. Yesterday's draft has expired.
+                var saved = RiderProfile.stored
+                saved.likes = profile.likes
+                saved.bike = profile.bike
+                if profile.level != saved.level {
+                    saved.level = profile.level
+                    saved.levelAnsweredAt = .now
+                }
+                if let editedDay, Closures.sg.isDate(editedDay, inSameDayAs: Closures.now) {
+                    saved.today = profile.today
+                }
+                raw = saved.encoded
                 dismiss()
             }
             .padding(20)
@@ -40,6 +69,38 @@ struct InterestsSheet: View {
         }
         .kitScreen()
         .onAppear { profile = RiderProfile.decode(raw) ?? RiderProfile() }
+        .task(id: scenePhase) { try? await refreshRideDay($day) }
+    }
+
+    @ViewBuilder private var earlierDays: some View {
+        let saved = RiderProfile.decode(raw) ?? RiderProfile()
+        if saved.hasEarlierDays(before: day) {
+            DisclosureGroup("Earlier days", isExpanded: $expanded) {
+                if expanded {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(saved.earlierDays(before: day), id: \.self) { key in
+                            if let date = Closures.day(key), let answer = saved.contextSummary(on: date) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(dayLabel(date)).font(.subheadline.bold())
+                                    Text(answer).font(.subheadline)
+                                }
+                                .accessibilityElement(children: .combine)
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+            }
+        }
+    }
+
+    private func dayLabel(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_SG")
+        f.calendar = Closures.sg
+        f.timeZone = Closures.sg.timeZone
+        f.dateFormat = Closures.sg.isDate(date, equalTo: day, toGranularity: .year) ? "EEE d MMM" : "EEE d MMM yyyy"
+        return f.string(from: date)
     }
 }
 
@@ -49,6 +110,7 @@ struct RiderChoices: View {
     @Binding var profile: RiderProfile
     let group: Grouping
 
+    var contextTitle = "How I'm riding today"
     var showsHeadings = true
     var showsSelection = true
     var onAnswer: (() -> Void)? = nil
@@ -64,10 +126,11 @@ struct RiderChoices: View {
                 }
             }
         case .context:
-            section("How I'm riding today", "Shapes the route itself") {
+            section(contextTitle, "Shapes your route. Starts fresh each day.") {
                 ForEach(RideContext.allCases, id: \.self) { context in
                     chip(context.label, context.kitIcon, on: profile.today.contains(context)) {
                         profile.today.formSymmetricDifference([context])
+                        onAnswer?()
                     }
                 }
             }
@@ -110,7 +173,7 @@ struct RiderChoices: View {
     private func section<Chips: View>(_ title: String, _ subtitle: String, @ViewBuilder chips: () -> Chips) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if showsHeadings {
-                Text(title).font(.headline)
+                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
                 Text(subtitle).font(.footnote).foregroundStyle(KitColor.muted)
             }
             if showsHeadings && dynamicTypeSize <= .xLarge {

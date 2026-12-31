@@ -11,6 +11,8 @@ struct OnboardingView: View {
 
     @AppStorage(AppSettings.onboarded) private var onboarded = false
     @AppStorage(AppSettings.dictation) private var spoken = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var day = Closures.sg.startOfDay(for: Closures.now)
     @AppStorage(RiderProfile.storageKey) private var profileRaw = ""
     @State private var profile = RiderProfile.stored
     @State private var answered: Set<Step> = []
@@ -67,6 +69,7 @@ struct OnboardingView: View {
                         conversation
                             .id(ScrollTarget.question)
                     }
+                    .id(day)
                     .padding(.vertical, 20)
                     .padding(.trailing, 4)
                 }
@@ -82,6 +85,7 @@ struct OnboardingView: View {
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity)
         .kitScreen()
+        .task(id: scenePhase) { try? await refreshRideDay($day) }
         .onChange(of: profile) { profileRaw = profile.encoded }
     }
 

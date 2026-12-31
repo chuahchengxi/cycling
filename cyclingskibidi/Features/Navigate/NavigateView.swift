@@ -11,13 +11,10 @@
 import SwiftUI
 import SwiftData
 import MapKit
-import AudioToolbox
 import UserNotifications
 import Combine
 
 struct NavigateView: View {
-    let route: Route
-
     @Environment(Trip.self) private var trip
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -49,7 +46,14 @@ struct NavigateView: View {
 
     var body: some View {
         Group {
-            if let ride = trip.finished {
+            if trip.saveFailed {
+                VStack {
+                    Text("Couldn’t save your ride.")
+                    KitButton(title: "Try again", style: .primary) { trip.save(in: context) }
+                    KitButton(title: "Keep it for later") { trip.keepForLater(in: context) }
+                }
+                .interactiveDismissDisabled()
+            } else if let ride = trip.finished {
                 // Only dismiss here: clearing the trip now would show the ride screen again for a
                 // frame, which started a new ride and spoke the first direction. ContentView clears it.
                 FinishedView(ride: ride, kitNote: recorder.kitSummary) { dismiss() }
@@ -134,7 +138,6 @@ struct NavigateView: View {
         .onChange(of: recorder.fallPhase) { _, phase in
             guard phase != .none else { return }
             pending = nil; placing = false   // the takeover must not sit under the obstacle form
-            if case .ringing = phase { postHelpNotification() }
         }
         // The countdown's deadline lives on the recorder; the view just ticks it.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
@@ -195,7 +198,8 @@ struct NavigateView: View {
                                if message?.kind == .failure { recorder.dismissRerouteFailure() }
                                else { recorder.dismissKitNote() }
                            },
-                           onTimeout: { if !Task.isCancelled { recorder.passingSight = nil } })
+                           onTimeout: { if !Task.isCancelled { recorder.passingSight = nil } },
+                           onReroute: recorder.canReroute ? { recorder.rerouteNow() } : nil)
             RideStatusView(recorder: recorder, batterySaver: batterySaver)
             if message == nil && !placing && !recorder.autoPaused && !recorder.approachingRoute {
                 UpcomingClimbView(recorder: recorder)
@@ -296,7 +300,7 @@ struct NavigateView: View {
                              } else { recorder.alarmSecondary() }
                          },
                          onNotThere: { recorder.silenceAlarm() })
-                .id(alarm.key)   // a new alarm replays its haptic and tone
+                .id(alarm.key)   // a new alarm replays its haptic
                 .transition(.opacity)
         }
     }
@@ -311,23 +315,13 @@ struct NavigateView: View {
                          onRingNow: { recorder.ringNow() })
                 .transition(.opacity)
         case .ringing(let since):
+            let helpSpot = recorder.helpSpot
             HelpAlarmView(since: since, place: helpSpot.place, kmAlong: recorder.distance / 1000,
                           coordinate: helpSpot.coordinate, onStop: { recorder.stopHelp() })
                 .transition(.opacity)
         case .none:
             EmptyView()
         }
-    }
-
-    /// The place named on the HELP screen: the closest sight within 300 m, or a generic
-    /// connector. The coordinates are always the rider's own raw fix: that's where help goes.
-    private var helpSpot: (place: String, coordinate: CLLocationCoordinate2D?) {
-        guard let rider = recorder.location ?? recorder.snapped else { return ("Park connector", nil) }
-        let nearest = recorder.sights
-            .map { ($0, Geo.distance(rider, $0.coordinate)) }
-            .filter { $0.1 <= 300 }
-            .min { $0.1 < $1.1 }?.0
-        return (nearest?.name ?? "Park connector", rider)
     }
 
     private var map: some View {
@@ -337,7 +331,7 @@ struct NavigateView: View {
                    onTap: { coord in if placing { place(at: coord) } },
                    onUserMove: { following = false; recenterAt = nil },
                    onMoveFinished: { recenterAt = Date.now.addingTimeInterval(12) },
-                   night: recorder.isDark)
+                   rotates: true, night: recorder.isDark)
             .onChange(of: recorder.snapped.map { Coord($0) }) { _, point in
                 if point != nil { follow(force: false) }
             }
@@ -361,7 +355,7 @@ struct NavigateView: View {
         }
         pins += recorder.sights.map { sight in
             MapPin(id: sight.id.uuidString, coordinate: sight.coordinate, title: sight.name,
-                   look: .view(AnyView(SightBadge(sight: sight))), onTap: { tappedSight = sight })
+                   look: .view(AnyView(SightBadge(sight: sight))), onTap: placing ? nil : { tappedSight = sight })
         }
         return pins
     }
@@ -553,8 +547,8 @@ struct NavigateView: View {
     }
 
     private func begin() {
-        guard trip.finished == nil, recorder.phase == .idle else { return }   // never restart a ride that's over
-        line = route.polyline.coordinates
+        guard trip.finished == nil else { return }
+        line = recorder.currentLine
         follow()
         recorder.onReroute = { plan in line = plan.polyline.coordinates }
         recorder.onWalkLine = { line = $0.coordinates }
@@ -562,17 +556,16 @@ struct NavigateView: View {
             guard AppSettings.flag(AppSettings.warnBeep) else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
-        recorder.onAlarmWarn = { _ in   // first warning: a tap and a short tone, no takeover yet
+        recorder.onAlarmWarn = { _ in
             guard AppSettings.flag(AppSettings.warnBeep) else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            AudioServicesPlayAlertSound(SystemSoundID(1005))
         }
         recorder.onSunset = {
             sunsetBanner = true
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             Task { try? await Task.sleep(for: .seconds(8)); sunsetBanner = false }
         }
-        recorder.start()
+        if recorder.phase == .idle { recorder.start() }
         UIApplication.shared.isIdleTimerDisabled = true
         var askNotifications = (RiderProfile.decode(UserDefaults.standard.string(forKey: RiderProfile.storageKey) ?? "") ?? RiderProfile()).fallSensitivity != .off
         #if DEBUG
@@ -581,17 +574,6 @@ struct NavigateView: View {
         if askNotifications {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
-    }
-
-    /// The lock screen shows where the rider is, for whoever finds a locked phone.
-    private func postHelpNotification() {
-        let content = UNMutableNotificationContent()
-        content.title = "HELP · 救命 · TOLONG · உதவி"
-        let coords = helpSpot.coordinate.map { String(format: "%.5f, %.5f", $0.latitude, $0.longitude) } ?? "location unavailable"
-        content.body = "A cyclist may have fallen near \(helpSpot.place) (\(coords)). Call 995. Don't move them."
-        content.sound = .default
-        content.interruptionLevel = .active
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "help", content: content, trigger: nil))
     }
 
     /// Snap the tapped point onto the displayed route and stage it for the form.
@@ -604,10 +586,7 @@ struct NavigateView: View {
     }
 
     private func end() {
-        let ride = recorder.finish()
-        context.insert(ride)
-        try? context.save()
-        trip.finished = ride
+        trip.end(in: context)
     }
 }
 
@@ -735,6 +714,8 @@ struct GuidanceBanner: View {
     var onSkip: () -> Void = {}
     var onDismiss: () -> Void = {}
     var onTimeout: () -> Void = {}
+    /// Shown as "Reroute from here"; nil hides it.
+    var onReroute: (() -> Void)? = nil
 
     private var headline: String {
         if let h = message?.headline { return h }
@@ -777,6 +758,7 @@ struct GuidanceBanner: View {
                     PassByCountdown(onTimeout: onTimeout).id(message.text)   // a new place restarts the clock
                 }
             }
+            if let onReroute { KitButton(title: "Reroute from here", icon: "kit-icon-locate", style: .primary, action: onReroute) }
         }
         .accessibilityElement(children: .contain)
         .padding(.horizontal, 18).padding(.vertical, 14)

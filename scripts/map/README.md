@@ -17,6 +17,7 @@ curl -A pcn-map-build -o sg.osm.pbf https://download.bbbike.org/osm/bbbike/Singa
 .venv/bin/python -I scripts/map/tiles.py layers.pickle --datamall datamall/                # cyclingskibidi/tiles.pack, ~4 min
 .venv/bin/python -I scripts/map/tiles.py layers.pickle --datamall datamall/ --vectors      # cyclingskibidi/vectors.pack
 .venv/bin/python -I scripts/places/build.py layers.pickle             # cyclingskibidi/places.json + places_overlay.json, ~5 s
+.venv/bin/python -I scripts/places/addresses.py sg.osm.pbf         # cyclingskibidi/addresses.txt, ~5 s
 .venv/bin/python -I scripts/places/build.py --check                   # its self-checks, no data needed
 python3 -I scripts/datamall/exits.py
 python3 -I scripts/datamall/credits.py
