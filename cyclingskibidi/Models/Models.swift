@@ -328,6 +328,14 @@ extension Route {
         let before = walkClosures([a, b]), after = walkClosures([b])
         assert(before[0].id != after[0].id, "a different footpath at the same index needs its own alarm")
         assert(before[1].id == after[0].id, "the same footpath keeps its alarm after a reroute")
+
+        // RouteDetailView's `gone` relies on this.
+        let context = ModelContext(try! ModelContainer(for: Route.self, configurations: .init(isStoredInMemoryOnly: true)))
+        let route = Route(name: "x")
+        context.insert(route); try! context.save()
+        assert(route.modelContext != nil)
+        context.delete(route); try! context.save()
+        assert(route.modelContext == nil, "a deleted route must be recognisable")
     }
 }
 

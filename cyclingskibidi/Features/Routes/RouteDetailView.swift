@@ -52,6 +52,8 @@ struct RouteDetailView: View {
     @State private var bikeNote: String?
     @State private var gapCheck: (id: [AnyHashable], gap: Bool, reverse: Bool)?
     @State private var startWhenChecked: [AnyHashable]?
+    /// Deleted from the list while this screen's work was still running: touching it would crash.
+    private var gone: Bool { route.modelContext == nil }
     private var gapID: [AnyHashable] { [route.polylineData, route.waypointData, route.fallbackData, route.bike, profile.bike] }
     private var startStatus: (allowed: Bool, warning: String?) {
         Self.startStatus(planned: route.bike, bike: profile.bike, gap: gapCheck?.id == gapID ? gapCheck?.gap : nil,
@@ -321,6 +323,7 @@ struct RouteDetailView: View {
                 plan = nil
                 bikeNote = error.localizedDescription   // no legal way for this bike: say so, keep the old line
             }
+            guard !gone else { return }
             if let plan, plan.polyline.count > 1 {
                 // Commit edits only once their replacement geometry is available.
                 if let pins { route.waypointData = Blob.encode(pins) }
@@ -371,7 +374,7 @@ struct RouteDetailView: View {
                 let near = roads?.nearest(Coord(sight.coordinate), radius: PCNRouting.gapEpsilon, bike: bike) != nil
                 return Self.adding(sight, to: pins, line: line.coordinates, shape: shape, nearRoad: near)
             }.value
-            guard route.waypoints == pins, route.polyline == line else { return }
+            guard !gone, route.waypoints == pins, route.polyline == line else { return }
             replan(pins: updated)
         }
     }
@@ -497,7 +500,7 @@ struct RouteDetailView: View {
         let (found, stops) = await Task.detached {
             (Kit.picks(along: line, mode: mode, profile: profile), RestStops.along(line, mode: mode, level: level))
         }.value
-        guard route.polyline == line else { return }
+        guard !gone, route.polyline == line else { return }
         kitByModel = false
         route.sightData = found.quick.isEmpty ? nil : Blob.encode(found.quick)
         route.restStopData = stops.isEmpty ? nil : Blob.encode(stops)
@@ -506,7 +509,7 @@ struct RouteDetailView: View {
             // Not once the ride has started: it already copied the quick picks, and the
             // saved route should show what's being ridden.
             guard let better = await KitModel.refine(line: line, quick: found.quick, candidates: found.candidates, profile: profile),
-                  route.polyline == line, trip.route == nil else { return }
+                  !gone, route.polyline == line, trip.route == nil else { return }
             route.sightData = Blob.encode(better)
             kitByModel = true
             try? context.save()

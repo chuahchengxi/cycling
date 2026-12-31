@@ -70,6 +70,12 @@ struct RouteListView: View {
     @State private var difficulty: DifficultyFilter = .any
 
     @State private var creating = false
+    @Environment(\.modelContext) private var context
+    /// The route being renamed or deleted. Its name is copied: the question outlives a deleted route.
+    @State private var chosen: Route?
+    @State private var name = ""
+    @State private var renaming = false
+    @State private var deleting = false
 
     private func filtered(for bike: BikeType) -> [Route] {
         routes.filter { r in
@@ -99,6 +105,19 @@ struct RouteListView: View {
                             RouteCard(route: route, bike: bike)
                         }
                         .buttonStyle(.plain)
+                        .contextMenu { actions(for: route) }
+                        .overlay(alignment: .topTrailing) {
+                            Menu { actions(for: route) } label: {
+                                Image(systemName: "ellipsis").font(.headline)
+                                    .foregroundStyle(KitColor.ink)
+                                    .frame(width: 44, height: 44)
+                                    .background(KitColor.paper)
+                                    .overlay(Rectangle().strokeBorder(KitColor.ink, lineWidth: 2))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Options for \(route.name)")
+                            .padding(20)   // on the map picture, inside the card's edge
+                        }
                     }
                 }
             }
@@ -111,12 +130,36 @@ struct RouteListView: View {
         .searchable(text: $search, placement: .toolbar, prompt: "Search...")
         .toolbar { toolbarItems }
         .sheet(isPresented: $creating) { CreateRouteFlow() }
+        .alert("Rename route", isPresented: $renaming) {
+            TextField("Route name", text: $name)
+            Button("Save") {
+                guard !name.trimmed.isEmpty else { return }   // only spaces: keep the old name
+                chosen?.name = name.trimmed
+                try? context.save()
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Delete “\(name)”?", isPresented: $deleting) {
+            Button("Delete", role: .destructive) {
+                guard let route = chosen else { return }
+                chosen = nil
+                context.delete(route)
+                try? context.save()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Rides you've recorded on it stay in Stats.") }
         #if DEBUG
         .onAppear { if Demo.screen == "build" { creating = true } }
         #endif
     }
 
     // MARK: Pieces
+
+    @ViewBuilder
+    private func actions(for route: Route) -> some View {
+        Button("Rename", systemImage: "pencil") { chosen = route; name = route.name; renaming = true }
+        Button("Delete", systemImage: "trash", role: .destructive) { chosen = route; name = route.name; deleting = true }
+    }
 
     private var filterBar: some View {
         (dynamicTypeSize.isAccessibilitySize ? AnyLayout(FlowLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))) {
