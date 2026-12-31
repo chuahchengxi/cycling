@@ -718,6 +718,9 @@ final class RideRecorder {
         backgroundSession?.invalidate(); backgroundSession = nil
     }
 
+    /// Started and ended on the spot: nothing worth keeping in the stats.
+    var wentNowhere: Bool { distance < 10 }
+
     /// Stops the stream and returns the ride, ready to be inserted.
     func finish(endedAt: Date = .now) -> Ride {
         stopRecording()
@@ -1348,7 +1351,7 @@ final class RideRecorder {
     /// first when given (it becomes the next pin only once a route there is found).
     func reroute(avoiding nogo: [NoGoCircle], via: Coord? = nil, failure: String = "Couldn't find a way around that closure") {
         guard stage == .riding, !pinsAhead.isEmpty, let start = snapped ?? location ?? polyline.first else { return }
-        guard !rerouting else { rerouteFailure = "Already finding a new route. Try again in a moment."; return }
+        guard !rerouting else { rerouteFailed("Already finding a new route. Try again in a moment."); return }
         rerouteFailure = nil
         rerouting = true
         let ahead = (via.map { [$0] } ?? []) + pinsAhead, token = planToken
@@ -1358,13 +1361,13 @@ final class RideRecorder {
             guard token == self.planToken else { return }
             self.rerouting = false
             guard let (plan, shared) = found else {
-                self.rerouteFailure = failure + "."
+                self.rerouteFailed(failure + ".")
                 return
             }
             // On route, so a refused reroute isn't "turn back": say there's no safe way round.
             if !self.applyReroute(plan, sharedCrossings: shared, via: via) {
                 self.rerouteBlockedReason = nil
-                self.rerouteFailure = failure + " without an expressway or a no-bike way."
+                self.rerouteFailed(failure + " without an expressway or a no-bike way.")
             }
         }
     }
@@ -1383,7 +1386,7 @@ final class RideRecorder {
     /// Mid-ride: add the nearest water point or toilet as the next stop and re-plan through it.
     func rideToNearest(_ category: String, called what: String) {
         guard stage == .riding else { return }
-        guard let here = location ?? snapped else { rerouteFailure = "No GPS fix yet, so I can't find the nearest \(what)."; return }
+        guard let here = location ?? snapped else { rerouteFailed("No GPS fix yet, so I can't find the nearest \(what)."); return }
         guard let place = Self.nearest(category, to: here, in: Discovery.places) else {
             rerouteFailed("No \(what) I know of within \(Int(Self.nearestRadius / 1000)) km."); return
         }

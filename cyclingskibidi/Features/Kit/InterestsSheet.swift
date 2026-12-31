@@ -50,18 +50,6 @@ struct InterestsSheet: View {
         }
         .safeAreaInset(edge: .bottom) {
             KitButton(title: "Done", icon: "kit-icon-check", style: .primary) {
-                // Only commit edits for the current day. Yesterday's draft has expired.
-                var saved = RiderProfile.stored
-                saved.likes = profile.likes
-                saved.bike = profile.bike
-                if profile.level != saved.level {
-                    saved.level = profile.level
-                    saved.levelAnsweredAt = .now
-                }
-                if let editedDay, Closures.sg.isDate(editedDay, inSameDayAs: Closures.now) {
-                    saved.today = profile.today
-                }
-                raw = saved.encoded
                 dismiss()
             }
             .padding(20)
@@ -69,7 +57,24 @@ struct InterestsSheet: View {
         }
         .kitScreen()
         .onAppear { profile = RiderProfile.decode(raw) ?? RiderProfile() }
+        .onChange(of: profile) { save() }
         .task(id: scenePhase) { try? await refreshRideDay($day) }
+    }
+
+    /// As they're picked, so swiping the sheet away keeps them too.
+    private func save() {
+        // Only commit edits for the current day. Yesterday's draft has expired.
+        var saved = RiderProfile.stored
+        saved.likes = profile.likes
+        saved.bike = profile.bike
+        if profile.level != saved.level {
+            saved.level = profile.level
+            saved.levelAnsweredAt = .now
+        }
+        if let editedDay, Closures.sg.isDate(editedDay, inSameDayAs: Closures.now) {
+            saved.today = profile.today
+        }
+        raw = saved.encoded
     }
 
     @ViewBuilder private var earlierDays: some View {

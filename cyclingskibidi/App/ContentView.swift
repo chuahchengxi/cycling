@@ -100,6 +100,11 @@ final class Trip {
             pending = nil
         }
         let ride = recorder.finish(endedAt: saved?.savedAt ?? .now)
+        if saved == nil, recorder.wentNowhere {
+            recorder.store?.delete()
+            showingTrip = false
+            return
+        }
         context.insert(ride)
         finished = ride
         showingTrip = true

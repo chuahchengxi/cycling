@@ -33,9 +33,13 @@ enum Elevation {
              + (v(r + 1, col) * (1 - fx) + v(r + 1, col + 1) * fx) * fy
     }
 
-    /// Profile along a line, `samples` points evenly spaced; [] if any point is off the grid.
+    /// Profile along a line, at most `samples` points evenly spaced; [] if any point is off the grid.
+    /// Every 25 m (the grid is 100 m) whatever the line's own points: a long straight leg has none on its hills.
     static func profile(along poly: [CLLocationCoordinate2D], samples: Int = 300) -> [Double] {
-        let points = Geo.sample(poly, count: min(samples, max(poly.count, 2)))
+        let cum = Geo.cumulative(poly)
+        guard let total = cum.last, total > 0 else { return [] }
+        let count = min(samples, max(2, Int((total / 25).rounded(.up)) + 1))
+        let points = (0..<count).compactMap { Geo.point(at: total * Double($0) / Double(count - 1), on: poly, cumulative: cum) }
         guard points.count >= 2 else { return [] }
         let out = points.compactMap { at($0) }
         return out.count == points.count ? out : []
@@ -49,5 +53,7 @@ enum Elevation {
         assert(at(.init(latitude: 51.5, longitude: 0)) == nil, "off the grid must be nil")
         let climb = profile(along: [.init(latitude: 1.3400, longitude: 103.7764), .init(latitude: 1.3546, longitude: 103.7764)])
         assert(climb.count >= 2 && Geo.climb(climb).up > 50, "a line up Bukit Timah must climb: \(Geo.climb(climb))")
+        let over = profile(along: [.init(latitude: 1.3400, longitude: 103.7764), .init(latitude: 1.3700, longitude: 103.7764)])
+        assert(Geo.climb(over).up > 50 && Geo.climb(over).down > 50, "a two-point line over the hill must go up and down: \(Geo.climb(over))")
     }
 }

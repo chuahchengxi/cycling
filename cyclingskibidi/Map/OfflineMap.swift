@@ -152,7 +152,7 @@ struct OfflineMap: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> MKMapView {
-        let map = MKMapView()
+        let map = TurningMapView()
         map.delegate = context.coordinator
         // The whole base map is the bundled tile pack: nothing is fetched, so it draws with no signal.
         context.coordinator.parent = self
@@ -172,6 +172,8 @@ struct OfflineMap: UIViewRepresentable {
         }
 
         map.registerForTraitChanges([UITraitVerticalSizeClass.self]) { (map: MKMapView, _) in coordinator.turned(map) }
+        // An iPad has the same size class both ways round, so its map says itself when it turned.
+        if UIDevice.current.userInterfaceIdiom == .pad { map.onTurn = { [weak map] in if let map { coordinator.refit(map) } } }
 
         // The native control, left as iOS draws it (restyling the tracking button made it
         // flip between pill and square).
@@ -232,9 +234,17 @@ struct OfflineMap: UIViewRepresentable {
         var parent: OfflineMap?
         var applied: MapFocus?
         var hasAppeared = false
+        private var movedByHand = false
+
+        /// Fit the route to the map's new shape, unless the rider has moved it since.
+        func refit(_ map: MKMapView) {
+            if !movedByHand, let applied, case .bounds = applied.kind { move(map, to: applied, animated: false) }
+            turned(map)
+        }
 
         func move(_ map: MKMapView, to focus: MapFocus, animated: Bool) {
             let animate = animated && !UIAccessibility.isReduceMotionEnabled
+            movedByHand = false
             if map.userTrackingMode != .none { map.setUserTrackingMode(.none, animated: false) }
             switch focus.kind {
             case .camera(let camera):
@@ -273,10 +283,11 @@ struct OfflineMap: UIViewRepresentable {
         @objc private func moved(_ gesture: UIGestureRecognizer) {
             switch gesture.state {
             case .began:
+                movedByHand = true
                 activeGestures.insert(ObjectIdentifier(gesture))
                 parent?.onUserMove?()
             case .ended, .cancelled:
-                if gesture is UITapGestureRecognizer { parent?.onUserMove?() }
+                if gesture is UITapGestureRecognizer { movedByHand = true; parent?.onUserMove?() }
                 activeGestures.remove(ObjectIdentifier(gesture))
                 if activeGestures.isEmpty { parent?.onMoveFinished?() }
             default: break
@@ -401,6 +412,7 @@ struct OfflineMap: UIViewRepresentable {
                 let v = MKAnnotationView(annotation: a, reuseIdentifier: nil)
                 let host = UIHostingController(rootView: content)
                 host.view.backgroundColor = .clear
+                host.safeAreaRegions = []   // a pin near the screen's edge isn't a screen: it keeps all its room
                 let size = host.sizeThatFits(in: CGSize(width: 340, height: 800))
                 host.view.frame = CGRect(origin: .zero, size: size)
                 v.frame = host.view.frame
@@ -443,9 +455,29 @@ struct OfflineMap: UIViewRepresentable {
             showCard(card.flatMap(map.view(for:)), on: map)
         }
 
+        /// The map moves the card without SwiftUI noticing, so VoiceOver would look for its buttons where
+        /// they used to be. A nudge there and back makes it report where they are now.
+        private func reportCard(on map: MKMapView) {
+            let card = map.annotations.first { ($0 as? PinAnnotation)?.pin.callout == true }
+            guard let v = card.flatMap(map.view(for:)), let view = v.subviews.first else { return }
+            for frame in [v.bounds.offsetBy(dx: 0, dy: 1), v.bounds] {
+                view.frame = frame
+                view.layoutIfNeeded()
+            }
+        }
+
         private func showCard(_ v: MKAnnotationView?, on map: MKMapView) {
             guard let v else { return }
             let clear = map.bounds.inset(by: map.safeAreaInsets).inset(by: parent?.covered ?? .zero).insetBy(dx: 8, dy: 8)
+            // No taller than the space for it: the card scrolls its details instead (a phone on its side).
+            if let host = objc_getAssociatedObject(v, &hostKey) as? UIHostingController<AnyView> {
+                let size = host.sizeThatFits(in: CGSize(width: 340, height: max(160, clear.height)))
+                if size != v.bounds.size {
+                    v.bounds.size = size
+                    host.view.frame = v.bounds
+                    v.centerOffset = CGPoint(x: 0, y: -size.height / 2 - 18)
+                }
+            }
             let d = OfflineMap.pan(v.convert(v.bounds, to: map), into: clear)
             guard abs(d.x) >= 1 || abs(d.y) >= 1 else { return }
             let now = map.convert(map.centerCoordinate, toPointTo: map)
@@ -456,11 +488,25 @@ struct OfflineMap: UIViewRepresentable {
         func mapView(_ map: MKMapView, regionDidChangeAnimated animated: Bool) {
             parent?.onRegionChange?(map.region)
             if Date.now.timeIntervalSince(turnedAt) < 2 { showOpenCard(on: map) }
+            reportCard(on: map)
         }
     }
 }
 
 nonisolated(unsafe) private var hostKey: UInt8 = 0
+
+/// Tells when it went from upright to sideways or back.
+private final class TurningMapView: MKMapView {
+    var onTurn: (() -> Void)?
+    private var wide: Bool?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard !bounds.isEmpty else { return }
+        let now = bounds.width > bounds.height
+        defer { wide = now }
+        if let wide, wide != now { DispatchQueue.main.async { [weak self] in self?.onTurn?() } }
+    }
+}
 
 private final class PinAnnotation: NSObject, MKAnnotation {
     var pin: MapPin

@@ -203,8 +203,8 @@ enum Routing {
         plan.footpathMeters = paths[.footpath] ?? 0
         plan.roadMeters = paths[.road] ?? 0
         plan.expected = plan.seconds(mode: mode, bike: bike, level: level)
-        plan.polyline = zip(cl, plan.elevations.isEmpty ? [] : resample(plan.elevations, to: cl.count))
-            .map { Coord($0.0, alt: $0.1) }
+        // Each point's own height: the profile is spaced by distance, the line's points aren't.
+        plan.polyline = plan.elevations.isEmpty ? [] : cl.map { Coord($0, alt: Elevation.at($0) ?? 0) }
         if plan.polyline.isEmpty { plan.polyline = poly }
         if lit {
             let plain = try await self.plan(through: waypoints, mode: mode, closures: closures, context: context, start: start,

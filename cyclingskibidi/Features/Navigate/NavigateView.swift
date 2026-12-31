@@ -147,14 +147,14 @@ struct NavigateView: View {
             showSheet = true   // placing had put the panel away; it's back after "I'm OK"
         }
         .onChange(of: recorder.alarm?.key) { _, key in
-            if key != nil { confirmEnd = false; ending = false }   // nor a warning under "End this ride?"
+            if key != nil { pending = nil; confirmEnd = false; ending = false }   // nor a warning under the form or "End this ride?"
         }
         // The countdown's deadline lives on the recorder; the view just ticks it.
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
             recorder.tickFall()
             if autoRecenter, !following, let deadline = recenterAt, Date.now >= deadline,
                recorder.phase == .running, !placing, pending == nil, tappedSight == nil,
-               recorder.alarm == nil, recorder.fallPhase == .none, detent == .height(190) {
+               recorder.alarm == nil, recorder.fallPhase == .none, sideways || detent == .height(190) {
                 recenter()
             }
         }
@@ -182,7 +182,9 @@ struct NavigateView: View {
         .alert("End this ride?", isPresented: $confirmEnd) {
             Button("End ride", role: .destructive, action: end)
             Button("Keep riding", role: .cancel) {}
-        } message: { Text("Your ride is saved to your stats.") }
+        } message: {
+            Text(recorder.wentNowhere ? "You haven't moved, so there's no ride to save." : "Your ride is saved to your stats.")
+        }
         .onChange(of: confirmEnd) { if !confirmEnd { ending = false } }
         .alert("Location is off", isPresented: .constant(recorder.authorizationDenied)) {
             Button("Open Settings") {
@@ -240,7 +242,7 @@ struct NavigateView: View {
     }
 
     private var visibleKitNote: String? {
-        guard scenePhase == .active, recorder.alarm == nil, recorder.fallPhase == .none, detent != .large,
+        guard scenePhase == .active, recorder.alarm == nil, recorder.fallPhase == .none, sideways || detent != .large,
               pending == nil, !recorder.arrived else { return nil }
         return bannerMessage?.kitAnswer
     }
@@ -410,6 +412,7 @@ struct NavigateView: View {
         .foregroundStyle(KitColor.ink)
         .kitCard(shadow: true, padding: 12)
         .padding(.horizontal, 16)
+        .padding(.trailing, sideways ? 60 : 0)   // beside the map buttons, which sit this low sideways
         .padding(.bottom, 24)
     }
 
@@ -429,8 +432,9 @@ struct NavigateView: View {
                 ViewThatFits(in: .vertical) {
                     Text("Includes \(Fmt.duration(recorder.plannedBike.parkBikeSeconds)) to park your rental bike.")
                         .font(.footnote)
-                        .foregroundStyle(KitColor.muted)
-                        .padding(.horizontal, 16)
+                        .foregroundStyle(KitColor.ink)
+                        .padding(.horizontal, 8)
+                        .background(KitColor.paper)   // the sheet is glass: a dark map would show through behind it
                         .padding(.top, 4)
                     Color.clear.frame(height: 0)
                 }
@@ -625,7 +629,11 @@ struct PassBySightCard: View {
                 }
                 .accessibilityLabel("Close")
             }
-            SightDetail(sight: sight, showsCategory: false)
+            // Scrolls when there's no height for all of it.
+            ViewThatFits(in: .vertical) {
+                SightDetail(sight: sight, showsCategory: false)
+                ScrollView { SightDetail(sight: sight, showsCategory: false).frame(maxWidth: .infinity, alignment: .leading) }
+            }
             if let onMore { KitButton(title: "Details", icon: "kit-icon-chevron", style: .tertiary, action: onMore) }
         }
         .foregroundStyle(KitColor.ink)
@@ -651,7 +659,7 @@ nonisolated struct BannerMessage: Equatable {
     static let passingSeconds = 8.0
 
     static func pick(failure: String?, blocked: String?, walking: String?, buzz: Bool = false, hazard: HazardAlert?, crossing: KitAlarm? = nil, sunset: Bool = false, passing: Sight?, kit: String? = nil) -> BannerMessage? {
-        if let failure { return .init(kind: .failure, label: "Kit · no way round", text: failure) }
+        if let failure { return .init(kind: .failure, label: "Kit · sorry", text: failure) }   // the text says why: no way, no signal, none nearby
         if let blocked {
             return .init(kind: .blocked, label: "Kit · no way round",
                          text: "Bikes aren't allowed on the way round I found. I'll try again in 100 m.",
@@ -873,12 +881,19 @@ struct KitTimer: View {
     let elapsed: Double
     let stats: [(value: String, caption: String)]
     let progress: Double
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    /// The side panel is narrow but scrolls: big text goes one to a row there.
+    private var layout: AnyLayout {
+        verticalSizeClass == .compact && dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 0))
+    }
 
     var body: some View {
         VStack(spacing: 10) {
             Text(Fmt.clock(elapsed)).font(.kitNumber(.title)).monospacedDigit()
                 .accessibilityLabel("Riding for \(Fmt.clock(elapsed))")
-            HStack(spacing: 0) {
+            layout {
                 ForEach(stats.indices, id: \.self) { i in
                     KitStat(value: stats[i].value, caption: stats[i].caption).frame(maxWidth: .infinity)
                 }
